@@ -1,1 +1,1 @@
-from . import fake, text, media, av  # noqa: F401 — registration on import
+from . import fake, text, media, av, archive  # noqa: F401 — registration on import

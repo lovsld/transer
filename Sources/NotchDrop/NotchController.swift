@@ -19,7 +19,9 @@ final class NotchController {
         panel = NotchPanel(contentRect: NSRect(x: 0, y: screen.frame.maxY - h, width: idleW, height: h))
         view = NotchView(frame: panel.contentLayoutRect)
         panel.contentView = view
-        view.onDrop = { [weak self] paths in self?.queue.enqueue(targets: paths) }
+        view.onDrop = { [weak self] paths in
+            self?.queue.enqueue(targets: DropExpander.expand(paths))
+        }
         view.onRedClick = { [weak self] in self?.showFailures() }
         queue.onDirty = { [weak self] in DispatchQueue.main.async { self?.refresh() } }
     }

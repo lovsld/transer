@@ -63,6 +63,39 @@ if args.contains("selftest") {
     exit(q.remaining == 0 ? 0 : 4)
 }
 
+if args.contains("expand") {
+    let paths = args.dropFirst(args.firstIndex(of: "expand")! + 1)
+    for p in DropExpander.expand(Array(paths)) { print(p) }
+    exit(0)
+}
+
+if args.contains("login") {
+    let appPath = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/NotchDrop").path
+    let plist = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+      <key>Label</key><string>io.lovsld.notchdrop</string>
+      <key>ProgramArguments</key><array><string>\(appPath)</string></array>
+      <key>RunAtLoad</key><true/>
+    </dict>
+    </plist>
+    """
+    let dir = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/LaunchAgents")
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let url = dir.appendingPathComponent("io.lovsld.notchdrop.plist")
+    try! plist.write(to: url, atomically: true, encoding: .utf8)
+    let r = Process()
+    r.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    r.arguments = ["bootstrap", "gui/\(getuid())", url.path]
+    try? r.run()
+    r.waitUntilExit()
+    print("login item installed: \(url.path)")
+    exit(0)
+}
+
 if args.contains("settings") {
     let s = SettingsStore.load()
     let enc = JSONEncoder()
