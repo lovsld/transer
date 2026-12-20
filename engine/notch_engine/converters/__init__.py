@@ -1,1 +1,1 @@
-from . import fake  # noqa: F401 — registration on import
+from . import fake, text  # noqa: F401 — registration on import

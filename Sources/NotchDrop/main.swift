@@ -42,7 +42,8 @@ if args.contains("selftest") {
         print("-- remaining=\(q.remaining) done=\(q.completed)/\(q.total) failures=\(q.failures.count)")
     }
     try! q.start()
-    q.enqueue(targets: ["/tmp/a.txt", "/tmp/b.txt", "/tmp/c.txt"])
+    let targets = args.dropFirst(args.firstIndex(of: "selftest")! + 1)
+    q.enqueue(targets: targets.isEmpty ? ["/tmp/a.txt", "/tmp/b.txt", "/tmp/c.txt"] : Array(targets))
     let deadline = Date().addingTimeInterval(30)
     while Date() < deadline, q.remaining > 0 || q.tasks.isEmpty {
         RunLoop.current.run(until: Date().addingTimeInterval(0.1))

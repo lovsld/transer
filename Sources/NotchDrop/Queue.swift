@@ -32,6 +32,7 @@ final class Queue {
     var total: Int { tasks.count }
     var progress: Double { total == 0 ? 0 : Double(completed) / Double(total) }
     private var failuresCleared = false
+    private(set) var lastOutput: String?
     var failures: [(name: String, reason: String)] {
         if failuresCleared { return [] }
         return tasks.compactMap { t in
@@ -68,7 +69,15 @@ final class Queue {
             DispatchQueue.main.async {
                 guard let cur = self.tasks.firstIndex(where: { $0.id == id }) else { return }
                 switch kind {
-                case "result": self.tasks[cur].state = .success
+                case "result":
+                    let text = (obj["text"] as? String) ?? ""
+                    do {
+                        let url = try Output.write(baseName: self.tasks[cur].target, text: text)
+                        self.tasks[cur].state = .success
+                        self.lastOutput = url.path
+                    } catch {
+                        self.tasks[cur].state = .failure((error as NSError).localizedDescription)
+                    }
                 case "error":
                     self.failuresCleared = false
                     self.tasks[cur].state = .failure((obj["reason"] as? String) ?? "unknown error")
@@ -81,7 +90,7 @@ final class Queue {
         }
         do {
             try engine.send(["id": id, "kind": "convert", "target": tasks[idx].target,
-                             "options": ["kind": "fake"]])
+                             "options": ["kind": Router.kind(for: tasks[idx].target)]])
         } catch {
             tasks[idx].state = .failure("engine send failed: \(error.localizedDescription)")
             running = false
