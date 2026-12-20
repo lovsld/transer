@@ -12,6 +12,7 @@ final class Queue {
     struct Task {
         let id: Int
         let target: String
+        let options: [String: Any]
         var state: TaskState = .waiting
         var finished: Bool {
             if case .failure = state { return true }
@@ -43,8 +44,8 @@ final class Queue {
 
     func start() throws { try engine.start() }
 
-    func enqueue(targets: [String]) {
-        for t in targets { tasks.append(Task(id: nextId, target: t)); nextId += 1 }
+    func enqueue(targets: [String], options: [String: Any] = [:]) {
+        for t in targets { tasks.append(Task(id: nextId, target: t, options: options)); nextId += 1 }
         onDirty?()
         pump()
     }
@@ -89,8 +90,10 @@ final class Queue {
             }
         }
         do {
+            var opts = tasks[idx].options
+            opts["kind"] = Router.kind(for: tasks[idx].target)
             try engine.send(["id": id, "kind": "convert", "target": tasks[idx].target,
-                             "options": ["kind": Router.kind(for: tasks[idx].target)]])
+                             "options": opts])
         } catch {
             tasks[idx].state = .failure("engine send failed: \(error.localizedDescription)")
             running = false

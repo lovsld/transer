@@ -42,9 +42,20 @@ if args.contains("selftest") {
         print("-- remaining=\(q.remaining) done=\(q.completed)/\(q.total) failures=\(q.failures.count)")
     }
     try! q.start()
-    let targets = args.dropFirst(args.firstIndex(of: "selftest")! + 1)
-    q.enqueue(targets: targets.isEmpty ? ["/tmp/a.txt", "/tmp/b.txt", "/tmp/c.txt"] : Array(targets))
-    let deadline = Date().addingTimeInterval(30)
+    let raw = args.dropFirst(args.firstIndex(of: "selftest")! + 1)
+    var targets: [String] = []
+    var opts: [String: Any] = [:]
+    for a in raw {
+        if let eq = a.lastIndex(of: "=") {
+            targets.append(String(a[a.startIndex..<eq]))
+            opts["language"] = String(a[a.index(after: eq)...])
+        } else {
+            targets.append(a)
+        }
+    }
+    q.enqueue(targets: targets.isEmpty ? ["/tmp/a.txt", "/tmp/b.txt", "/tmp/c.txt"] : targets,
+              options: opts)
+    let deadline = Date().addingTimeInterval(600)
     while Date() < deadline, q.remaining > 0 || q.tasks.isEmpty {
         RunLoop.current.run(until: Date().addingTimeInterval(0.1))
     }

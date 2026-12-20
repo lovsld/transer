@@ -3,3 +3,4 @@ build/
 engine/.venv/
 __pycache__/
 *.pyc
+models/
