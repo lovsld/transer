@@ -63,8 +63,19 @@ if args.contains("selftest") {
     exit(q.remaining == 0 ? 0 : 4)
 }
 
+if args.contains("settings") {
+    let s = SettingsStore.load()
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+    print(String(data: try! enc.encode(s), encoding: .utf8)!)
+    exit(0)
+}
+
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let controller = NotchController()
 controller.run()
+if ProcessInfo.processInfo.environment["NOTCH_OPEN_SETTINGS"] != nil {
+    SettingsWindowController().show()
+}
 app.run()

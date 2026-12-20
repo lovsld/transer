@@ -92,6 +92,7 @@ final class Queue {
         do {
             var opts = tasks[idx].options
             opts["kind"] = Router.kind(for: tasks[idx].target)
+            opts["summarize"] = SettingsStore.load().summarize
             try engine.send(["id": id, "kind": "convert", "target": tasks[idx].target,
                              "options": opts])
         } catch {

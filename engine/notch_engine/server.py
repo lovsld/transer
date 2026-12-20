@@ -25,8 +25,14 @@ def main() -> None:
                       "reason": f"no converter for {ckind!r} (registered: {sorted(REGISTRY)})"})
                 continue
             try:
-                text = fn(target, msg.get("options") or {},
+                opts = msg.get("options") or {}
+                text = fn(target, opts,
                           lambda frac: emit({"kind": "progress", "id": mid, "frac": frac}))
+                if opts.get("summarize"):
+                    from .providers import summary_provider
+                    text += "\n\n## 总结\n" + summary_provider().chat(
+                        [{"role": "user", "content": "用中文用三五句话总结以下内容:\n" + text[:6000]}],
+                        max_tokens=400)
                 emit({"id": mid, "kind": "result", "text": text})
             except ConverterError as e:
                 emit({"id": mid, "kind": "error", "reason": str(e)})

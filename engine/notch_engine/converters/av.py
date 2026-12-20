@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 
 from ..registry import ConverterError, register
+from ..providers import load_settings
 
 MODEL = os.environ.get("NOTCH_WHISPER_MODEL",
                        os.path.expanduser("~/notch-drop/models/ggml-medium-q5_0.bin"))
@@ -24,7 +25,14 @@ def _ffmpeg():
     return shutil.which("ffmpeg")
 
 
-def _transcribe(wav: str, language: str | None = None) -> str:
+def _mode(options):
+    return options.get("transcribe_mode") or (load_settings().get("transcribe") or {}).get("mode", "local")
+
+
+def _transcribe(wav: str, language: str | None = None, mode: str = "local") -> str:
+    if mode == "cloud":
+        from ..providers import transcribe_cloud
+        return transcribe_cloud(wav)
     wb = _whisper_bin()
     if not wb:
         raise ConverterError("whisper.cpp missing — install: brew install whisper-cpp")
@@ -60,7 +68,7 @@ def audio(target: str, options: dict, progress) -> str:
         raise ConverterError(f"file not found: {target}")
     wav = _to_wav16k(target)
     try:
-        return _transcribe(wav, options.get("language"))
+        return _transcribe(wav, options.get("language"), _mode(options))
     finally:
         os.remove(wav)
 
@@ -71,7 +79,7 @@ def video(target: str, options: dict, progress) -> str:
         raise ConverterError(f"file not found: {target}")
     wav = _to_wav16k(target)
     try:
-        return _transcribe(wav, options.get("language"))
+        return _transcribe(wav, options.get("language"), _mode(options))
     finally:
         os.remove(wav)
 
@@ -112,6 +120,6 @@ def online(target: str, options: dict, progress) -> str:
         shutil.rmtree(tmpd)
         raise ConverterError(f"yt-dlp audio failed: {r2.stderr.strip()[-300:]}")
     try:
-        return _transcribe(wav, options.get("language"))
+        return _transcribe(wav, options.get("language"), _mode(options))
     finally:
         shutil.rmtree(tmpd, ignore_errors=True)
