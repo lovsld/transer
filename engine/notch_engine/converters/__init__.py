@@ -1,0 +1,1 @@
+from . import fake  # noqa: F401 — registration on import

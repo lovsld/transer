@@ -1,0 +1,58 @@
+import AppKit
+import Foundation
+
+// NotchDrop: `ping` = protocol round-trip, `selftest` = headless queue run,
+// no args = notch UI.
+let args = CommandLine.arguments
+
+if args.contains("ping") {
+    let client = EngineClient()
+    let pong = DispatchSemaphore(value: 0)
+    var ok = false
+    var died = false
+    client.onLine = { line in
+        guard let data = line.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              obj["kind"] as? String == "pong" else { return }
+        ok = true
+        pong.signal()
+    }
+    client.onExit = { _ in died = true; pong.signal() }
+    do {
+        try client.start()
+        try client.send(["id": 1, "kind": "ping"])
+    } catch {
+        print("start failed: \(error.localizedDescription)")
+        exit(1)
+    }
+    let deadline = Date().addingTimeInterval(10)
+    while pong.wait(timeout: .now() + 0.1) == .timedOut, Date() < deadline, !died {}
+    print(ok ? "PONG OK" : (died ? "PING FAILED: engine died" : "PING TIMEOUT"))
+    client.stop()
+    exit(ok ? 0 : 2)
+}
+
+if args.contains("selftest") {
+    // Headless queue run: 3 fake tasks, print every state change until drained.
+    let q = Queue()
+    q.onDirty = {
+        for t in q.tasks {
+            print("task \(t.id) \((t.target as NSString).lastPathComponent): \(t.state)")
+        }
+        print("-- remaining=\(q.remaining) done=\(q.completed)/\(q.total) failures=\(q.failures.count)")
+    }
+    try! q.start()
+    q.enqueue(targets: ["/tmp/a.txt", "/tmp/b.txt", "/tmp/c.txt"])
+    let deadline = Date().addingTimeInterval(30)
+    while Date() < deadline, q.remaining > 0 || q.tasks.isEmpty {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+    }
+    print("SELFTEST DONE remaining=\(q.remaining) done=\(q.completed)/\(q.total)")
+    exit(q.remaining == 0 ? 0 : 4)
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let controller = NotchController()
+controller.run()
+app.run()
