@@ -240,6 +240,27 @@ if args.contains("indextest") {
     check("vector remove", vs.topK(query: [1, 0, 0], k: 3).allSatisfy { $0.chunkId != 1 })
     check("vector stats", vs.stats().loaded == 2)
 
+    // ModelGateway offline parts: JSON extraction, schema validation,
+    // token estimate, settings mapping, budget accounting.
+    let j1 = StructuredOutput.extractJSON("prose ```json\n{\"a\": {\"b\": \"x}\"}, \"c\": 1}\n```")
+    check("extractJSON fenced nested", j1?["a"] != nil && (j1?["c"] as? Int) == 1)
+    let jNone = StructuredOutput.extractJSON("no json here")
+    check("extractJSON none", jNone == nil)
+    check("validate required", (try? StructuredOutput.validate(["a": "x", "b": 1], required: ["a", "b"])) != nil)
+    check("validate missing throws", (try? StructuredOutput.validate(["a": "x"], required: ["a", "b"])) == nil)
+    check("token estimate CJK", OpenAICompatibleProvider.estimateTokens("中文测试") >= 4)
+    check("token estimate latin", OpenAICompatibleProvider.estimateTokens("abcd") == 1)
+    var s2 = AppSettings()
+    s2.chat.base_url = "http://x/v1"; s2.chat.model = "m"
+    check("gateway settings mapping", ModelGateway.settings(for: "chat", in: s2).model == "m")
+    let gw = ModelGateway(settings: s2, usageStore: store)
+    check("gateway configured", gw.isConfigured("chat"))
+    check("gateway unconfigured", !gw.isConfigured("embedding"))
+    s2.daily_call_limit = 5
+    let gw2 = ModelGateway(settings: s2, usageStore: store)
+    gw2.recordUsage(capability: "chat", calls: 3, tokens: 150) // +3 from earlier indextest
+    check("budget exceeded", gw2.budgetExceeded())
+
     try? FileManager.default.removeItem(at: tmp)
     try? FileManager.default.removeItem(at: cacheTmp)
     print(fails == 0 ? "INDEXTEST OK" : "INDEXTEST FAILS=\(fails)")

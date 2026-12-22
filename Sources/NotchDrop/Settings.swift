@@ -17,11 +17,20 @@ struct CapabilitySettings: Codable {
 }
 
 struct AppSettings: Codable {
+    // Conversion-time capabilities (Python engine reads the same file).
     var vision = CapabilitySettings()
     var transcribe = CapabilitySettings()
     var summary = CapabilitySettings()
     var summarize = false
     var output_dir = ""
+    // Model Gateway capabilities (DESIGN_RAG.md §6): Swift side.
+    var chat = CapabilitySettings()
+    var embedding = CapabilitySettings()
+    var search = CapabilitySettings()
+    var library_dir = ""
+    /// Daily budget: 0 = unlimited. Background tasks pause when exceeded.
+    var daily_call_limit = 0
+    var daily_token_limit = 0
 
     // Lenient: missing keys fall back to defaults instead of failing the decode.
     init() {}
@@ -31,8 +40,14 @@ struct AppSettings: Codable {
         vision = try c.decodeIfPresent(CapabilitySettings.self, forKey: .vision) ?? CapabilitySettings()
         transcribe = try c.decodeIfPresent(CapabilitySettings.self, forKey: .transcribe) ?? CapabilitySettings()
         summary = try c.decodeIfPresent(CapabilitySettings.self, forKey: .summary) ?? CapabilitySettings()
+        chat = try c.decodeIfPresent(CapabilitySettings.self, forKey: .chat) ?? CapabilitySettings()
+        embedding = try c.decodeIfPresent(CapabilitySettings.self, forKey: .embedding) ?? CapabilitySettings()
+        search = try c.decodeIfPresent(CapabilitySettings.self, forKey: .search) ?? CapabilitySettings()
         summarize = try c.decodeIfPresent(Bool.self, forKey: .summarize) ?? false
         output_dir = try c.decodeIfPresent(String.self, forKey: .output_dir) ?? ""
+        library_dir = try c.decodeIfPresent(String.self, forKey: .library_dir) ?? ""
+        daily_call_limit = try c.decodeIfPresent(Int.self, forKey: .daily_call_limit) ?? 0
+        daily_token_limit = try c.decodeIfPresent(Int.self, forKey: .daily_token_limit) ?? 0
     }
 }
 
