@@ -2,6 +2,7 @@
 import base64
 import os
 import re
+import tempfile
 import shutil
 import subprocess
 
@@ -47,30 +48,34 @@ def pdf(target: str, options: dict, progress) -> str:
     text = (r.stdout or "").strip()
     if text:
         return text
-    # scan: rasterize pages, OCR each through the vision model
+    # scan: rasterize pages, OCR each through the vision model.
+    # Per-task temp dir: two concurrent PDF conversions no longer collide.
     pdftoppm = _which("pdftoppm")
     if not pdftoppm:
         raise ConverterError("poppler missing (pdftoppm) — install: brew install poppler")
-    out = subprocess.run([pdftoppm, "-png", "-r", "150", target, "/tmp/notchdrop_pdf_page"],
-                         capture_output=True, text=True)
-    pages = sorted(p for p in os.listdir("/tmp")
-                   if p.startswith("notchdrop_pdf_page") and p.endswith(".png"))
-    if not pages:
-        raise ConverterError(f"no text layer and no pages rasterized: {r.stderr.strip()[:200]}")
-    p = vision_provider()
-    parts = []
-    for i, pg in enumerate(pages, 1):
-        with open(os.path.join("/tmp", pg), "rb") as f:
-            b64 = base64.b64encode(f.read()).decode()
-        parts.append(f"--- page {i} ---\n" + p.chat([{
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "逐字转录图中所有文字,保持原语言,不要解释。"},
-                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
-            ],
-        }]))
-        os.remove(os.path.join("/tmp", pg))
-    return "\n\n".join(parts)
+    tmpd = tempfile.mkdtemp(prefix="notchdrop_pdf_")
+    try:
+        out = subprocess.run([pdftoppm, "-png", "-r", "150", target,
+                              os.path.join(tmpd, "page")],
+                             capture_output=True, text=True)
+        pages = sorted(p for p in os.listdir(tmpd) if p.endswith(".png"))
+        if not pages:
+            raise ConverterError(f"no text layer and no pages rasterized: {r.stderr.strip()[:200]}")
+        p = vision_provider()
+        parts = []
+        for i, pg in enumerate(pages, 1):
+            with open(os.path.join(tmpd, pg), "rb") as f:
+                b64 = base64.b64encode(f.read()).decode()
+            parts.append(f"--- page {i} ---\n" + p.chat([{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "逐字转录图中所有文字,保持原语言,不要解释。"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                ],
+            }]))
+        return "\n\n".join(parts)
+    finally:
+        shutil.rmtree(tmpd, ignore_errors=True)
 
 
 @register("url")

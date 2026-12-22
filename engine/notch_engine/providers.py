@@ -2,11 +2,14 @@
 
 OpenAI-compatible: base_url + api_key + model. Keys live in the macOS
 keychain (service io.lovsld.notchdrop); env vars override. Never log a key.
+No personal defaults: an unconfigured capability raises a readable error.
 """
 import json
 import os
 import subprocess
 import urllib.request
+
+from .registry import ConverterError
 
 KEYCHAIN_SERVICE = "io.lovsld.notchdrop"
 
@@ -51,28 +54,32 @@ def load_settings() -> dict:
         return {}
 
 
-def _cap(name: str, default_base: str, default_model: str) -> Provider:
+def _cap(name: str) -> Provider:
+    """Provider for a capability, purely settings/env/keychain driven —
+    no personal defaults (no hostname, no magic key). Missing base_url
+    surfaces as a readable error at call time, not a silent guess."""
     cfg = load_settings().get(name) or {}
-    return Provider(
-        cfg.get("base_url") or os.environ.get(f"NOTCH_{name.upper()}_BASE_URL", default_base),
-        os.environ.get(f"NOTCH_{name.upper()}_KEY") or keychain_get(f"{name}-key") or "1993",
-        cfg.get("model") or os.environ.get(f"NOTCH_{name.upper()}_MODEL", default_model),
-    )
+    up = name.upper()
+    base = cfg.get("base_url") or os.environ.get(f"NOTCH_{up}_BASE_URL") or ""
+    key = os.environ.get(f"NOTCH_{up}_KEY") or keychain_get(f"{name}-key") or ""
+    model = cfg.get("model") or os.environ.get(f"NOTCH_{up}_MODEL") or ""
+    return Provider(base, key, model)
+
+
+def _check(p: Provider, name: str) -> Provider:
+    if not p.base_url or not p.model:
+        raise ConverterError(
+            f"{name} capability not configured — set base_url and model "
+            f"in settings.json (or NOTCH_{name.upper()}_BASE_URL/_MODEL)")
+    return p
 
 
 def vision_provider() -> Provider:
-    return Provider(
-        os.environ.get("NOTCH_VISION_BASE_URL",
-                       "http://lovslds-macbook-pro.taile9674b.ts.net:8000/v1"),
-        os.environ.get("NOTCH_VISION_KEY") or keychain_get("vision") or "1993",
-        # VLM model (Qwen3.8-Flash-Next-…-vlm) 507s when RAM-tight; Qwen4 OCRs CJK/EN/JP fine.
-        os.environ.get("NOTCH_VISION_MODEL", "Qwen4-35B-A3B-Unbound-MLX-8bit"),
-    )
+    return _check(_cap("vision"), "vision")
 
 
 def summary_provider() -> Provider:
-    return _cap("summary", "http://lovslds-macbook-pro.taile9674b.ts.net:8000/v1",
-                "Qwen4-35B-A3B-Unbound-MLX-8bit")
+    return _check(_cap("summary"), "summary")
 
 
 def transcribe_cloud(path: str) -> str:

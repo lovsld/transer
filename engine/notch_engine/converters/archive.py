@@ -45,8 +45,18 @@ def archive(target: str, options: dict, progress) -> str:
         if zipfile.is_zipfile(target):
             with zipfile.ZipFile(target) as z:
                 z.extractall(tmpd)
-                members = [os.path.join(tmpd, n) for n in z.namelist()
-                           if not n.endswith("/")]
+                members = []
+                root = os.path.realpath(tmpd)
+                for n in z.namelist():
+                    if n.endswith("/"):
+                        continue
+                    # Path-traversal guard: `../` entries and absolute paths
+                    # must not escape the extraction dir (zipfile.extractall
+                    # keeps them, unlike tarfile's data filter).
+                    p = os.path.realpath(os.path.join(tmpd, n))
+                    if p != root and not p.startswith(root + os.sep):
+                        continue  # silently skip escapees
+                    members.append(p)
         elif tarfile.is_tarfile(target):
             with tarfile.open(target) as t:
                 t.extractall(tmpd, filter="data")
@@ -107,7 +117,7 @@ def mail(target: str, options: dict, progress) -> str:
     tmpd = tempfile.mkdtemp(prefix="notchdrop_mail_")
     try:
         for fn, data in attachments:
-            p = os.path.join(tmpd, fn)
+            p = os.path.join(tmpd, os.path.basename(fn))  # basename: no ../ escape
             with open(p, "wb") as f:
                 f.write(data)
             parts.append(f"--- {fn} ---\n" + _recurse(p, options, 0, [MAX_TOTAL]))
