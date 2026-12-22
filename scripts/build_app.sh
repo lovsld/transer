@@ -36,6 +36,34 @@ PLIST
 rm -rf "$APP/Contents/Resources/engine"
 cp -R "$ROOT/engine" "$APP/Contents/Resources/engine"
 rm -rf "$APP/Contents/Resources/engine/.venv"
+rm -rf "$APP/Contents/Resources/engine/tests"
+
+# Self-contained Python (DESIGN_RAG.md §12.7): python-build-standalone is
+# relocatable, so the bundle needs no first-launch network. Cached under
+# build/pythons; vendored pip packages under build/vendor (installed once).
+PYVER=3.13.0
+PYTAG=20241016
+PBS="$ROOT/build/pythons"
+mkdir -p "$PBS"
+if [ ! -x "$PBS/python/bin/python3" ]; then
+  echo "fetching python-build-standalone ${PYVER}…"
+  curl -sL -o "$PBS/cpython.tar.gz" \
+    "https://github.com/astral-sh/python-build-standalone/releases/download/$PYTAG/cpython-$PYVER+$PYTAG-aarch64-apple-darwin-install_only.tar.gz"
+  tar xzf "$PBS/cpython.tar.gz" -C "$PBS"   # extracts to python/
+  rm "$PBS/cpython.tar.gz"
+fi
+VENDOR="$ROOT/build/vendor"
+if [ ! -d "$VENDOR/trafilatura" ]; then
+  echo "vendoring engine deps (first time)…"
+  "$PBS/python/bin/python3" -m pip install --quiet --target "$VENDOR" \
+    trafilatura extract_msg beautifulsoup4
+fi
+rm -rf "$APP/Contents/Resources/python"
+rm -rf "$APP/Contents/Resources/python.tmp"
+cp -R "$PBS/python" "$APP/Contents/Resources/python.tmp"
+mv "$APP/Contents/Resources/python.tmp" "$APP/Contents/Resources/python"
+rm -rf "$APP/Contents/Resources/engine/_vendor"
+cp -R "$VENDOR" "$APP/Contents/Resources/engine/_vendor"
 
 codesign --force --sign - "$APP"
-echo "built: $APP"
+echo "built: $APP ($(du -sh "$APP" | cut -f1))"

@@ -36,11 +36,23 @@ final class EngineClient {
     }
 
     static func pythonBinary() -> URL {
-        let bundled = engineDir().appendingPathComponent(".venv/bin/python")
-        if FileManager.default.isExecutableFile(atPath: bundled.path) { return bundled }
-        // Bundled engine ships without a venv; fall back to the dev checkout.
+        let venv = engineDir().appendingPathComponent(".venv/bin/python")
+        if FileManager.default.isExecutableFile(atPath: venv.path) { return venv }
+        // Bundled self-contained interpreter (python-build-standalone).
+        let bundled = Bundle.main.resourceURL?.appendingPathComponent("python/bin/python3")
+        if let bundled, FileManager.default.isExecutableFile(atPath: bundled.path) {
+            return bundled
+        }
         return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("notch-drop/engine/.venv/bin/python")
+    }
+
+    /// PYTHONPATH for the bundled interpreter (vendored site-packages);
+    /// nil for venv-based dev setups.
+    static func vendorPath() -> String? {
+        let v = Bundle.main.resourceURL?.appendingPathComponent("engine/_vendor")
+        if let v, FileManager.default.fileExists(atPath: v.path) { return v.path }
+        return nil
     }
 
     func start() throws {
@@ -53,6 +65,11 @@ final class EngineClient {
         p.executableURL = py
         p.arguments = ["-m", "notch_engine.server"]
         p.currentDirectoryURL = Self.engineDir()
+        if let vendor = Self.vendorPath() {
+            var env = ProcessInfo.processInfo.environment
+            env["PYTHONPATH"] = vendor
+            p.environment = env
+        }
         p.standardInput = stdinPipe
         p.standardOutput = stdoutPipe
         p.standardError = stderrPipe
