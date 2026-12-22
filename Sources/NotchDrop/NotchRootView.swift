@@ -72,7 +72,7 @@ struct NotchRootView: View {
                 Image(systemName: "arrow.down.doc.fill")
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundColor(model.state == .targeted ? .green : .white)
-                Text("松手转文字")
+                Text(Strings.dropHint)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(.white)
             }
@@ -81,7 +81,7 @@ struct NotchRootView: View {
         case .working, .failed:
             compactContent
         case .done:
-            Text(model.failures.isEmpty ? "完成" : "完成,\(model.failures.count) 失败")
+            Text(model.failures.isEmpty ? Strings.done : Strings.doneWithFailures(model.failures.count))
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundColor(.white)
                 .frame(maxHeight: .infinity, alignment: .bottom)
@@ -135,7 +135,7 @@ struct NotchRootView: View {
             }
             .frame(maxHeight: 4 * 26)
             Button(action: onClearFailures) {
-                Text("清除")
+                Text(Strings.clearFailures)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.white)
                     .padding(.horizontal, 12)
