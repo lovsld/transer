@@ -1,0 +1,278 @@
+import Foundation
+
+/// SQLite index over the Library — a rebuildable cache (files are the source
+/// of truth). Schema per DESIGN_RAG.md §3.2: documents / chunks / FTS5
+/// (NLTokenizer-pretokenized) / vectors / tags / categories / links /
+/// jobs / corrections / usage. Deleting the file and rebuilding from
+/// library/+topics/ must reproduce the same documents and search results.
+final class IndexStore {
+    let db: DB
+    /// Embedding model the vectors in THIS index belong to; vectors of
+    /// different models never mix (rebuild on change).
+    var embeddingModel: String {
+        get {
+            var v = ""
+            _ = try? db.stmt("SELECT value FROM meta WHERE key='embedding_model'")
+                .each { v = $0.string(0) ?? "" }
+            return v
+        }
+        set {
+            _ = try? db.stmt("INSERT OR REPLACE INTO meta(key,value) VALUES('embedding_model',?)")
+                .bind(1, newValue).run()
+        }
+    }
+
+    init(path: String) throws {
+        db = try DB(path: path)
+        try Self.migrate(db)
+    }
+
+    static func migrate(_ db: DB) throws {
+        try db.exec("""
+        CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS documents(
+            id TEXT PRIMARY KEY, path TEXT, title TEXT, source_type TEXT, source TEXT,
+            created INT, content_hash TEXT, language TEXT, category TEXT,
+            status TEXT, generated INT, kind TEXT, enriched_by TEXT,
+            embedding_model TEXT, indexed_at INT);
+        CREATE TABLE IF NOT EXISTS chunks(
+            id INTEGER PRIMARY KEY, doc_id TEXT, ordinal INT, text TEXT, dim INT);
+        CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+            tokens, doc_id UNINDEXED, chunk_id UNINDEXED);
+        CREATE TABLE IF NOT EXISTS vectors(
+            chunk_id INTEGER PRIMARY KEY, model TEXT, vec BLOB);
+        CREATE TABLE IF NOT EXISTS tags(id INTEGER PRIMARY KEY, doc_id TEXT, tag TEXT);
+        CREATE TABLE IF NOT EXISTS categories(id INTEGER PRIMARY KEY, doc_id TEXT, category TEXT);
+        CREATE TABLE IF NOT EXISTS links(src TEXT, dst TEXT, kind TEXT);
+        CREATE TABLE IF NOT EXISTS jobs(
+            id INTEGER PRIMARY KEY, doc_id TEXT, stage TEXT, state TEXT,
+            attempts INT, next_at INT, payload TEXT);
+        CREATE TABLE IF NOT EXISTS corrections(
+            id INTEGER PRIMARY KEY, doc_id TEXT, field TEXT, old TEXT, new TEXT, at INT);
+        CREATE TABLE IF NOT EXISTS usage(
+            day TEXT, capability TEXT, calls INT, tokens INT,
+            PRIMARY KEY(day, capability));
+        CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id);
+        CREATE INDEX IF NOT EXISTS idx_tags_doc ON tags(doc_id);
+        CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state, next_at);
+        """)
+    }
+
+    // MARK: documents
+
+    struct DocRow {
+        var id: String
+        var path: String
+        var title: String
+        var sourceType: String
+        var contentHash: String
+        var status: String
+    }
+
+    func upsertDocument(_ d: DocRow, category: String?, tags: [String],
+                        language: String?, generated: Bool, kind: String) throws {
+        try db.transaction { db in
+            try db.stmt("""
+            INSERT INTO documents(id,path,title,source_type,source,created,content_hash,
+                language,category,status,generated,kind,enriched_by,embedding_model,indexed_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET path=excluded.path, title=excluded.title,
+                source_type=excluded.source_type, source=excluded.source,
+                content_hash=excluded.content_hash, language=excluded.language,
+                category=excluded.category, status=excluded.status,
+                generated=excluded.generated, kind=excluded.kind,
+                enriched_by=excluded.enriched_by, embedding_model=excluded.embedding_model,
+                indexed_at=excluded.indexed_at
+            """)
+            .bind(1, d.id).bind(2, d.path).bind(3, d.title).bind(4, d.sourceType)
+            .bind(5, d.path).bind(6, Int(Date().timeIntervalSince1970))
+            .bind(7, d.contentHash).bind(8, language).bind(9, category)
+            .bind(10, d.status).bind(11, generated ? 1 : 0).bind(12, kind)
+            .bind(13, "").bind(14, embeddingModel).bind(15, Int(Date().timeIntervalSince1970))
+            .run()
+            try db.stmt("DELETE FROM tags WHERE doc_id=?").bind(1, d.id).run()
+            for t in tags {
+                try db.stmt("INSERT INTO tags(doc_id,tag) VALUES(?,?)")
+                    .bind(1, d.id).bind(2, t).run()
+            }
+        }
+    }
+
+    func deleteDocument(id: String) throws {
+        try db.transaction { db in
+            try db.stmt("DELETE FROM documents WHERE id=?").bind(1, id).run()
+            try db.stmt("DELETE FROM chunks WHERE doc_id=?").bind(1, id).run()
+            try db.stmt("DELETE FROM chunks_fts WHERE doc_id=?").bind(1, id).run()
+            try db.stmt("""
+            DELETE FROM vectors WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id=?)
+            """).bind(1, id).run()
+            try db.stmt("DELETE FROM tags WHERE doc_id=?").bind(1, id).run()
+            try db.stmt("DELETE FROM links WHERE src=? OR dst=?").bind(1, id).bind(2, id).run()
+        }
+    }
+
+    func documentCount() -> Int {
+        var n = 0
+        _ = try? db.stmt("SELECT COUNT(*) FROM documents").each { n = $0.int(0) }
+        return n
+    }
+
+    func allDocumentIds() -> [String] {
+        var out: [String] = []
+        _ = try? db.stmt("SELECT id FROM documents ORDER BY id").each { out.append($0.string(0) ?? "") }
+        return out
+    }
+
+    // MARK: chunks + FTS
+
+    /// Replace a document's chunks; `texts` become FTS rows (pretokenized).
+    func setChunks(docId: String, texts: [String], vectors: [Data] = []) throws {
+        try db.transaction { db in
+            let old = try db.stmt("SELECT id FROM chunks WHERE doc_id=?").bind(1, docId)
+            var oldIds: [Int] = []
+            try old.each { oldIds.append($0.int(0)) }
+            try db.stmt("DELETE FROM chunks WHERE doc_id=?").bind(1, docId).run()
+            try db.stmt("DELETE FROM chunks_fts WHERE doc_id=?").bind(1, docId).run()
+            for cid in oldIds {
+                try db.stmt("DELETE FROM vectors WHERE chunk_id=?").bind(1, cid).run()
+            }
+            for (i, text) in texts.enumerated() {
+                try db.stmt("INSERT INTO chunks(doc_id,ordinal,text,dim) VALUES(?,?,?,?)")
+                    .bind(1, docId).bind(2, i).bind(3, text).bind(4, 0).run()
+                let chunkId = db.lastInsertRowId
+                try db.stmt("INSERT INTO chunks_fts(tokens,doc_id,chunk_id) VALUES(?,?,?)")
+                    .bind(1, Tokenizer.ftsValue(text)).bind(2, docId).bind(3, chunkId).run()
+            }
+            for (i, vec) in vectors.enumerated() where i < texts.count {
+                let cid = try db.stmt("SELECT id FROM chunks WHERE doc_id=? AND ordinal=?")
+                    .bind(1, docId).bind(2, i)
+                var id = 0
+                try cid.each { id = $0.int(0) }
+                try db.stmt("INSERT OR REPLACE INTO vectors(chunk_id,model,vec) VALUES(?,?,?)")
+                    .bind(1, id).bind(2, embeddingModel).bind(3, vec).run()
+            }
+        }
+    }
+
+    struct SearchHit { var docId: String; var chunkId: Int; var score: Double }
+
+    /// FTS5 search; the query is NLTokenizer-pretokenized and OR-ed, ranked
+    /// by bm25. Empty query → empty result.
+    func search(_ query: String, limit: Int = 20) throws -> [SearchHit] {
+        let q = Tokenizer.ftsQuery(query)
+        guard !q.isEmpty else { return [] }
+        var out: [SearchHit] = []
+        try db.stmt("""
+        SELECT doc_id, chunk_id, bm25(chunks_fts) AS score FROM chunks_fts
+        WHERE chunks_fts MATCH ? ORDER BY score LIMIT ?
+        """).bind(1, q).bind(2, limit).each { row in
+            out.append(SearchHit(docId: row.string(0) ?? "", chunkId: row.int(1),
+                                 score: row.double(2)))
+        }
+        return out
+    }
+
+    // MARK: jobs (persistent queue — crash-safe across convert/enrich/embed)
+
+    struct Job { var id: Int; var docId: String; var stage: String; var payload: String? }
+
+    func enqueueJob(docId: String, stage: String, payload: String? = nil) {
+        _ = try? db.stmt("INSERT INTO jobs(doc_id,stage,state,attempts,next_at,payload) VALUES(?,?,?,0,?,?)")
+            .bind(1, docId).bind(2, stage).bind(3, "pending")
+            .bind(4, Int(Date().timeIntervalSince1970)).bind(5, payload).run()
+    }
+
+    func claimJobs(stage: String, limit: Int) -> [Job] {
+        var out: [Job] = []
+        let now = Int(Date().timeIntervalSince1970)
+        try? db.transaction { db in
+            try db.stmt("""
+            SELECT id,doc_id,stage,payload FROM jobs
+            WHERE stage=? AND state IN ('pending','running') AND next_at<=?
+            ORDER BY id LIMIT ?
+            """).bind(1, stage).bind(2, now).bind(3, limit).each { row in
+                out.append(Job(id: row.int(0), docId: row.string(1) ?? "",
+                               stage: row.string(2) ?? "", payload: row.string(3)))
+            }
+            for j in out {
+                try db.stmt("UPDATE jobs SET state='running', attempts=attempts+1 WHERE id=?")
+                    .bind(1, j.id).run()
+            }
+        }
+        return out
+    }
+
+    func completeJob(_ id: Int) {
+        _ = try? db.stmt("UPDATE jobs SET state='done' WHERE id=?").bind(1, id).run()
+    }
+
+    /// Failure with exponential backoff; after `maxAttempts` → 'failed'
+    /// (user decides; never an infinite retry loop).
+    func retryOrFail(_ id: Int, maxAttempts: Int = 5) {
+        var attempts = 0
+        _ = try? db.stmt("SELECT attempts FROM jobs WHERE id=?").bind(1, id).each { attempts = $0.int(0) }
+        if attempts >= maxAttempts {
+            _ = try? db.stmt("UPDATE jobs SET state='failed' WHERE id=?").bind(1, id).run()
+        } else {
+            let delay = min(3600, 30 * (1 << min(attempts, 6)))
+            _ = try? db.stmt("UPDATE jobs SET state='pending', next_at=? WHERE id=?")
+                .bind(1, Int(Date().timeIntervalSince1970) + delay).bind(2, id).run()
+        }
+    }
+
+    func jobState(docId: String, stage: String) -> String? {
+        var s: String?
+        _ = try? db.stmt("SELECT state FROM jobs WHERE doc_id=? AND stage=? ORDER BY id DESC LIMIT 1")
+            .bind(1, docId).bind(2, stage).each { s = $0.string(0) }
+        return s
+    }
+
+    // MARK: corrections / usage
+
+    func recordCorrection(docId: String, field: String, old: String, new: String) {
+        _ = try? db.stmt("INSERT INTO corrections(doc_id,field,old,new,at) VALUES(?,?,?,?,?)")
+            .bind(1, docId).bind(2, field).bind(3, old).bind(4, new)
+            .bind(5, Int(Date().timeIntervalSince1970)).run()
+    }
+
+    /// Corrections drive the enrichment prompt: recent (field, old→new)
+    /// pairs become few-shot examples so classification learns the user.
+    func recentCorrections(field: String, limit: Int = 5) -> [(old: String, new: String)] {
+        var out: [(String, String)] = []
+        _ = try? db.stmt("SELECT old,new FROM corrections WHERE field=? ORDER BY id DESC LIMIT ?")
+            .bind(1, field).bind(2, limit).each { out.append(($0.string(0) ?? "", $0.string(1) ?? "")) }
+        return out
+    }
+
+    func addUsage(capability: String, calls: Int, tokens: Int) {
+        let day = Self.dayString()
+        _ = try? db.stmt("""
+        INSERT INTO usage(day,capability,calls,tokens) VALUES(?,?,?,?)
+        ON CONFLICT(day,capability) DO UPDATE SET calls=calls+excluded.calls,
+            tokens=tokens+excluded.tokens
+        """).bind(1, day).bind(2, capability).bind(3, calls).bind(4, tokens).run()
+    }
+
+    func usageToday(capability: String) -> (calls: Int, tokens: Int) {
+        var c = (0, 0)
+        _ = try? db.stmt("SELECT calls,tokens FROM usage WHERE day=? AND capability=?")
+            .bind(1, Self.dayString()).bind(2, capability).each { c = ($0.int(0), $0.int(1)) }
+        return c
+    }
+
+    static func dayString(_ date: Date = Date()) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: date)
+    }
+
+    /// Drop everything except meta — the "rebuild from files" entry point.
+    func clearForRebuild() throws {
+        try db.transaction { db in
+            for t in ["documents", "chunks", "chunks_fts", "vectors", "tags",
+                      "categories", "links", "corrections"] {
+                try db.exec("DELETE FROM \(t)")
+            }
+        }
+    }
+}

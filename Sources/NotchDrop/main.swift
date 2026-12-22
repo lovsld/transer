@@ -143,6 +143,87 @@ if args.contains("libtest") {
     exit(fails == 0 ? 0 : 5)
 }
 
+if args.contains("indextest") {
+    // Headless checks for IndexStore + Tokenizer: CJK recall, jobs queue,
+    // corrections, usage, rebuild consistency (clear → re-upsert → same hits).
+    var fails = 0
+    func check(_ name: String, _ cond: Bool) {
+        print("\(cond ? "ok  " : "FAIL") \(name)")
+        if !cond { fails += 1 }
+    }
+
+    check("tokenizer CJK splits", Tokenizer.tokens("日本語のテスト").count >= 2)
+    check("tokenizer latin lowercases", Tokenizer.tokens("Hello World") == ["hello", "world"])
+
+    let tmp = FileManager.default.temporaryDirectory
+        .appendingPathComponent("indextest-\(UInt64.random(in: 0...UInt64.max)).sqlite")
+    let store = try! IndexStore(path: tmp.path)
+    store.embeddingModel = "test-embed-v1"
+    check("embedding model persisted", store.embeddingModel == "test-embed-v1")
+
+    let docs: [(String, String, [String])] = [
+        ("d1", "日本語のテキスト処理と埋め込み", ["JLPT", "NLP"]),
+        ("d2", "中文分词与全文检索的性能测试", ["搜索"]),
+        ("d3", "Swift concurrency and actors explained", ["swift"]),
+    ]
+    for (id, text, tags) in docs {
+        try! store.upsertDocument(.init(id: id, path: "/tmp/\(id).md", title: text,
+                                        sourceType: "file", contentHash: "sha256:\(id)",
+                                        status: "indexed"),
+                                  category: nil, tags: tags, language: nil,
+                                  generated: false, kind: "original")
+        try! store.setChunks(docId: id, texts: [text])
+    }
+    check("doc count", store.documentCount() == 3)
+
+    // CJK recall: query 中文 must hit d2; 日本語 must hit d1
+    let hitsJa = try! store.search("日本語")
+    check("ja recall", hitsJa.contains { $0.docId == "d1" })
+    let hitsZh = try! store.search("分词")
+    check("zh recall", hitsZh.contains { $0.docId == "d2" })
+    let hitsEn = try! store.search("actors")
+    check("en recall", hitsEn.contains { $0.docId == "d3" })
+    check("no-hit query empty", try! store.search("zzzqqq").isEmpty)
+
+    // jobs: enqueue → claim → complete; retry backoff → failed after max
+    store.enqueueJob(docId: "d1", stage: "enrich")
+    let jobs = store.claimJobs(stage: "enrich", limit: 5)
+    check("job claimed", jobs.count == 1 && jobs[0].docId == "d1")
+    store.completeJob(jobs[0].id)
+    check("job done", store.jobState(docId: "d1", stage: "enrich") == "done")
+    store.enqueueJob(docId: "d2", stage: "embed")
+    var j2 = store.claimJobs(stage: "embed", limit: 5)
+    store.retryOrFail(j2[0].id, maxAttempts: 1)
+    check("job failed after max attempts", store.jobState(docId: "d2", stage: "embed") == "failed")
+
+    // corrections + usage
+    store.recordCorrection(docId: "d1", field: "category", old: "Misc", new: "学习/NLP")
+    check("correction recorded", store.recentCorrections(field: "category").first?.new == "学习/NLP")
+    store.addUsage(capability: "chat", calls: 2, tokens: 100)
+    store.addUsage(capability: "chat", calls: 1, tokens: 50)
+    let u = store.usageToday(capability: "chat")
+    check("usage accumulates", u.calls == 3 && u.tokens == 150)
+
+    // rebuild consistency: clear → re-upsert from the same data → same hits
+    let before = try! store.search("日本語")
+    try! store.clearForRebuild()
+    check("cleared", store.documentCount() == 0)
+    for (id, text, tags) in docs {
+        try! store.upsertDocument(.init(id: id, path: "/tmp/\(id).md", title: text,
+                                        sourceType: "file", contentHash: "sha256:\(id)",
+                                        status: "indexed"),
+                                  category: nil, tags: tags, language: nil,
+                                  generated: false, kind: "original")
+        try! store.setChunks(docId: id, texts: [text])
+    }
+    let after = try! store.search("日本語")
+    check("rebuild same hits", before.map(\.docId) == after.map(\.docId) && !after.isEmpty)
+
+    try? FileManager.default.removeItem(at: tmp)
+    print(fails == 0 ? "INDEXTEST OK" : "INDEXTEST FAILS=\(fails)")
+    exit(fails == 0 ? 0 : 6)
+}
+
 if args.contains("expand") {
     let paths = args.dropFirst(args.firstIndex(of: "expand")! + 1)
     for p in DropExpander.expand(Array(paths)) { print(p) }
