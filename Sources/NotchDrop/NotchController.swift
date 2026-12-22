@@ -72,8 +72,66 @@ final class NotchController {
         debugLog("panel frame after orderFront: \(panel.frame)")
         monitor.start()
         try? queue.start()
+        wireLibrary()
         if let env = ProcessInfo.processInfo.environment["NOTCH_DEBUG_ENQUEUE"], !env.isEmpty {
             queue.enqueue(targets: env.components(separatedBy: ",").filter { !$0.isEmpty })
+        }
+    }
+
+    // MARK: library wiring
+
+    /// output_mode = "library" (default): conversion results go into the
+    /// Library inbox and the Indexer internalizes them; "file" keeps the
+    /// legacy Output folder (Queue default). The indexer runs on a utility
+    /// queue so the UI never blocks.
+    private lazy var indexerQueue = DispatchQueue(label: "io.lovsld.notchdrop.indexer",
+                                                  qos: .utility)
+    private var indexer: IndexerService?
+
+    private func wireLibrary() {
+        let settings = SettingsStore.load()
+        guard settings.output_mode != "file" else { return }
+        let libRoot: URL = {
+            if let env = ProcessInfo.processInfo.environment["NOTCH_LIBRARY_DIR"] {
+                return URL(fileURLWithPath: env)
+            }
+            if !settings.library_dir.isEmpty { return URL(fileURLWithPath: settings.library_dir) }
+            return FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("NotchDropLibrary")
+        }()
+        let lib = LibraryStore(root: libRoot)
+        try? lib.ensureDirs()
+        guard let idx = try? IndexStore(
+            path: lib.indexDir.appendingPathComponent("index.sqlite").path),
+            let cache = try? EmbeddingCache(
+                path: lib.indexDir.appendingPathComponent("embcache.sqlite").path) else { return }
+        let gw = ModelGateway(settings: settings, usageStore: idx)
+        let vs = ResidentVectorStore(model: idx.embeddingModel, dim: 0)
+        let svc = IndexerService(store: lib, index: idx, cache: cache, gateway: gw, vectors: vs)
+        indexer = svc
+
+        let idGen = { ULID.make() }
+        queue.resultWriter = { [weak lib, weak svc] target, text in
+            guard let lib else { throw NSError(domain: "NotchDrop", code: 9) }
+            let isURL = target.hasPrefix("http://") || target.hasPrefix("https://")
+            let url = try lib.writeNew(
+                id: idGen(), title: (target as NSString).lastPathComponent,
+                sourceType: isURL ? "url" : "file", source: target,
+                body: Data(text.utf8))
+            debugLog("library: wrote inbox/\(url.lastPathComponent)")
+            // Trigger internalization right after each conversion lands.
+            self.indexerQueue.async { [weak svc] in
+                svc?.sweepInbox()
+                let r = svc?.run()
+                debugLog("indexer: post-drop processed=\(r?.processed ?? -1)")
+            }
+            return url.path
+        }
+        // Startup sweep: pick up anything left in inbox/ from previous runs.
+        indexerQueue.async { [weak svc] in
+            svc?.sweepInbox()
+            let r = svc?.run()
+            debugLog("indexer: sweep done processed=\(r?.processed ?? -1)")
         }
     }
 

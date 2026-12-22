@@ -34,6 +34,10 @@ final class Queue {
     var progress: Double { total == 0 ? 0 : Double(completed) / Double(total) }
     private var failuresCleared = false
     private(set) var lastOutput: String?
+    /// Result sink override: (target, markdown) → written-path. Injected by
+    /// NotchController to route conversions into the Library inbox
+    /// (output_mode = "library"); nil keeps the legacy Output folder.
+    var resultWriter: ((String, String) throws -> String)?
     var failures: [(name: String, reason: String)] {
         if failuresCleared { return [] }
         return tasks.compactMap { t in
@@ -73,9 +77,14 @@ final class Queue {
                 case "result":
                     let text = (obj["text"] as? String) ?? ""
                     do {
-                        let url = try Output.write(baseName: self.tasks[cur].target, text: text)
+                        let path: String
+                        if let writer = self.resultWriter {
+                            path = try writer(self.tasks[cur].target, text)
+                        } else {
+                            path = try Output.write(baseName: self.tasks[cur].target, text: text).path
+                        }
                         self.tasks[cur].state = .success
-                        self.lastOutput = url.path
+                        self.lastOutput = path
                     } catch {
                         self.tasks[cur].state = .failure((error as NSError).localizedDescription)
                     }

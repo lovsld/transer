@@ -28,6 +28,9 @@ struct AppSettings: Codable {
     var embedding = CapabilitySettings()
     var search = CapabilitySettings()
     var library_dir = ""
+    /// Conversion output: "library" (default, → inbox → Indexer) or
+    /// "file" (legacy Output folder only).
+    var output_mode = "library"
     /// Daily budget: 0 = unlimited. Background tasks pause when exceeded.
     var daily_call_limit = 0
     var daily_token_limit = 0
@@ -46,6 +49,7 @@ struct AppSettings: Codable {
         summarize = try c.decodeIfPresent(Bool.self, forKey: .summarize) ?? false
         output_dir = try c.decodeIfPresent(String.self, forKey: .output_dir) ?? ""
         library_dir = try c.decodeIfPresent(String.self, forKey: .library_dir) ?? ""
+        output_mode = try c.decodeIfPresent(String.self, forKey: .output_mode) ?? "library"
         daily_call_limit = try c.decodeIfPresent(Int.self, forKey: .daily_call_limit) ?? 0
         daily_token_limit = try c.decodeIfPresent(Int.self, forKey: .daily_token_limit) ?? 0
     }
