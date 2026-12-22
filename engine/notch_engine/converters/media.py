@@ -63,7 +63,10 @@ def pdf(target: str, options: dict, progress) -> str:
             raise ConverterError(f"no text layer and no pages rasterized: {r.stderr.strip()[:200]}")
         p = vision_provider()
         parts = []
+        cancel = options.get("_cancel")
         for i, pg in enumerate(pages, 1):
+            if cancel is not None and cancel.is_set():
+                raise ConverterError("cancelled")
             with open(os.path.join(tmpd, pg), "rb") as f:
                 b64 = base64.b64encode(f.read()).decode()
             parts.append(f"--- page {i} ---\n" + p.chat([{

@@ -87,6 +87,7 @@ final class NotchController {
     private lazy var indexerQueue = DispatchQueue(label: "io.lovsld.notchdrop.indexer",
                                                   qos: .utility)
     private var indexer: IndexerService?
+    private var gateway: ModelGateway?
 
     private func wireLibrary() {
         let settings = SettingsStore.load()
@@ -109,6 +110,11 @@ final class NotchController {
         let vs = ResidentVectorStore(model: idx.embeddingModel, dim: 0)
         let svc = IndexerService(store: lib, index: idx, cache: cache, gateway: gw, vectors: vs)
         indexer = svc
+        gateway = gw
+        // Engine-reported converter usage lands in the same ledger.
+        queue.onUsage = { [weak gw] capability, calls, tokens in
+            gw?.recordUsage(capability: capability, calls: calls, tokens: tokens)
+        }
 
         let idGen = { ULID.make() }
         queue.resultWriter = { [weak lib, weak svc] target, text in

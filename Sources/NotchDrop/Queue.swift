@@ -38,6 +38,9 @@ final class Queue {
     /// NotchController to route conversions into the Library inbox
     /// (output_mode = "library"); nil keeps the legacy Output folder.
     var resultWriter: ((String, String) throws -> String)?
+    /// Engine-reported model usage (converter-internal OCR/transcribe/
+    /// summarize); NotchController feeds this to the ModelGateway ledger.
+    var onUsage: ((String, Int, Int) -> Void)?
     var failures: [(name: String, reason: String)] {
         if failuresCleared { return [] }
         return tasks.compactMap { t in
@@ -91,6 +94,10 @@ final class Queue {
                 case "error":
                     self.failuresCleared = false
                     self.tasks[cur].state = .failure((obj["reason"] as? String) ?? "unknown error")
+                case "usage":
+                    self.onUsage?(obj["capability"] as? String ?? "",
+                                  obj["calls"] as? Int ?? 1, obj["tokens"] as? Int ?? 0)
+                    return // task already finished with result/error
                 default: return
                 }
                 self.running = false

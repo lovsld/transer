@@ -7,6 +7,7 @@ No personal defaults: an unconfigured capability raises a readable error.
 import json
 import os
 import subprocess
+import threading
 import urllib.request
 
 from .registry import ConverterError
@@ -23,11 +24,37 @@ def keychain_get(account: str):
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+"""Usage accumulator: converters call chat() deep inside; the server drains
+this after each task and emits `usage` events so Swift's Gateway remains the
+single budget ledger (DESIGN_RAG.md §4). Thread-safe; tokens estimated when
+the server omits usage fields."""
+USAGE: list = []
+_usage_lock = threading.Lock()
+
+
+def _record_usage(capability: str, model: str, tokens: int) -> None:
+    with _usage_lock:
+        USAGE.append((capability, model, 1, tokens))
+
+
+def drain_usage():
+    with _usage_lock:
+        out = list(USAGE)
+        USAGE.clear()
+        return out
+
+
+def estimate_tokens(s: str) -> int:
+    cjk = sum(1 for ch in s if 0x3000 <= ord(ch) <= 0x9FFF or 0xAC00 <= ord(ch) <= 0xD7AF)
+    return cjk + max(1, (len(s) - cjk) // 4)
+
+
 class Provider:
-    def __init__(self, base_url: str, api_key: str, model: str):
+    def __init__(self, base_url: str, api_key: str, model: str, capability: str = "chat"):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
+        self.capability = capability
 
     def chat(self, messages, max_tokens: int = 1200) -> str:
         body = json.dumps({"model": self.model, "messages": messages,
@@ -38,7 +65,10 @@ class Provider:
                      "Authorization": "Bearer " + self.api_key})
         with urllib.request.urlopen(req, timeout=120) as resp:
             data = json.load(resp)
-        return data["choices"][0]["message"]["content"]
+        content = data["choices"][0]["message"]["content"]
+        tokens = (data.get("usage") or {}).get("total_tokens") or estimate_tokens(content)
+        _record_usage(self.capability, self.model, tokens)
+        return content
 
 
 SETTINGS_PATH = os.path.expanduser(
@@ -63,7 +93,7 @@ def _cap(name: str) -> Provider:
     base = cfg.get("base_url") or os.environ.get(f"NOTCH_{up}_BASE_URL") or ""
     key = os.environ.get(f"NOTCH_{up}_KEY") or keychain_get(f"{name}-key") or ""
     model = cfg.get("model") or os.environ.get(f"NOTCH_{up}_MODEL") or ""
-    return Provider(base, key, model)
+    return Provider(base, key, model, capability=name)
 
 
 def _check(p: Provider, name: str) -> Provider:

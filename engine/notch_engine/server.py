@@ -1,9 +1,68 @@
-"""Engine main loop: read JSON-line requests from stdin, answer on stdout."""
+"""Engine main loop: read JSON-line requests from stdin, answer on stdout.
+
+Concurrency (DESIGN_RAG.md §4): the main loop only reads lines and dispatches;
+each task runs on a worker thread (converters are blocking subprocess/HTTP
+calls). stdout writes are lock-guarded so lines stay intact. Requests may be
+in flight concurrently; `cancel` sets an event the workers check between
+steps. Model usage inside converters is accumulated in providers.USAGE and
+drained as `usage` events after each task, so Swift's Gateway stays the one
+budget ledger.
+"""
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from . import converters  # noqa: F401 — populates REGISTRY
+from . import providers
 from .protocol import emit, read_line
 from .registry import REGISTRY, ConverterError
+
+MAX_WORKERS = 4
+_executor = ThreadPoolExecutor(max_workers=MAX_WORKERS)
+_cancels: dict = {}  # id -> threading.Event
+_lock = threading.Lock()
+
+
+def _emit(obj: dict) -> None:
+    with _lock:
+        emit(obj)
+
+
+def _drain_usage(mid) -> None:
+    for cap, model, calls, tokens in providers.drain_usage():
+        _emit({"id": mid, "kind": "usage", "capability": cap, "model": model,
+               "calls": calls, "tokens": tokens})
+
+
+def _convert(mid: str, msg: dict) -> None:
+    target = msg.get("target", "")
+    opts = dict(msg.get("options") or {})
+    ckind = opts.get("kind") or target
+    fn = REGISTRY.get(ckind)
+    if fn is None:
+        _emit({"id": mid, "kind": "error",
+               "reason": f"no converter for {ckind!r} (registered: {sorted(REGISTRY)})"})
+        return
+    cancel = threading.Event()
+    _cancels[mid] = cancel
+    opts["_cancel"] = cancel
+    try:
+        text = fn(target, opts, lambda frac: _emit({"kind": "progress", "id": mid, "frac": frac}))
+        if cancel.is_set():
+            _emit({"id": mid, "kind": "cancelled"})
+            return
+        if opts.get("summarize"):
+            text += "\n\n## 总结\n" + providers.summary_provider().chat(
+                [{"role": "user", "content": "用中文用三五句话总结以下内容:\n" + text[:6000]}],
+                max_tokens=400)
+        _emit({"id": mid, "kind": "result", "text": text})
+    except ConverterError as e:
+        _emit({"id": mid, "kind": "error", "reason": str(e)})
+    except Exception as e:  # noqa: BLE001 — report, never crash the loop
+        _emit({"id": mid, "kind": "error", "reason": f"{type(e).__name__}: {e}"})
+    finally:
+        _drain_usage(mid)
+        _cancels.pop(mid, None)
 
 
 def main() -> None:
@@ -14,32 +73,15 @@ def main() -> None:
         kind = msg.get("kind")
         mid = msg.get("id")
         if kind == "ping":
-            emit({"kind": "pong", "id": mid})
+            _emit({"kind": "pong", "id": mid})
         elif kind == "convert":
-            target = msg.get("target", "")
-            opts = msg.get("options") or {}
-            ckind = opts.get("kind") or target
-            fn = REGISTRY.get(ckind)
-            if fn is None:
-                emit({"id": mid, "kind": "error",
-                      "reason": f"no converter for {ckind!r} (registered: {sorted(REGISTRY)})"})
-                continue
-            try:
-                opts = msg.get("options") or {}
-                text = fn(target, opts,
-                          lambda frac: emit({"kind": "progress", "id": mid, "frac": frac}))
-                if opts.get("summarize"):
-                    from .providers import summary_provider
-                    text += "\n\n## 总结\n" + summary_provider().chat(
-                        [{"role": "user", "content": "用中文用三五句话总结以下内容:\n" + text[:6000]}],
-                        max_tokens=400)
-                emit({"id": mid, "kind": "result", "text": text})
-            except ConverterError as e:
-                emit({"id": mid, "kind": "error", "reason": str(e)})
-            except Exception as e:  # noqa: BLE001 — report, never crash the loop
-                emit({"id": mid, "kind": "error", "reason": f"{type(e).__name__}: {e}"})
+            _executor.submit(_convert, mid, msg)
+        elif kind == "cancel":
+            ev = _cancels.get(mid)
+            if ev:
+                ev.set()
         else:
-            emit({"id": mid, "kind": "error", "reason": f"unknown kind {kind!r}"})
+            _emit({"id": mid, "kind": "error", "reason": f"unknown kind {kind!r}"})
 
 
 if __name__ == "__main__":

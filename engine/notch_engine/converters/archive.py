@@ -15,6 +15,9 @@ MAX_TOTAL = 200 * 1024 * 1024
 
 
 def _recurse(path: str, opts: dict, depth: int, budget: list) -> str:
+    cancel = opts.get("_cancel")
+    if cancel is not None and cancel.is_set():
+        raise ConverterError("cancelled")
     kind = ext_kind(path)
     if kind == "unknown":
         return f"[skip: unknown type {path}]"
