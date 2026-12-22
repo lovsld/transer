@@ -267,6 +267,51 @@ if args.contains("indextest") {
     exit(fails == 0 ? 0 : 6)
 }
 
+if args.contains("search") {
+    // FTS5 query over the real library index (CLI acceptance without UI).
+    let settings = SettingsStore.load()
+    let libRoot: URL = {
+        if let env = ProcessInfo.processInfo.environment["NOTCH_LIBRARY_DIR"] {
+            return URL(fileURLWithPath: env)
+        }
+        if !settings.library_dir.isEmpty { return URL(fileURLWithPath: settings.library_dir) }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("NotchDropLibrary")
+    }()
+    let lib = LibraryStore(root: libRoot)
+    guard let idx = try? IndexStore(path: lib.indexDir.appendingPathComponent("index.sqlite").path) else {
+        print("no index — run `NotchDrop index` first"); exit(8)
+    }
+    let q = args.dropFirst(args.firstIndex(of: "search")! + 1).joined(separator: " ")
+    let hits = (try? idx.search(q, limit: 10)) ?? []
+    for h in hits { print("\(h.docId)  score=\(h.score)") }
+    print(hits.isEmpty ? "NO HITS" : "\(hits.count) hit(s)")
+    exit(0)
+}
+
+if args.contains("index") {
+    // Run the indexer pipeline over the real library (NOTCH_LIBRARY_DIR /
+    // settings library_dir). Unconfigured chat/embedding = FTS5-only mode.
+    let settings = SettingsStore.load()
+    let libRoot: URL = {
+        if let env = ProcessInfo.processInfo.environment["NOTCH_LIBRARY_DIR"] {
+            return URL(fileURLWithPath: env)
+        }
+        if !settings.library_dir.isEmpty { return URL(fileURLWithPath: settings.library_dir) }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("NotchDropLibrary")
+    }()
+    let lib = LibraryStore(root: libRoot)
+    try? lib.ensureDirs()
+    let idx = try! IndexStore(path: lib.indexDir.appendingPathComponent("index.sqlite").path)
+    let cache = try! EmbeddingCache(path: lib.indexDir.appendingPathComponent("embcache.sqlite").path)
+    let gw = ModelGateway(settings: settings, usageStore: idx)
+    let vs = ResidentVectorStore(model: idx.embeddingModel, dim: 0)
+    let indexer = IndexerService(store: lib, index: idx, cache: cache, gateway: gw, vectors: vs)
+    indexer.sweepInbox()
+    let r = indexer.run()
+    print("INDEX done processed=\(r.processed) skipped=\(r.skipped) failed=\(r.failed) docs=\(idx.documentCount())")
+    exit(r.failed == 0 ? 0 : 7)
+}
+
 if args.contains("expand") {
     let paths = args.dropFirst(args.firstIndex(of: "expand")! + 1)
     for p in DropExpander.expand(Array(paths)) { print(p) }
