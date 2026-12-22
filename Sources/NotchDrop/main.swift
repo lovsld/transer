@@ -63,6 +63,86 @@ if args.contains("selftest") {
     exit(q.remaining == 0 ? 0 : 4)
 }
 
+if args.contains("libtest") {
+    // Headless checks for the Library layer: ULID ordering, frontmatter
+    // round-trip (unknown fields / block scalars), body-only hashing,
+    // inbox→library move, pre-write hash guard.
+    var fails = 0
+    func check(_ name: String, _ cond: Bool) {
+        print("\(cond ? "ok  " : "FAIL") \(name)")
+        if !cond { fails += 1 }
+    }
+
+    // ULID: monotonic + lexicographic order = time order
+    let u1 = ULID.make(), u2 = ULID.make()
+    check("ulid unique/ordered", u1 != u2 && u1 < u2)
+    check("ulid charset", u1.count == 26 && u1.allSatisfy { "0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains($0) })
+
+    // Frontmatter round-trip with unknown fields, block scalar, comments, CJK
+    let sample = """
+    ---
+    id: 01JTEST
+    title: "日本語: テスト"
+    tags: [JLPT, 语法]
+    notes: |
+      多行:值
+      第二行
+    # user comment
+    custom_field: whatever
+    ---
+    正文 first line
+    正文 second line
+    """
+    guard var fm = Frontmatter.parse(Data(sample.utf8)) else { check("fm parse", false); exit(1) }
+    check("fm parse", true)
+    check("fm known field", fm.string("id") == "01JTEST")
+    check("fm quoted CJK", fm.string("title") == "日本語: テスト")
+    check("fm list", fm.list("tags") == ["JLPT", "语法"])
+    check("fm body bytes", String(data: fm.body, encoding: .utf8)?.hasPrefix("正文 first line\n正文 second line") == true)
+    let rt = fm.serialize()
+    check("fm round-trip verbatim", String(data: rt, encoding: .utf8) == sample)
+    fm.set("summary", "摘要: 带冒号")
+    fm.setList("tags", ["JLPT", "语法", "新,逗号"])
+    let fm2 = Frontmatter.parse(fm.serialize())!
+    check("fm update keeps unknown", fm2.string("custom_field") == "whatever")
+    check("fm update keeps comment",
+          String(data: fm.serialize(), encoding: .utf8)?.contains("# user comment") == true)
+    check("fm updated scalar", fm2.string("summary") == "摘要: 带冒号")
+    check("fm updated list", fm2.list("tags") == ["JLPT", "语法", "新,逗号"])
+
+    // content_hash covers body only
+    let h1 = LibraryStore.contentHash(Data("abc".utf8))
+    let h2 = LibraryStore.contentHash(Data("abcd".utf8))
+    check("hash differs on body change", h1 != h2 && h1.hasPrefix("sha256:"))
+
+    // writeNew → readDocument → updateFrontmatter → moveToLibrary → trash
+    let tmp = FileManager.default.temporaryDirectory
+        .appendingPathComponent("libtest-\(UInt64.random(in: 0...UInt64.max))")
+    let store = LibraryStore(root: tmp)
+    let url = try! store.writeNew(id: "01JTESTDOC", title: "测试/文档 Doc", sourceType: "file",
+                                  source: "/tmp/x.md", body: Data("正文".utf8))
+    check("writeNew in inbox", url.deletingLastPathComponent().lastPathComponent == "inbox")
+    let doc = try! store.readDocument(at: url)
+    check("readDocument id/title", doc?.id == "01JTESTDOC" && doc?.title == "测试/文档 Doc")
+    check("readDocument body", doc.map { String(data: $0.body, encoding: .utf8) } == "正文")
+    try! store.updateFrontmatter(at: url, fields: [("summary", "s1"), ("content_hash", "stale")],
+                                 expectedHash: LibraryStore.contentHash(Data("正文".utf8)))
+    let doc2 = try! store.readDocument(at: url)
+    check("updateFrontmatter applied", doc2.map { String(data: $0.body, encoding: .utf8) } == "正文")
+    var threw = false
+    do { try store.updateFrontmatter(at: url, fields: [("summary", "s2")], expectedHash: "wrong") }
+    catch { threw = true }
+    check("updateFrontmatter hash guard", threw)
+    let moved = try! store.moveToLibrary(url)
+    check("moveToLibrary YYYY/MM", moved.path.contains("/library/") && moved.lastPathComponent == url.lastPathComponent)
+    let trashed = try! store.moveToTrash(moved)
+    check("moveToTrash", trashed.deletingLastPathComponent().lastPathComponent == "trash")
+    try? FileManager.default.removeItem(at: tmp)
+
+    print(fails == 0 ? "LIBTEST OK" : "LIBTEST FAILS=\(fails)")
+    exit(fails == 0 ? 0 : 5)
+}
+
 if args.contains("expand") {
     let paths = args.dropFirst(args.firstIndex(of: "expand")! + 1)
     for p in DropExpander.expand(Array(paths)) { print(p) }
