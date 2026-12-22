@@ -18,23 +18,23 @@ final class SettingsWindowController {
         stack.spacing = 10
         stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
 
-        for (name, var cfg) in [("视觉", s.vision), ("转写", s.transcribe), ("总结", s.summary)] {
+        for (name, cfg) in [("视觉", s.vision), ("转写", s.transcribe), ("总结", s.summary)] {
             let row = NSStackView()
             row.orientation = .horizontal
             row.spacing = 6
             let title = NSTextField(labelWithString: name)
             title.font = .boldSystemFont(ofSize: 12)
             let base = NSTextField(string: cfg.base_url)
-            let model = NSTextField(string: cfg.model)
+            let modelField = NSTextField(string: cfg.model)
             let key = NSSecureTextField(string: Keychain.get("\(name == "视觉" ? "vision" : name == "转写" ? "transcribe" : "summary")-key") ?? "")
-            for f in [base, model] { f.placeholderString = "base url / model" }
+            for f in [base, modelField] { f.placeholderString = "base url / model" }
             key.placeholderString = "api key(钥匙串)"
             row.addArrangedSubview(title)
             row.addArrangedSubview(base)
-            row.addArrangedSubview(model)
+            row.addArrangedSubview(modelField)
             row.addArrangedSubview(key)
             stack.addArrangedSubview(row)
-            caps.append((name, cfg, base, model, key))
+            caps.append((name, cfg, base, modelField, key))
         }
 
         summarizeCheck = NSButton(checkboxWithTitle: "输出追加总结", target: nil, action: nil)
@@ -88,7 +88,7 @@ final class SettingsWindowController {
 
     @objc private func testAll() {
         var lines: [String] = []
-        for (name, _, base, model, _) in caps {
+        for (name, _, base, _, _) in caps {
             let b = base.stringValue
             guard !b.isEmpty else { lines.append("\(name): 无 base url"); continue }
             var req = URLRequest(url: URL(string: b.hasSuffix("/models") ? b : b + "/models")!)
