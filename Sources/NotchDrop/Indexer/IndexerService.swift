@@ -115,7 +115,8 @@ final class IndexerService {
 
         // Frontmatter: AI never touches the body; hash guard refuses stale writes.
         _ = try? store.updateFrontmatter(at: doc.url,
-                                     fields: [("summary", summary), ("language", language ?? ""),
+                                     fields: [("summary", summary), ("category", category ?? ""),
+                                              ("language", language ?? ""),
                                               ("enriched_by", gateway.provider("chat").model),
                                               ("embedding_model", gateway.provider("embedding").model),
                                               ("content_hash", hash), ("status", "indexed")],
@@ -157,8 +158,12 @@ final class IndexerService {
             defer { sem.signal() }
             guard case .success(let reply) = result else { return }
             gateway.recordUsage(capability: "chat", calls: reply.calls, tokens: reply.tokens)
+            debugLog("enrich reply: \(reply.content.prefix(80))")
             guard let obj = StructuredOutput.extractJSON(reply.content),
-                  let validated = try? StructuredOutput.validate(obj, required: ["title"]) else { return }
+                  let validated = try? StructuredOutput.validate(obj, required: ["title"]) else {
+                debugLog("enrich: extract/validate failed")
+                return
+            }
             out.title = validated["title"] as? String
             out.summary = validated["summary"] as? String
             out.category = validated["category"] as? String
@@ -227,6 +232,27 @@ final class IndexerService {
         _ = try? index.db.stmt("SELECT id FROM chunks WHERE doc_id=? AND ordinal=?")
             .bind(1, docId).bind(2, ordinal).each { id = $0.int(0) }
         return id
+    }
+
+    /// Enqueue every un-indexed file under inbox/ AND every file whose
+    /// body hash no longer matches its frontmatter (manual edits anywhere
+    /// in library/ reprocess only that document).
+    func sweepAll() {
+        sweepInbox()
+        let roots = [store.library, store.topics]
+        for root in roots {
+            guard let e = FileManager.default.enumerator(
+                at: root, includingPropertiesForKeys: nil) else { continue }
+            for case let f as URL in e where f.pathExtension == "md" {
+                guard let id = fmId(f),
+                      let data = try? Data(contentsOf: f),
+                      let fm = Frontmatter.parse(data) else { continue }
+                let actual = LibraryStore.contentHash(fm.body)
+                if fm.string("content_hash") != actual {
+                    index.enqueueJob(docId: id, stage: "process", payload: f.path)
+                }
+            }
+        }
     }
 
     /// Enqueue every un-indexed file under inbox/ (startup sweep + manual).

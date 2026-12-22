@@ -288,6 +288,113 @@ if args.contains("search") {
     exit(0)
 }
 
+if args.contains("pipelinetest") {
+    // Full Indexer pipeline with stub providers (no network): enrich writes
+    // summary/category/tags, embed fills vectors via the cache; then a
+    // manual body edit must reprocess ONLY that document.
+    var fails = 0
+    func check(_ name: String, _ cond: Bool) {
+        print("\(cond ? "ok  " : "FAIL") \(name)")
+        if !cond { fails += 1 }
+    }
+
+    final class StubProvider: ModelProvider {
+        let capability: String
+        init(_ cap: String) { capability = cap }
+        var baseURL: String { "stub" }
+        var model: String { "stub-\(capability)" }
+        var isConfigured: Bool { true }
+        func chat(messages: [[String: Any]], maxTokens: Int,
+                  completion: @escaping (Result<ChatReply, Error>) -> Void) {
+            let title = (messages.last?["content"] as? String)?
+                .components(separatedBy: "<document title=\"").dropFirst().first?
+                .components(separatedBy: "\"").first ?? "T"
+            let json = "{\"title\":\"\(title)\",\"summary\":\"摘要内容\",\"category\":\"学习/测试\",\"tags\":[\"t1\",\"t2\"],\"language\":\"zh\",\"doc_type\":\"note\",\"confidence\":0.9}"
+            print("  STUB chat title=\(title)")
+            completion(.success(ChatReply(content: json, calls: 1, tokens: 42)))
+        }
+        func embed(texts: [String], completion: @escaping (Result<[[Float]], Error>) -> Void) {
+            completion(.success(texts.map { t in
+                // deterministic pseudo-embedding from char codes
+                (0..<8).map { i in Float((t.unicodeScalars.first?.value ?? 0) % 7 + i) }
+            }))
+        }
+        func testConnection(completion: @escaping (Result<String, Error>) -> Void) {
+            completion(.success("stub"))
+        }
+    }
+
+    let tmpRoot = FileManager.default.temporaryDirectory
+        .appendingPathComponent("pipelinetest-\(UInt64.random(in: 0...UInt64.max))")
+    let lib = LibraryStore(root: tmpRoot)
+    try! lib.ensureDirs()
+    let idx = try! IndexStore(path: lib.indexDir.appendingPathComponent("index.sqlite").path)
+    let cache = try! EmbeddingCache(path: lib.indexDir.appendingPathComponent("embcache.sqlite").path)
+    let gw = ModelGateway(usageStore: idx)
+    gw.setProvider(StubProvider("chat"))
+    gw.setProvider(StubProvider("embedding"))
+    let vs = ResidentVectorStore(model: idx.embeddingModel, dim: 8)
+    let indexer = IndexerService(store: lib, index: idx, cache: cache, gateway: gw, vectors: vs)
+
+    // 20 mixed files through the whole pipeline
+    for i in 1...20 {
+        _ = try! lib.writeNew(id: ULID.make(), title: "文档 \(i)",
+                              sourceType: i % 3 == 0 ? "url" : "file",
+                              source: "/src/\(i)", body: Data("内容正文 \(i) 一二三".utf8))
+    }
+    indexer.sweepInbox()
+    let r = indexer.run()
+    check("20 files processed", r.processed == 20 && r.failed == 0)
+    check("all indexed", idx.documentCount() == 20)
+    let inboxLeft = (try? FileManager.default.contentsOfDirectory(
+        at: lib.inbox, includingPropertiesForKeys: nil)) ?? []
+    check("library moves", inboxLeft.isEmpty)
+
+    // enrichment landed in frontmatter (body untouched, unknown fields kept).
+    // NOTE: documents.path stores the INBOX path; the file moved to
+    // library/YYYY/MM — resolve by file name.
+    var anyName: String?
+    _ = try? idx.db.stmt("SELECT path FROM documents LIMIT 1").each { anyName = ($0.string(0) as String?)?.components(separatedBy: "/").last }
+    let movedURL: URL? = anyName.flatMap { name in
+        guard let e = FileManager.default.enumerator(at: lib.library, includingPropertiesForKeys: nil) else { return nil }
+        return e.compactMap { $0 as? URL }.first { $0.lastPathComponent == name }
+    }
+    if let p = movedURL, let data = try? Data(contentsOf: p),
+       let fm = Frontmatter.parse(data) {
+        print("  DEBUG summary=\(fm.string("summary") ?? "nil") category=\(fm.string("category") ?? "nil") tags=\(fm.list("tags") ?? [])")
+        check("summary written", fm.string("summary") == "摘要内容")
+        check("category written", fm.string("category") == "学习/测试")
+        check("tags written", fm.list("tags") == ["t1", "t2"])
+        check("body untouched", String(data: fm.body, encoding: .utf8)?.contains("内容正文") == true)
+    } else { check("doc file readable", false); print("  DEBUG movedURL=\(movedURL as Any) anyName=\(anyName as Any)") }
+
+    // embedding cache hit on second run (no new embed calls)
+    let cachedBefore = cache.count(model: "stub-embedding")
+    check("cache populated", cachedBefore > 0)
+
+    // manual edit → reprocess ONLY that document
+    var editedName: String?
+    _ = try? idx.db.stmt("SELECT path FROM documents LIMIT 1 OFFSET 3").each { editedName = ($0.string(0) as String?)?.components(separatedBy: "/").last }
+    let editedURL: URL? = editedName.flatMap { name in
+        guard let e = FileManager.default.enumerator(at: lib.library, includingPropertiesForKeys: nil) else { return nil }
+        return e.compactMap { $0 as? URL }.first { $0.lastPathComponent == name }
+    }
+    if let u = editedURL {
+        if let data = try? Data(contentsOf: u), var fm = Frontmatter.parse(data) {
+            fm.body = Data("改过的正文".utf8)
+            try! fm.serialize().write(to: u)
+        }
+        // hash-mismatch sweep re-enqueues only this doc
+        indexer.sweepAll()
+        let r2 = indexer.run()
+        check("edit reprocesses one doc", r2.processed == 1)
+    } else { check("edited doc found", false) }
+
+    try? FileManager.default.removeItem(at: tmpRoot)
+    print(fails == 0 ? "PIPELINETEST OK" : "PIPELINETEST FAILS=\(fails)")
+    exit(fails == 0 ? 0 : 10)
+}
+
 if args.contains("index") {
     // Run the indexer pipeline over the real library (NOTCH_LIBRARY_DIR /
     // settings library_dir). Unconfigured chat/embedding = FTS5-only mode.

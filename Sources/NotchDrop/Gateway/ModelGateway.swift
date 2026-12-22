@@ -196,6 +196,10 @@ final class ModelGateway {
 
     func isConfigured(_ capability: String) -> Bool { provider(capability).isConfigured }
 
+    /// Override a capability's provider (tests, and the extension point for
+    /// a future hosted service).
+    func setProvider(_ p: ModelProvider) { providers[p.capability] = p }
+
     /// Record usage (Swift calls call this directly; engine calls arrive via
     /// the protocol's `usage` event). Budget = daily limits from settings.
     func recordUsage(capability: String, calls: Int, tokens: Int) {
@@ -258,19 +262,18 @@ enum StructuredOutput {
         return nil
     }
 
-    /// Validate required keys; each required key must be a String, [String],
-    /// or a number. Returns the validated dictionary.
+    /// Validate required keys (presence + scalar/list types); returns the
+    /// FULL object — optional keys survive for the caller to read.
     static func validate(_ obj: [String: Any], required: [String]) throws -> [String: Any] {
-        var out: [String: Any] = [:]
         for k in required {
             guard let v = obj[k] else { throw SchemaError() }
             switch v {
             case is String, is [String], is Int, is Double, is Bool, is [Any]:
-                out[k] = v
+                break
             default:
                 throw SchemaError()
             }
         }
-        return out
+        return obj
     }
 }
