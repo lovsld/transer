@@ -192,7 +192,7 @@ if args.contains("indextest") {
     store.completeJob(jobs[0].id)
     check("job done", store.jobState(docId: "d1", stage: "enrich") == "done")
     store.enqueueJob(docId: "d2", stage: "embed")
-    var j2 = store.claimJobs(stage: "embed", limit: 5)
+    let j2 = store.claimJobs(stage: "embed", limit: 5)
     store.retryOrFail(j2[0].id, maxAttempts: 1)
     check("job failed after max attempts", store.jobState(docId: "d2", stage: "embed") == "failed")
 
@@ -219,7 +219,29 @@ if args.contains("indextest") {
     let after = try! store.search("日本語")
     check("rebuild same hits", before.map(\.docId) == after.map(\.docId) && !after.isEmpty)
 
+    // EmbeddingCache round-trip (separate file from the index)
+    let cacheTmp = tmp.deletingPathExtension().appendingPathExtension("embcache.sqlite")
+    let cache = try! EmbeddingCache(path: cacheTmp.path)
+    let h = EmbeddingCache.textHash("chunk text")
+    cache.put(textHash: h, model: "m1", vector: [0.1, -0.5, 1.0])
+    check("cache round-trip", cache.get(textHash: h, model: "m1") == [0.1, -0.5, 1.0])
+    check("cache model isolation", cache.get(textHash: h, model: "m2") == nil)
+    check("cache count", cache.count(model: "m1") == 1)
+
+    // ResidentVectorStore: quantize + topK ordering (cosine)
+    let vs = ResidentVectorStore(model: "m1", dim: 3)
+    vs.set(chunkId: 1, vector: [1, 0, 0])
+    vs.set(chunkId: 2, vector: [0, 1, 0])
+    vs.set(chunkId: 3, vector: [0.9, 0.1, 0])
+    // [0.9,0.1] is genuinely closer to query [1,0.05] than [1,0] is
+    let top = vs.topK(query: [1, 0.05, 0], k: 2)
+    check("vector topK order", top.first?.chunkId == 3 && top[1].chunkId == 1 && top.count == 2)
+    vs.remove(chunkId: 1)
+    check("vector remove", vs.topK(query: [1, 0, 0], k: 3).allSatisfy { $0.chunkId != 1 })
+    check("vector stats", vs.stats().loaded == 2)
+
     try? FileManager.default.removeItem(at: tmp)
+    try? FileManager.default.removeItem(at: cacheTmp)
     print(fails == 0 ? "INDEXTEST OK" : "INDEXTEST FAILS=\(fails)")
     exit(fails == 0 ? 0 : 6)
 }
