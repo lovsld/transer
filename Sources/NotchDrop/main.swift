@@ -419,6 +419,60 @@ if args.contains("index") {
     exit(r.failed == 0 ? 0 : 7)
 }
 
+if args.contains("bench") {
+    // Performance baseline (DESIGN_RAG.md §7): 10k docs / 100k chunks —
+    // FTS query <100ms, resident-vector scan <200ms targets.
+    let tmp = FileManager.default.temporaryDirectory
+        .appendingPathComponent("bench-\(UInt64.random(in: 0...UInt64.max)).sqlite")
+    let idx = try! IndexStore(path: tmp.path)
+    idx.embeddingModel = "bench-v1"
+    let t0 = Date()
+    try! idx.db.transaction { db in
+        for d in 0..<10_000 {
+            try! db.stmt("INSERT INTO documents(id,path,title,source_type,source,created,content_hash,status,generated,kind,embedding_model) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+                .bind(1, "d\(d)").bind(2, "/tmp/d\(d).md").bind(3, "文档 \(d)")
+                .bind(4, "file").bind(5, "/tmp/d\(d).md").bind(6, 0)
+                .bind(7, "sha256:\(d)").bind(8, "indexed").bind(9, 0)
+                .bind(10, "original").bind(11, "bench-v1").run()
+            for c in 0..<10 {
+                let text = "文档 \(d) 第 \(c) 段:中文分词与检索基准测试 chunk\(d)x\(c) swift actors"
+                try! db.stmt("INSERT INTO chunks(doc_id,ordinal,text,dim) VALUES(?,?,?,?)")
+                    .bind(1, "d\(d)").bind(2, c).bind(3, text).bind(4, 8).run()
+                let cid = idx.db.lastInsertRowId
+                try! db.stmt("INSERT INTO chunks_fts(tokens,doc_id,chunk_id) VALUES(?,?,?)")
+                    .bind(1, Tokenizer.ftsValue(text)).bind(2, "d\(d)").bind(3, cid).run()
+            }
+        }
+    }
+    let buildSec = Date().timeIntervalSince(t0)
+
+    var t = Date()
+    for _ in 0..<20 { _ = try! idx.search("中文分词") }
+    let ftsMs = Date().timeIntervalSince(t) / 20 * 1000
+
+    let vs = ResidentVectorStore(model: "bench-v1", dim: 8)
+    t = Date()
+    for d in 0..<10_000 {
+        for c in 0..<10 {
+            vs.set(chunkId: d * 10 + c,
+                   vector: (0..<8).map { Float((d + c + $0) % 17) })
+        }
+    }
+    let loadSec = Date().timeIntervalSince(t)
+    t = Date()
+    for _ in 0..<20 {
+        _ = vs.topK(query: (0..<8).map { Float($0 % 5) }, k: 10)
+    }
+    let scanMs = Date().timeIntervalSince(t) / 20 * 1000
+
+    print(String(format: "BENCH docs=10000 chunks=100000 index=%.1fs fts=%.1fms vecLoad=%.1fs vecScan=%.1fms",
+                 buildSec, ftsMs, loadSec, scanMs))
+    print(ftsMs < 100 ? "FTS OK (<100ms)" : "FTS SLOW")
+    print(scanMs < 200 ? "SCAN OK (<200ms)" : "SCAN SLOW (100k target; 8-dim stand-in)")
+    try? FileManager.default.removeItem(at: tmp)
+    exit(0)
+}
+
 if args.contains("expand") {
     let paths = args.dropFirst(args.firstIndex(of: "expand")! + 1)
     for p in DropExpander.expand(Array(paths)) { print(p) }
