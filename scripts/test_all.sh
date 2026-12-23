@@ -17,7 +17,7 @@ run() {
 }
 
 run ./scripts/test_engine.sh
-for t in libtest indextest vectortest pipelinetest; do
+for t in libtest indextest vectortest pipelinetest rebuildtest; do
   run .build/debug/NotchDrop "$t"
 done
 run python3 scripts/check_frontmatter.py /tmp/notchdrop-pipelinetest-lib

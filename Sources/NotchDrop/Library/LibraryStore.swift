@@ -15,6 +15,11 @@ struct LibraryDocument {
     var title: String
     var body: Data
     var url: URL
+    /// Frontmatter provenance — the index's source/source_type/created
+    /// columns must be rebuildable from the file alone (fix 3).
+    var sourceType: String = "file"
+    var source: String = ""
+    var created: String = "" // ISO-8601 as stored in frontmatter
 }
 
 final class LibraryStore {
@@ -95,7 +100,10 @@ final class LibraryStore {
         }
         return LibraryDocument(id: fm.string("id") ?? "unknown",
                                title: fm.string("title") ?? url.lastPathComponent,
-                               body: fm.body, url: url)
+                               body: fm.body, url: url,
+                               sourceType: fm.string("source_type") ?? "file",
+                               source: fm.string("source") ?? "",
+                               created: fm.string("created") ?? "")
     }
 
     /// Update frontmatter fields of an existing file, preserving everything

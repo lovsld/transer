@@ -60,10 +60,14 @@ final class IndexerService {
         guard let doc else { return .skipped }
         let hash = LibraryStore.contentHash(doc.body)
 
-        // Dedupe: same hash already indexed under another id → merge sources.
-        if let existing = existingDuplicate(hash: hash, exceptId: docId) {
-            debugLog("indexer: \(docId) duplicates \(existing)")
-            return .skipped
+        // Dedupe: same hash already indexed under another id → append this
+        // file's source to the existing document's `also_from` and move the
+        // duplicate to trash/ (never delete; fix 3). Task completes.
+        if let existingId = existingDuplicate(hash: hash, exceptId: docId) {
+            debugLog("indexer: \(docId) duplicates \(existingId)")
+            appendAlsoFrom(existingId: existingId, source: doc.source.isEmpty ? doc.url.path : doc.source)
+            do { _ = try store.moveToTrash(doc.url) } catch { return .retry }
+            return .processed
         }
 
         // Enrich (chat): structured title/summary/category/tags/language.
@@ -82,10 +86,13 @@ final class IndexerService {
             language = enriched.language.map(FieldSanitizer.language)
         }
 
-        // Index the document + chunks.
+        // Index the document + chunks. Provenance (source/source_type/
+        // created) comes from the frontmatter so the index is fully
+        // rebuildable from files (fix 3).
         _ = try? index.upsertDocument(
             .init(id: docId, path: doc.url.path, title: title,
-                  sourceType: sourceType(of: doc), contentHash: hash, status: "indexed"),
+                  sourceType: doc.sourceType, contentHash: hash, status: "indexed",
+                  source: doc.source, createdISO: doc.created),
             category: category, tags: tags, language: language,
             generated: false, kind: "original")
         let chunks = Chunker.chunk(String(data: doc.body, encoding: .utf8) ?? "")
@@ -122,11 +129,32 @@ final class IndexerService {
                                               ("content_hash", hash), ("status", "indexed")],
                                      listFields: [("tags", tags)])
 
-        // Move inbox → library/YYYY/MM when it was still in inbox.
+        // Move inbox → library/YYYY/MM when it was still in inbox, and keep
+        // documents.path pointing at the FINAL location (fix 3). A failed
+        // move retries the task instead of leaving a stale path behind.
         if doc.url.deletingLastPathComponent().lastPathComponent == "inbox" {
-            _ = try? store.moveToLibrary(doc.url)
+            do {
+                let moved = try store.moveToLibrary(doc.url)
+                _ = try index.db.stmt("UPDATE documents SET path=? WHERE id=?")
+                    .bind(1, moved.path).bind(2, docId).run()
+            } catch {
+                debugLog("indexer: move failed for \(docId): \(error)")
+                return .retry
+            }
         }
         return .processed
+    }
+
+    /// Append a source to an existing document's `also_from` list (fix 3).
+    private func appendAlsoFrom(existingId: String, source: String) {
+        guard let path = documentPath(existingId),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let fm = Frontmatter.parse(data) else { return }
+        var list = fm.list("also_from") ?? []
+        guard !list.contains(source) else { return }
+        list.append(source)
+        _ = try? store.updateFrontmatter(at: URL(fileURLWithPath: path),
+                                         fields: [], listFields: [("also_from", list)])
     }
 
     // MARK: enrich
@@ -211,32 +239,38 @@ final class IndexerService {
 
     // MARK: helpers
 
-    private func findDocument(_ id: String) -> LibraryDocument? {
-        var url: URL?
-        _ = try? index.db.stmt("SELECT path FROM documents WHERE id=?").bind(1, id)
-            .each { url = URL(fileURLWithPath: $0.string(0) ?? "") }
-        guard let u = url else { return nil }
-        // path may point at inbox/ or library/…; prefer the live file
-        let candidates = [u,
-                          store.inbox.appendingPathComponent(u.lastPathComponent),
-                          scanLibrary().first { $0.lastPathComponent == u.lastPathComponent }]
-        for c in candidates.compactMap({ $0 }) where FileManager.default.fileExists(atPath: c.path) {
-            if let d = try? store.readDocument(at: c) { return d }
+    /// Indexed path first (O(1)); only a MISSING path triggers the fallback
+    /// filename lookup, whose name→URL map is built once per instance
+    /// (fix 3 — no full-library scan per document).
+    func findDocument(_ id: String) -> LibraryDocument? {
+        if let path = documentPath(id), FileManager.default.fileExists(atPath: path) {
+            return try? store.readDocument(at: URL(fileURLWithPath: path))
         }
-        return nil
+        guard let path = documentPath(id) else { return nil }
+        debugLog("indexer: path repair for \(id) (\(path))")
+        let name = (path as NSString).lastPathComponent
+        if nameCache == nil {
+            var map: [String: URL] = [:]
+            for root in [store.library, store.topics, store.inbox] {
+                guard let e = FileManager.default.enumerator(at: root,
+                                                             includingPropertiesForKeys: nil) else { continue }
+                for case let u as URL in e where u.pathExtension == "md" {
+                    map[u.lastPathComponent] = u
+                }
+            }
+            nameCache = map
+        }
+        guard let u = nameCache?[name] else { return nil }
+        return try? store.readDocument(at: u)
     }
 
-    private func scanLibrary() -> [URL] {
-        guard let e = FileManager.default.enumerator(at: store.library,
-                                                     includingPropertiesForKeys: nil) else { return [] }
-        return e.compactMap { $0 as? URL }.filter { $0.pathExtension == "md" }
-    }
+    private var nameCache: [String: URL]?
 
-    private func sourceType(of doc: LibraryDocument) -> String {
-        var t = "file"
-        _ = try? index.db.stmt("SELECT source_type FROM documents WHERE id=?")
-            .bind(1, doc.id).each { t = $0.string(0) ?? "file" }
-        return t
+    func documentPath(_ id: String) -> String? {
+        var path: String?
+        _ = try? index.db.stmt("SELECT path FROM documents WHERE id=?").bind(1, id)
+            .each { path = $0.string(0) }
+        return path
     }
 
     private func existingDuplicate(hash: String, exceptId: String) -> String? {

@@ -506,6 +506,288 @@ if args.contains("pipelinetest") {
     exit(fails == 0 ? 0 : 10)
 }
 
+if args.contains("rebuildtest") {
+    // Fix-3 acceptance: index paths/sources fidelity + true rebuild from
+    // files (embcache hit → 0 embed calls; no cache → embed every chunk).
+    var fails = 0
+    func check(_ name: String, _ cond: Bool) {
+        print("\(cond ? "ok  " : "FAIL") \(name)")
+        if !cond { fails += 1 }
+    }
+
+    final class CountingStub: ModelProvider {
+        let capability: String
+        var embedRequests = 0
+        init(_ cap: String) { capability = cap }
+        var baseURL: String { "stub" }
+        var model: String { "stub-\(capability)" }
+        var isConfigured: Bool { true }
+        func chat(messages: [[String: Any]], maxTokens: Int,
+                  completion: @escaping (Result<ChatReply, Error>) -> Void) {
+            let content = (messages.last?["content"] as? String) ?? ""
+            let title = content.components(separatedBy: "title=\"").dropFirst().first?
+                .components(separatedBy: "\"").first ?? "T"
+            let json = "{\"title\":\"\(title)\",\"summary\":\"s\",\"category\":\"cat\",\"tags\":[\"tg\"],\"language\":\"zh\"}"
+            completion(.success(ChatReply(content: json, calls: 1, tokens: 1)))
+        }
+        func embed(texts: [String], completion: @escaping (Result<[[Float]], Error>) -> Void) {
+            embedRequests += 1
+            completion(.success(texts.map { t in
+                (0..<8).map { i in Float((t.unicodeScalars.first?.value ?? 0) % 7 + i) }
+            }))
+        }
+        func testConnection(completion: @escaping (Result<String, Error>) -> Void) {
+            completion(.success("stub"))
+        }
+    }
+
+    let root = URL(fileURLWithPath: "/tmp/notchdrop-rebuildtest-lib")
+    try? FileManager.default.removeItem(at: root)
+    let lib = LibraryStore(root: root)
+    try! lib.ensureDirs()
+    let chat = CountingStub("chat"), emb = CountingStub("embedding")
+    func makeStack() -> (IndexStore, EmbeddingCache, ModelGateway, ResidentVectorStore, IndexerService) {
+        let idx = try! IndexStore(path: lib.indexDir.appendingPathComponent("index.sqlite").path)
+        let cache = try! EmbeddingCache(path: lib.indexDir.appendingPathComponent("embcache.sqlite").path)
+        let gw = ModelGateway(usageStore: idx)
+        gw.setProvider(chat); gw.setProvider(emb)
+        let vs = ResidentVectorStore(model: idx.embeddingModel, dim: 8)
+        return (idx, cache, gw, vs, IndexerService(store: lib, index: idx, cache: cache, gateway: gw, vectors: vs))
+    }
+    debugLog("rt: stack 1")
+    var (idx, cache, gw, vs, indexer) = makeStack()
+
+    // N=30 mixed-language docs + one that will be hand-edited
+    let bodies = ["中文分词与全文检索测试文档", "日本語の文書テスト文書", "English document about retrieval"]
+    var ids: [String] = []
+    for i in 1...30 {
+        let id = ULID.make()
+        ids.append(id)
+        _ = try! lib.writeNew(id: id, title: "RT\(i)", sourceType: i % 3 == 0 ? "url" : "file",
+                              source: "/src/rt\(i)",
+                              body: Data("\(bodies[i % 3]) 第\(i)篇\n附加内容行\(i)".utf8))
+    }
+    indexer.sweepAll()
+    _ = indexer.run(limit: 100)
+    check("30 processed", idx.documentCount() == 30)
+
+    // 1. every documents.path exists, under library/YYYY/MM
+    var pathsOK = true, underLib = true
+    _ = try? idx.db.stmt("SELECT path FROM documents").each { row in
+        guard let s = row.string(0) else { pathsOK = false; return }
+        if !FileManager.default.fileExists(atPath: s) { pathsOK = false }
+        if !s.contains("/library/") { underLib = false }
+    }
+    check("paths exist", pathsOK)
+    check("paths under library/", underLib)
+
+    // 2. search hits readable at their paths
+    var readable = true
+    for q in ["分词", "日本語", "retrieval"] {
+        for h in (try? idx.search(q, limit: 5)) ?? [] {
+            let path = indexer.documentPath(h.docId)
+            if let path, !FileManager.default.fileExists(atPath: path) { readable = false }
+        }
+    }
+    check("search hits readable", readable)
+
+    // 3. provenance fidelity: index == frontmatter, per document
+    var provOK = true
+    _ = try? idx.db.stmt("SELECT id FROM documents").each { row in
+        guard let id = row.string(0), let path = indexer.documentPath(id),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let fm = Frontmatter.parse(data) else { provOK = false; return }
+        var iSrc: String?, iType: String?, iCreated: Int?
+        _ = try? idx.db.stmt("SELECT source,source_type,created FROM documents WHERE id=?")
+            .bind(1, id).each { iSrc = $0.string(0); iType = $0.string(1); iCreated = $0.int(2) }
+        if iSrc != fm.string("source") || iType != fm.string("source_type") { provOK = false }
+        if let c = iCreated, IndexStore.epoch(fm.string("created") ?? "") != c { provOK = false }
+    }
+    check("provenance fidelity", provOK)
+
+    // 4. duplicate: same content, different name → also_from + trash
+    let dupId = ULID.make()
+    let firstPath = indexer.documentPath(ids[0])!
+    let firstBody = try! lib.readDocument(at: URL(fileURLWithPath: firstPath))!.body
+    _ = try! lib.writeNew(id: dupId, title: "RTDUP", sourceType: "file",
+                          source: "/src/rt-dup", body: firstBody)
+    indexer.sweepInbox()
+    _ = indexer.run(limit: 10)
+    var trashed = false, alsoFrom = false
+    if let e = FileManager.default.enumerator(at: lib.trash, includingPropertiesForKeys: nil) {
+        trashed = e.compactMap { $0 as? URL }.contains { $0.lastPathComponent.contains("rtdup") }
+    }
+    if let data = try? Data(contentsOf: URL(fileURLWithPath: firstPath)),
+       let fm = Frontmatter.parse(data) {
+        alsoFrom = (fm.list("also_from") ?? []).contains("/src/rt-dup")
+    }
+    let inboxEmpty = ((try? FileManager.default.contentsOfDirectory(at: lib.inbox, includingPropertiesForKeys: nil)) ?? []).isEmpty
+    check("dup → trash", trashed)
+    check("dup → also_from", alsoFrom)
+    check("inbox drained", inboxEmpty)
+
+    // ---- Snapshot: doc set + FTS order + vector order (deterministic ties) ----
+    func docSnapshot() -> [String] {
+        var out: [String] = []
+        _ = try? idx.db.stmt("""
+        SELECT d.id, d.path, d.title, coalesce(c.category,''),
+               coalesce(group_concat(g.tag, ','), ''), d.source, d.created
+        FROM documents d
+        LEFT JOIN categories c ON c.doc_id = d.id
+        LEFT JOIN tags g ON g.doc_id = d.id
+        GROUP BY d.id ORDER BY d.id
+        """).each { r in
+            // enumerator URLs resolve /tmp → /private/tmp on macOS; normalize
+            let p = (r.string(1) ?? "").replacingOccurrences(of: "/private/tmp", with: "/tmp")
+            out.append([r.string(0) ?? "", p, r.string(2) ?? "", r.string(3) ?? "",
+                        r.string(4) ?? "", r.string(5) ?? "", String(r.int(6))].joined(separator: "|"))
+        }
+        return out
+    }
+    func ftsSnapshot(_ q: String) -> [String] {
+        ((try? idx.search(q, limit: 10)) ?? [])
+            .map { "\($0.docId)" }
+    }
+    func vecSnapshot(_ q: [Float]) -> [String] {
+        vs.topK(query: q, k: 10).map { h in
+            var docId = "?"
+            _ = try? idx.db.stmt("SELECT doc_id FROM chunks WHERE id=?").bind(1, h.chunkId)
+                .each { docId = $0.string(0) ?? "?" }
+            return docId
+        }
+    }
+    let vq: [Float] = (0..<8).map { Float($0 % 5) }
+    let snapDocs = docSnapshot()
+    let snapFtsZh = ftsSnapshot("分词"), snapFtsJa = ftsSnapshot("日本語"), snapFtsEn = ftsSnapshot("retrieval")
+    let snapVec = vecSnapshot(vq)
+    check("snapshots non-empty", !snapDocs.isEmpty && !snapFtsZh.isEmpty && !snapVec.isEmpty)
+
+    // ---- 5a. rebuild with embcache kept: 0 embed calls, identical snapshots ----
+    let embedBefore = emb.embedRequests
+    let idxPath = lib.indexDir.appendingPathComponent("index.sqlite")
+    debugLog("rt: stack 5a")
+    try! FileManager.default.removeItem(at: idxPath)
+    try? FileManager.default.removeItem(at: URL(fileURLWithPath: idxPath.path + "-wal"))
+    try? FileManager.default.removeItem(at: URL(fileURLWithPath: idxPath.path + "-shm"))
+    (idx, cache, gw, vs, indexer) = makeStack()
+    for rootUrl in [lib.library, lib.topics] {
+        guard let e = FileManager.default.enumerator(at: rootUrl, includingPropertiesForKeys: nil) else { continue }
+        for case let f as URL in e where f.pathExtension == "md" {
+            guard let data = try? Data(contentsOf: f),
+                  let fm = Frontmatter.parse(data), let id = fm.string("id") else { continue }
+            idx.enqueueJob(docId: id, stage: "process", payload: f.path)
+        }
+    }
+    _ = indexer.run(limit: 100)
+    check("rebuild: 0 new embed calls", emb.embedRequests == embedBefore)
+    let snap5a = docSnapshot()
+    if snap5a != snapDocs {
+        for (a, b) in zip(snapDocs, snap5a) where a != b { print("  DIFF old=[\(a)] new=[\(b)]"); break }
+        print("  count \(snapDocs.count) vs \(snap5a.count)")
+    }
+    check("rebuild: doc set identical", snap5a == snapDocs)
+    check("rebuild: FTS identical", ftsSnapshot("分词") == snapFtsZh && ftsSnapshot("日本語") == snapFtsJa
+          && ftsSnapshot("retrieval") == snapFtsEn)
+    check("rebuild: vectors identical", vecSnapshot(vq) == snapVec)
+
+    // ---- 5b. rebuild with BOTH caches gone: embed every chunk ----
+    debugLog("rt: stack 5b")
+    // stale -wal/-shm of a deleted db make sqlite recover garbage → remove them too
+    for p in [lib.indexDir.appendingPathComponent("embcache.sqlite"), idxPath] {
+        try? FileManager.default.removeItem(at: p)
+        try? FileManager.default.removeItem(at: URL(fileURLWithPath: p.path + "-wal"))
+        try? FileManager.default.removeItem(at: URL(fileURLWithPath: p.path + "-shm"))
+    }
+    (idx, cache, gw, vs, indexer) = makeStack()
+    emb.embedRequests = 0
+    var totalChunks = 0
+    for rootUrl in [lib.library, lib.topics] {
+        guard let e = FileManager.default.enumerator(at: rootUrl, includingPropertiesForKeys: nil) else { continue }
+        for case let f as URL in e where f.pathExtension == "md" {
+            guard let data = try? Data(contentsOf: f),
+                  let fm = Frontmatter.parse(data), let id = fm.string("id") else { continue }
+            idx.enqueueJob(docId: id, stage: "process", payload: f.path)
+            totalChunks += max(1, Chunker.chunk(String(data: fm.body, encoding: .utf8) ?? "").count)
+        }
+    }
+    _ = indexer.run(limit: 100)
+    check("no-cache rebuild: docs identical", docSnapshot() == snapDocs)
+    check("no-cache rebuild: FTS identical", ftsSnapshot("分词") == snapFtsZh)
+    check("no-cache rebuild: embed calls == chunks (\(emb.embedRequests)/\(totalChunks))",
+          emb.embedRequests == totalChunks)
+
+    // ---- 6. findDocument timing: 1k vs 10k rows ----
+    func timeFind(_ n: Int) -> Double {
+        let base = URL(fileURLWithPath: "/tmp/notchdrop-rebuildtest-big")
+        try? FileManager.default.removeItem(at: base)
+        try? FileManager.default.removeItem(at: URL(fileURLWithPath: base.path + ".sqlite"))
+        let lib2 = LibraryStore(root: base)
+        try? FileManager.default.createDirectory(at: lib2.library, withIntermediateDirectories: true)
+        let store2 = try! IndexStore(path: base.path + ".sqlite")
+        let ix2 = IndexerService(store: lib2, index: store2,
+                                 cache: try! EmbeddingCache(path: base.path + "-emb.sqlite"),
+                                 gateway: ModelGateway(usageStore: store2),
+                                 vectors: ResidentVectorStore(model: "x", dim: 1))
+        for i in 0..<n {
+            let id = "big\(i)"
+            let f = lib2.library.appendingPathComponent("\(id).md")
+            try? "---\nid: \(id)\n---\nbody\(i)\n".write(to: f, atomically: true, encoding: .utf8)
+            _ = try? store2.upsertDocument(
+                .init(id: id, path: f.path, title: id, sourceType: "file",
+                      contentHash: "h", status: "indexed"),
+                category: nil, tags: [], language: nil, generated: false, kind: "original")
+        }
+        let t = Date()
+        for i in 0..<n { _ = ix2.findDocument("big\(i)") }
+        let per = Date().timeIntervalSince(t) / Double(n) * 1000
+        try? FileManager.default.removeItem(at: base)
+        try? FileManager.default.removeItem(at: URL(fileURLWithPath: base.path + ".sqlite"))
+        try? FileManager.default.removeItem(at: URL(fileURLWithPath: base.path + "-emb.sqlite"))
+        return per
+    }
+    let t1k = timeFind(1_000), t10k = timeFind(10_000)
+    print(String(format: "FINDDOC 1k=%.4fms 10k=%.4fms per call", t1k, t10k))
+    check("findDocument not linear-blowup", t10k < t1k * 10 + 0.05)
+
+    print(fails == 0 ? "REBUILDTEST OK" : "REBUILDTEST FAILS=\(fails)")
+    exit(fails == 0 ? 0 : 13)
+}
+
+if args.contains("rebuild-index") {
+    // True rebuild FROM FILES (fix 3): scan library/ + topics/, clear the
+    // index, re-process everything. Embeddings hit EmbeddingCache first.
+    let settings = SettingsStore.load()
+    let libRoot: URL = {
+        if let env = ProcessInfo.processInfo.environment["NOTCH_LIBRARY_DIR"] {
+            return URL(fileURLWithPath: env)
+        }
+        if !settings.library_dir.isEmpty { return URL(fileURLWithPath: settings.library_dir) }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("NotchDropLibrary")
+    }()
+    let lib = LibraryStore(root: libRoot)
+    try? lib.ensureDirs()
+    let idx = try! IndexStore(path: lib.indexDir.appendingPathComponent("index.sqlite").path)
+    let cache = try! EmbeddingCache(path: lib.indexDir.appendingPathComponent("embcache.sqlite").path)
+    let gw = ModelGateway(settings: settings, usageStore: idx)
+    let vs = ResidentVectorStore(model: idx.embeddingModel, dim: 0)
+    let indexer = IndexerService(store: lib, index: idx, cache: cache, gateway: gw, vectors: vs)
+    try! idx.clearForRebuild()
+    var n = 0
+    for root in [lib.library, lib.topics] {
+        guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { continue }
+        for case let f as URL in e where f.pathExtension == "md" {
+            guard let data = try? Data(contentsOf: f),
+                  let fm = Frontmatter.parse(data),
+                  let id = fm.string("id") else { continue }
+            idx.enqueueJob(docId: id, stage: "process", payload: f.path)
+            n += 1
+        }
+    }
+    let r = indexer.run(limit: 10_000)
+    print("REBUILD indexed=\(n) processed=\(r.processed) skipped=\(r.skipped) failed=\(r.failed) docs=\(idx.documentCount())")
+    exit(r.failed == 0 ? 0 : 12)
+}
+
 if args.contains("index") {
     // Run the indexer pipeline over the real library (NOTCH_LIBRARY_DIR /
     // settings library_dir). Unconfigured chat/embedding = FTS5-only mode.

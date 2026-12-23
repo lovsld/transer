@@ -67,6 +67,15 @@ final class IndexStore {
         var sourceType: String
         var contentHash: String
         var status: String
+        /// From frontmatter — the file is the source of truth (fix 3).
+        var source: String = ""
+        var createdISO: String = ""
+    }
+
+    /// ISO-8601 → epoch seconds (0 when unparseable).
+    static func epoch(_ iso: String) -> Int {
+        let f = ISO8601DateFormatter()
+        return Int(f.date(from: iso)?.timeIntervalSince1970 ?? 0)
     }
 
     func upsertDocument(_ d: DocRow, category: String?, tags: [String],
@@ -85,7 +94,7 @@ final class IndexStore {
                 indexed_at=excluded.indexed_at
             """)
             .bind(1, d.id).bind(2, d.path).bind(3, d.title).bind(4, d.sourceType)
-            .bind(5, d.path).bind(6, Int(Date().timeIntervalSince1970))
+            .bind(5, d.source).bind(6, Self.epoch(d.createdISO))
             .bind(7, d.contentHash).bind(8, language).bind(9, category)
             .bind(10, d.status).bind(11, generated ? 1 : 0).bind(12, kind)
             .bind(13, "").bind(14, embeddingModel).bind(15, Int(Date().timeIntervalSince1970))
