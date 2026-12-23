@@ -65,7 +65,7 @@ final class OpenAICompatibleProvider: ModelProvider {
 
     private var key: String { Keychain.get("\(capability)-key") ?? "" }
 
-    private func request(_ path: String, body: [String: Any],
+    private func request(_ path: String, body: [String: Any], retriesLeft: Int = 2,
                          completion: @escaping (Result<Data, Error>) -> Void) {
         guard let url = URL(string: baseURL + path) else {
             completion(.failure(GatewayError.badJSON(baseURL))); return
@@ -77,8 +77,16 @@ final class OpenAICompatibleProvider: ModelProvider {
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         URLSession.shared.dataTask(with: req) { data, resp, err in
             if let err { completion(.failure(GatewayError.http(-1, err.localizedDescription))); return }
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            let http = resp as? HTTPURLResponse
+            let code = http?.statusCode ?? -1
             guard (200...299).contains(code), let data else {
+                // 429: honor Retry-After (capped) and retry (fix 4).
+                if code == 429, retriesLeft > 0 {
+                    let wait = min(5, Double(http?.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 1)
+                    Thread.sleep(forTimeInterval: max(0.1, wait))
+                    self.request(path, body: body, retriesLeft: retriesLeft - 1, completion: completion)
+                    return
+                }
                 completion(.failure(GatewayError.http(
                     code, String(data: data ?? Data(), encoding: .utf8) ?? "")))
                 return

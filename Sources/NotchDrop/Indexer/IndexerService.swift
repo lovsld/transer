@@ -13,6 +13,15 @@ final class IndexerService {
     private let cache: EmbeddingCache
     private let gateway: ModelGateway
     private let vectors: ResidentVectorStore
+    /// Enrich results cache (fix 4): its own file, keyed by
+    /// (body hash, chat model, prompt version) — crash retries never re-pay.
+    private let enrichCache: EnrichCache?
+    /// Chunks per embed request (settings-tunable; fix 4).
+    var embedBatchSize = 32
+    /// Bump when the prompt changes; invalidates enrich cache entries.
+    static let promptVersion = "1"
+    /// "Force reclassify": bypass enrich cache reads once (fix 4).
+    var forceReclassify = false
 
     init(store: LibraryStore, index: IndexStore, cache: EmbeddingCache,
          gateway: ModelGateway, vectors: ResidentVectorStore) {
@@ -21,6 +30,8 @@ final class IndexerService {
         self.cache = cache
         self.gateway = gateway
         self.vectors = vectors
+        self.enrichCache = try? EnrichCache(
+            path: store.indexDir.appendingPathComponent("enrichcache.sqlite").path)
     }
 
     // MARK: pipeline
@@ -38,13 +49,15 @@ final class IndexerService {
             switch process(docId: job.docId, payload: job.payload) {
             case .processed: r.processed += 1; index.completeJob(job.id)
             case .skipped: r.skipped += 1; index.completeJob(job.id)
-            case .retry: r.failed += 1; index.retryOrFail(job.id)
+            case .retry(let reason):
+                r.failed += 1
+                index.retryOrFail(job.id, reason: reason)
             }
         }
         return r
     }
 
-    enum Outcome { case processed, skipped, retry }
+    enum Outcome { case processed, skipped, retry(String) }
 
     /// One document through the whole pipeline. Idempotent: re-running on
     /// an unchanged document short-circuits on the content hash.
@@ -66,19 +79,21 @@ final class IndexerService {
         if let existingId = existingDuplicate(hash: hash, exceptId: docId) {
             debugLog("indexer: \(docId) duplicates \(existingId)")
             appendAlsoFrom(existingId: existingId, source: doc.source.isEmpty ? doc.url.path : doc.source)
-            do { _ = try store.moveToTrash(doc.url) } catch { return .retry }
+            do { _ = try store.moveToTrash(doc.url) } catch { return .retry("trash move failed") }
             return .processed
         }
 
         // Enrich (chat): structured title/summary/category/tags/language.
         // Unconfigured gateway → index without enrichment (FTS5-only mode).
+        // EnrichCache (fix 4): keyed by (body hash, chat model, prompt
+        // version) — crash retries and re-runs never re-pay the chat call.
         var title = doc.title
         var summary = ""
         var category: String? = nil
         var tags: [String] = []
         var language: String? = nil
         if gateway.isConfigured("chat") {
-            let enriched = enrich(doc: doc, hash: hash)
+            let enriched = enrichCached(doc: doc, hash: hash)
             title = FieldSanitizer.title(enriched.title ?? title)
             summary = FieldSanitizer.summary(enriched.summary ?? "")
             category = enriched.category.map(FieldSanitizer.category)
@@ -86,48 +101,93 @@ final class IndexerService {
             language = enriched.language.map(FieldSanitizer.language)
         }
 
+        let chunks = Chunker.chunk(String(data: doc.body, encoding: .utf8) ?? "")
+        let embedConfigured = gateway.isConfigured("embedding") && !chunks.isEmpty
+
         // Index the document + chunks. Provenance (source/source_type/
         // created) comes from the frontmatter so the index is fully
-        // rebuildable from files (fix 3).
-        _ = try? index.upsertDocument(
-            .init(id: docId, path: doc.url.path, title: title,
-                  sourceType: doc.sourceType, contentHash: hash, status: "indexed",
-                  source: doc.source, createdISO: doc.created),
-            category: category, tags: tags, language: language,
-            generated: false, kind: "original")
-        let chunks = Chunker.chunk(String(data: doc.body, encoding: .utf8) ?? "")
-        _ = try? index.setChunks(docId: docId, texts: chunks)
+        // rebuildable from files (fix 3). Errors are NOT swallowed (fix 4):
+        // any failure returns .retry with a reason recorded on the job.
+        do {
+            try index.upsertDocument(
+                .init(id: docId, path: doc.url.path, title: title,
+                      sourceType: doc.sourceType,
+                      contentHash: hash, status: embedConfigured ? "embedding_pending" : "indexed",
+                      source: doc.source, createdISO: doc.created),
+                category: category, tags: tags, language: language,
+                generated: false, kind: "original")
+            try index.setChunks(docId: docId, texts: chunks)
+        } catch {
+            debugLog("indexer: index write failed for \(docId): \(error)")
+            return .retry("index write: \(error.localizedDescription)")
+        }
 
-        // Embed via cache-first; failures → retry job (backoff), never lost.
-        if gateway.isConfigured("embedding"), !chunks.isEmpty {
+        // Embed: cache-first, then BATCHED requests (fix 4). Every finished
+        // batch lands in EmbeddingCache immediately, so a retry resumes from
+        // the first uncached chunk. Incomplete embeds leave the document at
+        // `embedding_pending` — FTS-searchable, absent from vector search.
+        if embedConfigured {
             let model = gateway.provider("embedding").model
-            var vecs: [[Float]] = []
-            vecs.reserveCapacity(chunks.count)
-            for c in chunks {
+            var vecs: [[Float]?] = .init(repeating: nil, count: chunks.count)
+            var pendingOrdinals: [Int] = []
+            for (i, c) in chunks.enumerated() {
                 let h = EmbeddingCache.textHash(c)
-                if let v = cache.get(textHash: h, model: model) { vecs.append(v); continue }
-                guard let batch = embedBatch(texts: [c], model: model) else { return .retry }
-                vecs.append(contentsOf: batch)
-                cache.put(textHash: h, model: model, vector: batch[0])
+                if let v = cache.get(textHash: h, model: model) { vecs[i] = v }
+                else { pendingOrdinals.append(i) }
             }
-            // store vectors + refresh the resident matrix
+            var j = 0
+            while j < pendingOrdinals.count {
+                let batchOrdinals = Array(pendingOrdinals[j..<min(j + embedBatchSize, pendingOrdinals.count)])
+                let texts = batchOrdinals.map { chunks[$0] }
+                guard let out = embedBatch(texts: texts, model: model), out.count == texts.count else {
+                    debugLog("indexer: embed failed for \(docId) at batch \(j)")
+                    return .retry("embed batch \(j / embedBatchSize + 1) failed")
+                }
+                for (k, ordinal) in batchOrdinals.enumerated() {
+                    vecs[ordinal] = out[k]
+                    cache.put(textHash: EmbeddingCache.textHash(texts[k]), model: model, vector: out[k])
+                }
+                j += embedBatchSize
+            }
             for (i, v) in vecs.enumerated() {
+                guard let v else { continue }
                 let chunkId = chunkIdAt(docId: docId, ordinal: i) ?? i
-                _ = try? index.db.stmt("INSERT OR REPLACE INTO vectors(chunk_id,model,vec) VALUES(?,?,?)")
-                    .bind(1, chunkId).bind(2, model).bind(3, EmbeddingCache.encode(v)).run()
+                do {
+                    try index.db.stmt("INSERT OR REPLACE INTO vectors(chunk_id,model,vec) VALUES(?,?,?)")
+                        .bind(1, chunkId).bind(2, model).bind(3, EmbeddingCache.encode(v)).run()
+                } catch {
+                    return .retry("vector write: \(error.localizedDescription)")
+                }
                 vectors.set(chunkId: chunkId, vector: v)
             }
             index.embeddingModel = model
         }
 
-        // Frontmatter: AI never touches the body; hash guard refuses stale writes.
-        _ = try? store.updateFrontmatter(at: doc.url,
-                                     fields: [("summary", summary), ("category", category ?? ""),
-                                              ("language", language ?? ""),
-                                              ("enriched_by", gateway.provider("chat").model),
-                                              ("embedding_model", gateway.provider("embedding").model),
-                                              ("content_hash", hash), ("status", "indexed")],
-                                     listFields: [("tags", tags)])
+        // Frontmatter: AI never touches the body; the guard compares the
+        // CURRENT body hash against the one this run processed (fix 4) —
+        // a concurrent user edit fails the write and the task retries on
+        // the new content.
+        do {
+            try store.updateFrontmatter(at: doc.url,
+                                        fields: [("summary", summary), ("category", category ?? ""),
+                                                 ("language", language ?? ""),
+                                                 ("enriched_by", gateway.provider("chat").model),
+                                                 ("embedding_model", gateway.provider("embedding").model),
+                                                 ("content_hash", hash), ("status", "indexed")],
+                                        listFields: [("tags", tags)],
+                                        expectedBodyHash: hash)
+        } catch {
+            debugLog("indexer: frontmatter write failed for \(docId): \(error)")
+            return .retry("frontmatter: \(error.localizedDescription)")
+        }
+
+        // Embedding completed (or was never configured) → indexed (fix 4).
+        do {
+            try index.db.stmt("UPDATE documents SET status='indexed' WHERE id=?")
+                .bind(1, docId).run()
+        } catch {
+            return .retry("status update: \(error.localizedDescription)")
+        }
 
         // Move inbox → library/YYYY/MM when it was still in inbox, and keep
         // documents.path pointing at the FINAL location (fix 3). A failed
@@ -135,14 +195,38 @@ final class IndexerService {
         if doc.url.deletingLastPathComponent().lastPathComponent == "inbox" {
             do {
                 let moved = try store.moveToLibrary(doc.url)
-                _ = try index.db.stmt("UPDATE documents SET path=? WHERE id=?")
+                try index.db.stmt("UPDATE documents SET path=? WHERE id=?")
                     .bind(1, moved.path).bind(2, docId).run()
             } catch {
                 debugLog("indexer: move failed for \(docId): \(error)")
-                return .retry
+                return .retry("move: \(error.localizedDescription)")
             }
         }
         return .processed
+    }
+
+    /// Enrich with cache (fix 4). `forceReclassify` bypasses reads once.
+    private func enrichCached(doc: LibraryDocument, hash: String) -> Enriched {
+        let model = gateway.provider("chat").model
+        let ver = Self.promptVersion
+        if !forceReclassify, let obj = enrichCache?.get(hash: hash, model: model, version: ver) {
+            var e = Enriched()
+            e.title = obj["title"] as? String
+            e.summary = obj["summary"] as? String
+            e.category = obj["category"] as? String
+            e.tags = obj["tags"] as? [String]
+            e.language = obj["language"] as? String
+            debugLog("indexer: enrich cache hit for \(hash.prefix(12))")
+            return e
+        }
+        let e = enrich(doc: doc, hash: hash)
+        var json: [String: Any] = [:]
+        json["title"] = e.title; json["summary"] = e.summary
+        json["category"] = e.category; json["tags"] = e.tags
+        json["language"] = e.language
+        enrichCache?.put(hash: hash, model: model, version: ver, json: json)
+        forceReclassify = false
+        return e
     }
 
     /// Append a source to an existing document's `also_from` list (fix 3).

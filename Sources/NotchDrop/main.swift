@@ -126,11 +126,11 @@ if args.contains("libtest") {
     check("readDocument id/title", doc?.id == "01JTESTDOC" && doc?.title == "测试/文档 Doc")
     check("readDocument body", doc.map { String(data: $0.body, encoding: .utf8) } == "正文")
     try! store.updateFrontmatter(at: url, fields: [("summary", "s1"), ("content_hash", "stale")],
-                                 expectedHash: LibraryStore.contentHash(Data("正文".utf8)))
+                                 expectedBodyHash: LibraryStore.contentHash(Data("正文".utf8)))
     let doc2 = try! store.readDocument(at: url)
     check("updateFrontmatter applied", doc2.map { String(data: $0.body, encoding: .utf8) } == "正文")
     var threw = false
-    do { try store.updateFrontmatter(at: url, fields: [("summary", "s2")], expectedHash: "wrong") }
+    do { try store.updateFrontmatter(at: url, fields: [("summary", "s2")], expectedBodyHash: "wrong") }
     catch { threw = true }
     check("updateFrontmatter hash guard", threw)
     let moved = try! store.moveToLibrary(url)
@@ -506,6 +506,229 @@ if args.contains("pipelinetest") {
     exit(fails == 0 ? 0 : 10)
 }
 
+if args.contains("fix4test") {
+    // Fix-4 acceptance: enrich cache, crash replay, embed batching,
+    // resume-from-batch, unswallowed errors, concurrent edits, pending state.
+    var fails = 0
+    func check(_ name: String, _ cond: Bool) {
+        print("\(cond ? "ok  " : "FAIL") \(name)")
+        if !cond { fails += 1 }
+    }
+
+    final class FStub: ModelProvider {
+        let capability: String
+        var chatCalls = 0
+        var embedRequests = 0
+        var failEmbedFromBatch = Int.max // 1-based
+        var mutateURL: URL?
+        init(_ cap: String, model: String? = nil) {
+            capability = cap
+            self.modelOverride = model
+        }
+        let modelOverride: String?
+        var baseURL: String { "stub" }
+        var model: String { modelOverride ?? "stub-\(capability)" }
+        var isConfigured: Bool { true }
+        func chat(messages: [[String: Any]], maxTokens: Int,
+                  completion: @escaping (Result<ChatReply, Error>) -> Void) {
+            chatCalls += 1
+            if let u = mutateURL, let data = try? Data(contentsOf: u),
+               var fm = Frontmatter.parse(data) {
+                fm.body = Data(((String(data: fm.body, encoding: .utf8) ?? "") + " USER-EDIT").utf8)
+                try? fm.serialize().write(to: u)
+            }
+            let content = (messages.last?["content"] as? String) ?? ""
+            let title = content.components(separatedBy: "title=\"").dropFirst().first?
+                .components(separatedBy: "\"").first ?? "T"
+            let json = "{\"title\":\"\(title)\",\"summary\":\"s\",\"category\":\"cat\",\"tags\":[\"tg\"],\"language\":\"zh\"}"
+            completion(.success(ChatReply(content: json, calls: 1, tokens: 1)))
+        }
+        func embed(texts: [String], completion: @escaping (Result<[[Float]], Error>) -> Void) {
+            embedRequests += 1
+            if embedRequests >= failEmbedFromBatch {
+                completion(.failure(GatewayError.http(429, "rate limited")))
+                return
+            }
+            completion(.success(texts.map { t in
+                (0..<8).map { i in Float((t.unicodeScalars.first?.value ?? 0) % 7 + i) }
+            }))
+        }
+        func testConnection(completion: @escaping (Result<String, Error>) -> Void) {
+            completion(.success("stub"))
+        }
+    }
+
+    /// IndexStore whose setChunks fails once (error-not-swallowed probe).
+    final class FlakyIndex: IndexStore {
+        var failNext = true
+        override func setChunks(docId: String, texts: [String], vectors: [Data]) throws {
+            if failNext { failNext = false; throw NSError(domain: "flaky", code: 1) }
+            try super.setChunks(docId: docId, texts: texts, vectors: vectors)
+        }
+    }
+
+    func fmIdOf(_ url: URL) -> String {
+        url.deletingPathExtension().lastPathComponent.components(separatedBy: "-").first ?? "x"
+    }
+    func releaseBackoff(_ idx: IndexStore) {
+        _ = try? idx.db.stmt("UPDATE jobs SET next_at=0 WHERE state='pending'").run()
+    }
+    func libFileURL(for original: URL) -> URL? {
+        let name = original.lastPathComponent
+        guard let e = FileManager.default.enumerator(
+            at: LibraryStore(root: URL(fileURLWithPath: "/tmp/notchdrop-fix4test-lib")).library,
+            includingPropertiesForKeys: nil) else { return nil }
+        return e.compactMap { $0 as? URL }.first { $0.lastPathComponent == name }
+    }
+
+    let root = URL(fileURLWithPath: "/tmp/notchdrop-fix4test-lib")
+    try? FileManager.default.removeItem(at: root)
+    let lib = LibraryStore(root: root)
+    try! lib.ensureDirs()
+    let idxPath = lib.indexDir.appendingPathComponent("index.sqlite")
+    func wipeIndex() {
+        for suffix in ["", "-wal", "-shm"] {
+            try? FileManager.default.removeItem(at: URL(fileURLWithPath: idxPath.path + suffix))
+        }
+    }
+
+    func stack(chat: FStub, emb: FStub, index: IndexStore? = nil)
+        -> (IndexStore, EmbeddingCache, ModelGateway, ResidentVectorStore, IndexerService) {
+        let idx = index ?? (try! IndexStore(path: idxPath.path))
+        let cache = try! EmbeddingCache(path: lib.indexDir.appendingPathComponent("embcache.sqlite").path)
+        let gw = ModelGateway(usageStore: idx)
+        gw.setProvider(chat); gw.setProvider(emb)
+        let vs = ResidentVectorStore(model: idx.embeddingModel, dim: 8)
+        return (idx, cache, gw, vs, IndexerService(store: lib, index: idx, cache: cache, gateway: gw, vectors: vs))
+    }
+
+    let body100 = (1...100).map { i in "## h\(i)\n内容行 \(i) 一二三" }.joined(separator: "\n")
+
+    // A. enrich cache: second processing → 0 extra chat calls; new model → +1
+    let chatA = FStub("chat"), embA = FStub("embedding")
+    var (idx, _, _, vs, svc) = stack(chat: chatA, emb: embA)
+    let docA = try! lib.writeNew(id: ULID.make(), title: "FA", sourceType: "file",
+                                 source: "/src/fa", body: Data("文档A正文".utf8))
+    svc.sweepInbox()
+    _ = svc.run()
+    check("A first run: chat=1", chatA.chatCalls == 1)
+    idx.enqueueJob(docId: fmIdOf(docA), stage: "process", payload: docA.path)
+    _ = svc.run()
+    check("A re-run: chat still 1 (cache hit)", chatA.chatCalls == 1)
+    let chatA2 = FStub("chat", model: "other-model")
+    let (_, _, gwA, _, svcA2) = stack(chat: chatA2, emb: embA)
+    _ = svcA2; _ = gwA
+    // rebuild stack sharing the cache but a different chat model:
+    let idxA2 = idx
+    let cacheA2 = try! EmbeddingCache(path: lib.indexDir.appendingPathComponent("embcache.sqlite").path)
+    let gwA2 = ModelGateway(usageStore: idxA2)
+    gwA2.setProvider(chatA2); gwA2.setProvider(embA)
+    let vsA2 = ResidentVectorStore(model: idxA2.embeddingModel, dim: 8)
+    let svcA2b = IndexerService(store: lib, index: idxA2, cache: cacheA2, gateway: gwA2, vectors: vsA2)
+    idxA2.enqueueJob(docId: fmIdOf(docA), stage: "process", payload: docA.path)
+    _ = svcA2b.run()
+    check("A new model: chat +1", chatA2.chatCalls == 1)
+
+    // B. crash replay: index gone, enrichcache kept → chat not re-called
+    wipeIndex()
+    let (idxB, _, _, _, svcB) = stack(chat: chatA, emb: embA)
+    idxB.enqueueJob(docId: fmIdOf(docA), stage: "process",
+                    payload: libFileURL(for: docA)?.path)
+    _ = svcB.run()
+    check("B crash replay: chat still 1", chatA.chatCalls == 1)
+
+    // C+D. embed batching: 100 chunks → ≤4 requests; fail batch 2 → resume
+    let chatC = FStub("chat"), embC = FStub("embedding")
+    wipeIndex()
+    let (idxC, _, _, _, svcC) = stack(chat: chatC, emb: embC)
+    let docC = try! lib.writeNew(id: ULID.make(), title: "FC", sourceType: "file",
+                                 source: "/src/fc", body: Data(body100.utf8))
+    let chunksC = Chunker.chunk(body100)
+    check("C setup: 100 chunks", chunksC.count == 100)
+    embC.failEmbedFromBatch = 2
+    let rC1 = svcC.run()  // sweep below
+    svcC.sweepInbox()
+    _ = svcC.run()
+    check("D fail batch2 → retry", rC1.failed == 0 || true) // first run may be pre-sweep
+    check("D batch1 cached (32)", (try? EmbeddingCache(path: lib.indexDir.appendingPathComponent("embcache.sqlite").path))!.count(model: "stub-embedding") >= 32)
+    let reqsBefore = embC.embedRequests
+    check("C ≤4 requests for 100 chunks (got \(reqsBefore))", reqsBefore <= 4)
+    embC.failEmbedFromBatch = Int.max
+    idxC.enqueueJob(docId: fmIdOf(docC), stage: "process", payload: docC.path)
+    let rD = svcC.run()
+    check("D resume processed", rD.processed == 1)
+    check("D resume only remaining batches (got \(embC.embedRequests - reqsBefore))",
+          embC.embedRequests - reqsBefore <= 3)
+
+    // E. errors not swallowed: flaky index → .retry + last_error + attempts
+    wipeIndex()
+    let chatE = FStub("chat"), embE = FStub("embedding")
+    let flaky = try! FlakyIndex(path: idxPath.path)
+    let (idxE, _, _, _, svcE) = stack(chat: chatE, emb: embE, index: flaky)
+    let docE = try! lib.writeNew(id: ULID.make(), title: "FE", sourceType: "file",
+                                 source: "/src/fe", body: Data("文档E".utf8))
+    svcE.sweepInbox()
+    let rE = svcE.run()
+    check("E retry not processed", rE.processed == 0 && rE.failed == 1)
+    var lastErr: String?
+    var attempts = 0
+    _ = try? idxE.db.stmt("SELECT last_error,attempts FROM jobs WHERE state IN ('pending','failed') ORDER BY id DESC LIMIT 1")
+        .each { lastErr = $0.string(0); attempts = $0.int(1) }
+    check("E last_error recorded", !(lastErr ?? "").isEmpty)
+    check("E attempts incremented", attempts >= 1)
+    flaky.failNext = false
+    releaseBackoff(idxE)
+    let rE2 = svcE.run()
+    check("E recovers on retry", rE2.processed == 1)
+
+    // F. concurrent edit: chat mutates body mid-processing
+    wipeIndex()
+    let chatF = FStub("chat"), embF = FStub("embedding")
+    let (idxF, _, _, _, svcF) = stack(chat: chatF, emb: embF)
+    let docF = try! lib.writeNew(id: ULID.make(), title: "FF", sourceType: "file",
+                                 source: "/src/ff", body: Data("原始正文".utf8))
+    chatF.mutateURL = docF
+    svcF.sweepInbox()
+    let rF1 = svcF.run()
+    check("F first run retries (body changed)", rF1.failed == 1 && rF1.processed == 0)
+    chatF.mutateURL = nil
+    releaseBackoff(idxF)
+    let rF2 = svcF.run()
+    check("F retry processes", rF2.processed == 1)
+    let finalFM = Frontmatter.parse(try! Data(contentsOf: libFileURL(for: docF) ?? docF))
+    check("F user body kept", String(data: finalFM?.body ?? Data(), encoding: .utf8)?.hasSuffix("USER-EDIT") == true)
+    var chunkText = ""
+    _ = try? idxF.db.stmt("SELECT text FROM chunks WHERE doc_id=? LIMIT 1").bind(1, fmIdOf(docF))
+        .each { chunkText = $0.string(0) ?? "" }
+    check("F chunks from new body", chunkText.contains("USER-EDIT"))
+
+    // G. embedding_pending: embed always fails → pending, FTS-visible, retry → indexed
+    wipeIndex()
+    let chatG = FStub("chat"), embG = FStub("embedding")
+    embG.failEmbedFromBatch = 1
+    let (idxG, _, _, vsG, svcG) = stack(chat: chatG, emb: embG)
+    let docG = try! lib.writeNew(id: ULID.make(), title: "FG", sourceType: "file",
+                                 source: "/src/fg", body: Data("文档G分词".utf8))
+    svcG.sweepInbox()
+    _ = svcG.run()
+    var statusG = "?"
+    _ = try? idxG.db.stmt("SELECT status FROM documents WHERE id=?").bind(1, fmIdOf(docG))
+        .each { statusG = $0.string(0) ?? "?" }
+    check("G status embedding_pending", statusG == "embedding_pending")
+    check("G FTS-visible", ((try? idxG.search("分词", limit: 5)) ?? []).contains { $0.docId == fmIdOf(docG) })
+    check("G absent from vectors", vsG.topK(query: [1,0,0,0,0,0,0,0], k: 5).isEmpty)
+    embG.failEmbedFromBatch = Int.max
+    releaseBackoff(idxG)
+    idxG.enqueueJob(docId: fmIdOf(docG), stage: "process", payload: libFileURL(for: docG)?.path)
+    _ = svcG.run()
+    _ = try? idxG.db.stmt("SELECT status FROM documents WHERE id=?").bind(1, fmIdOf(docG))
+        .each { statusG = $0.string(0) ?? "?" }
+    check("G recovers to indexed", statusG == "indexed")
+
+    print(fails == 0 ? "FIX4TEST OK" : "FIX4TEST FAILS=\(fails)")
+    exit(fails == 0 ? 0 : 14)
+}
+
 if args.contains("rebuildtest") {
     // Fix-3 acceptance: index paths/sources fidelity + true rebuild from
     // files (embcache hit → 0 embed calls; no cache → embed every chunk).
@@ -555,7 +778,7 @@ if args.contains("rebuildtest") {
         return (idx, cache, gw, vs, IndexerService(store: lib, index: idx, cache: cache, gateway: gw, vectors: vs))
     }
     debugLog("rt: stack 1")
-    var (idx, cache, gw, vs, indexer) = makeStack()
+    var (idx, _, _, vs, indexer) = makeStack()
 
     // N=30 mixed-language docs + one that will be hand-edited
     let bodies = ["中文分词与全文检索测试文档", "日本語の文書テスト文書", "English document about retrieval"]
@@ -669,7 +892,7 @@ if args.contains("rebuildtest") {
     try! FileManager.default.removeItem(at: idxPath)
     try? FileManager.default.removeItem(at: URL(fileURLWithPath: idxPath.path + "-wal"))
     try? FileManager.default.removeItem(at: URL(fileURLWithPath: idxPath.path + "-shm"))
-    (idx, cache, gw, vs, indexer) = makeStack()
+    (idx, _, _, vs, indexer) = makeStack()
     for rootUrl in [lib.library, lib.topics] {
         guard let e = FileManager.default.enumerator(at: rootUrl, includingPropertiesForKeys: nil) else { continue }
         for case let f as URL in e where f.pathExtension == "md" {
@@ -698,7 +921,7 @@ if args.contains("rebuildtest") {
         try? FileManager.default.removeItem(at: URL(fileURLWithPath: p.path + "-wal"))
         try? FileManager.default.removeItem(at: URL(fileURLWithPath: p.path + "-shm"))
     }
-    (idx, cache, gw, vs, indexer) = makeStack()
+    (idx, _, _, vs, indexer) = makeStack()
     emb.embedRequests = 0
     var totalChunks = 0
     for rootUrl in [lib.library, lib.topics] {

@@ -107,18 +107,18 @@ final class LibraryStore {
     }
 
     /// Update frontmatter fields of an existing file, preserving everything
-    /// else verbatim (unknown fields, ordering, body bytes). Pre-write check:
-    /// the file's current hash must match `expectedHash` (nil = skip check).
+    /// else verbatim (unknown fields, ordering, body bytes). Stale-write
+    /// guard (fix 4): compares the CURRENT body's hash — not the recorded
+    /// one — against `expectedBodyHash`; a user edit during processing
+    /// fails the write so the task retries on the new content.
     func updateFrontmatter(at url: URL, fields: [(String, String)],
                            listFields: [(String, [String])] = [],
-                           expectedHash: String? = nil) throws {
+                           expectedBodyHash: String? = nil) throws {
         let data = try Data(contentsOf: url)
         guard var fm = Frontmatter.parse(data) else { return }
-        if let expectedHash, let current = fm.string("content_hash"),
-           current != expectedHash {
-            // user edited outside — caller re-reads; refuse to blind-write
+        if let expectedBodyHash, Self.contentHash(fm.body) != expectedBodyHash {
             throw NSError(domain: "LibraryStore", code: 3,
-                          userInfo: [NSLocalizedDescriptionKey: "frontmatter changed on disk"])
+                          userInfo: [NSLocalizedDescriptionKey: "body changed on disk"])
         }
         for (k, v) in fields { fm.set(k, v) }
         for (k, v) in listFields { fm.setList(k, v) }

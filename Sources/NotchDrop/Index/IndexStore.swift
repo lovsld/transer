@@ -5,7 +5,7 @@ import Foundation
 /// (NLTokenizer-pretokenized) / vectors / tags / categories / links /
 /// jobs / corrections / usage. Deleting the file and rebuilding from
 /// library/+topics/ must reproduce the same documents and search results.
-final class IndexStore {
+class IndexStore { // non-final: fix4test subclasses setChunks to inject failures
     let db: DB
     /// Embedding model the vectors in THIS index belong to; vectors of
     /// different models never mix (rebuild on change).
@@ -46,7 +46,7 @@ final class IndexStore {
         CREATE TABLE IF NOT EXISTS links(src TEXT, dst TEXT, kind TEXT);
         CREATE TABLE IF NOT EXISTS jobs(
             id INTEGER PRIMARY KEY, doc_id TEXT, stage TEXT, state TEXT,
-            attempts INT, next_at INT, payload TEXT);
+            attempts INT, next_at INT, payload TEXT, last_error TEXT);
         CREATE TABLE IF NOT EXISTS corrections(
             id INTEGER PRIMARY KEY, doc_id TEXT, field TEXT, old TEXT, new TEXT, at INT);
         CREATE TABLE IF NOT EXISTS usage(
@@ -216,17 +216,25 @@ final class IndexStore {
     }
 
     /// Failure with exponential backoff; after `maxAttempts` → 'failed'
-    /// (user decides; never an infinite retry loop).
-    func retryOrFail(_ id: Int, maxAttempts: Int = 5) {
+    /// (user decides; never an infinite retry loop). The reason lands in
+    /// jobs.last_error for the failure UI (fix 4).
+    func retryOrFail(_ id: Int, reason: String = "", maxAttempts: Int = 5) {
         var attempts = 0
         _ = try? db.stmt("SELECT attempts FROM jobs WHERE id=?").bind(1, id).each { attempts = $0.int(0) }
         if attempts >= maxAttempts {
-            _ = try? db.stmt("UPDATE jobs SET state='failed' WHERE id=?").bind(1, id).run()
+            _ = try? db.stmt("UPDATE jobs SET state='failed', last_error=? WHERE id=?")
+                .bind(1, reason).bind(2, id).run()
         } else {
             let delay = min(3600, 30 * (1 << min(attempts, 6)))
-            _ = try? db.stmt("UPDATE jobs SET state='pending', next_at=? WHERE id=?")
-                .bind(1, Int(Date().timeIntervalSince1970) + delay).bind(2, id).run()
+            _ = try? db.stmt("UPDATE jobs SET state='pending', next_at=?, last_error=? WHERE id=?")
+                .bind(1, Int(Date().timeIntervalSince1970) + delay).bind(2, reason).bind(3, id).run()
         }
+    }
+
+    func lastError(_ id: Int) -> String? {
+        var s: String?
+        _ = try? db.stmt("SELECT last_error FROM jobs WHERE id=?").bind(1, id).each { s = $0.string(0) }
+        return s
     }
 
     func jobState(docId: String, stage: String) -> String? {
