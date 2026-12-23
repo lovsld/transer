@@ -459,10 +459,16 @@ if args.contains("pipelinetest") {
     // Special titles round-trip (PyYAML-checked by check_frontmatter.py later)
     for t in ["[重要]笔记", "*note*", "#1", ": x", "'abc"] {
         // ULID is exactly 26 chars — disambiguate "-1.md" from "文档-1.md"
+        // (filter ALL matches; enumeration order varies between runs).
         let slug = LibraryStore.slug(t)
-        let u = libFile(contains: "-\(slug).md").flatMap {
-            $0.lastPathComponent.count == 26 + 1 + slug.count + 3 ? $0 : nil
-        }
+        let u: URL? = {
+            guard let e = FileManager.default.enumerator(
+                at: lib.library, includingPropertiesForKeys: nil) else { return nil }
+            return e.compactMap { $0 as? URL }.first {
+                $0.lastPathComponent.hasSuffix("-\(slug).md")
+                    && $0.lastPathComponent.count == 26 + 1 + slug.count + 3
+            }
+        }()
         let rtFm: Frontmatter? = u.flatMap { url in
             (try? Data(contentsOf: url)).flatMap { Frontmatter.parse($0) }
         }
