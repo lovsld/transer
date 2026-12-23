@@ -1,0 +1,26 @@
+#!/bin/bash
+# One command for the whole test suite: engine (Python unittest) + Swift
+# side (CLI test subcommands) + frontmatter cross-check (PyYAML).
+# Any failure → non-zero exit. (swift test has no test target yet; the
+# CLI subcommands are the test suite until they migrate.)
+set -u
+cd "$(dirname "$0")/.."
+FAILS=0
+
+echo "== swift build"
+swift build 2>&1 | grep -E "error|warning" | grep -v "ld: warning" && FAILS=1
+swift build >/dev/null 2>&1 || FAILS=1
+
+run() {
+  echo "== $*"
+  "$@" || { echo "   ^^ FAILED"; FAILS=1; }
+}
+
+run ./scripts/test_engine.sh
+for t in libtest indextest vectortest pipelinetest; do
+  run .build/debug/NotchDrop "$t"
+done
+run python3 scripts/check_frontmatter.py /tmp/notchdrop-pipelinetest-lib
+
+if [ "$FAILS" -eq 0 ]; then echo "TEST_ALL OK"; else echo "TEST_ALL FAILURES"; fi
+exit "$FAILS"

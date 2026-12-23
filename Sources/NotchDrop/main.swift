@@ -233,9 +233,10 @@ if args.contains("indextest") {
     vs.set(chunkId: 1, vector: [1, 0, 0])
     vs.set(chunkId: 2, vector: [0, 1, 0])
     vs.set(chunkId: 3, vector: [0.9, 0.1, 0])
-    // [0.9,0.1] is genuinely closer to query [1,0.05] than [1,0] is
+    // True cosine: [1,0] beats [0.9,0.1] for query [1,0.05,0]
+    // (0.9988 vs 0.9982) — the old expectation assumed scaled dot products.
     let top = vs.topK(query: [1, 0.05, 0], k: 2)
-    check("vector topK order", top.first?.chunkId == 3 && top[1].chunkId == 1 && top.count == 2)
+    check("vector topK order", top.first?.chunkId == 1 && top[1].chunkId == 3 && top.count == 2)
     vs.remove(chunkId: 1)
     check("vector remove", vs.topK(query: [1, 0, 0], k: 3).allSatisfy { $0.chunkId != 1 })
     check("vector stats", vs.stats().loaded == 2)
@@ -324,8 +325,10 @@ if args.contains("pipelinetest") {
         }
     }
 
-    let tmpRoot = FileManager.default.temporaryDirectory
-        .appendingPathComponent("pipelinetest-\(UInt64.random(in: 0...UInt64.max))")
+    // PERSISTENT path (not deleted at the end): check_frontmatter.py
+    // cross-checks the produced files with PyYAML afterwards.
+    let tmpRoot = URL(fileURLWithPath: "/tmp/notchdrop-pipelinetest-lib")
+    try? FileManager.default.removeItem(at: tmpRoot)
     let lib = LibraryStore(root: tmpRoot)
     try! lib.ensureDirs()
     let idx = try! IndexStore(path: lib.indexDir.appendingPathComponent("index.sqlite").path)
@@ -390,7 +393,7 @@ if args.contains("pipelinetest") {
         check("edit reprocesses one doc", r2.processed == 1)
     } else { check("edited doc found", false) }
 
-    try? FileManager.default.removeItem(at: tmpRoot)
+    print("PIPELINETEST LIB: \(tmpRoot.path)")
     print(fails == 0 ? "PIPELINETEST OK" : "PIPELINETEST FAILS=\(fails)")
     exit(fails == 0 ? 0 : 10)
 }
@@ -417,6 +420,99 @@ if args.contains("index") {
     let r = indexer.run()
     print("INDEX done processed=\(r.processed) skipped=\(r.skipped) failed=\(r.failed) docs=\(idx.documentCount())")
     exit(r.failed == 0 ? 0 : 7)
+}
+
+if args.contains("vectortest") {
+    // Fix-1 acceptance: cosine correctness of the quantized resident store.
+    var fails = 0
+    func check(_ name: String, _ cond: Bool) {
+        print("\(cond ? "ok  " : "FAIL") \(name)")
+        if !cond { fails += 1 }
+    }
+    let D = 768
+    func randVec(_ spike: Bool = false) -> [Float] {
+        var v = (0..<D).map { _ in Float.random(in: -1...1) }
+        if spike { v[D / 2] *= Float.random(in: 5...10) } // one dominant dim
+        return v
+    }
+    func cos(_ a: [Float], _ b: [Float]) -> Float {
+        let d = zip(a, b).reduce(0) { $0 + $1.0 * $1.1 }
+        let na = sqrt(a.reduce(0) { $0 + $1 * $1 })
+        let nb = sqrt(b.reduce(0) { $0 + $1 * $1 })
+        return na > 0 && nb > 0 ? d / (na * nb) : 0
+    }
+
+    // 1. score range: 5000 random 768-dim vectors, all scores within ±1.001
+    let vs = ResidentVectorStore(model: "t", dim: D)
+    var vectors: [[Float]] = []
+    for i in 0..<5000 {
+        let v = randVec(i % 2 == 0)
+        vectors.append(v)
+        vs.set(chunkId: i, vector: v)
+    }
+    var rangeOK = true
+    for _ in 0..<20 {
+        let q = randVec()
+        for h in vs.topK(query: q, k: 5000) where h.score < -1.001 || h.score > 1.001 {
+            rangeOK = false
+        }
+    }
+    check("score range [-1.001, 1.001]", rangeOK)
+
+    // 2. scale invariance: ×0.01 / ×1 / ×50 give the same score (<1e-3)
+    let base = randVec()
+    let q2 = randVec()
+    let s1 = vs.scoreOf(base, query: q2)
+    let s2 = vs.scoreOf(base.map { $0 * 0.01 }, query: q2)
+    let s3 = vs.scoreOf(base.map { $0 * 50 }, query: q2)
+    check("scale invariance", abs(s1 - s2) < 1e-3 && abs(s1 - s3) < 1e-3)
+
+    // 3. recall: 10k mixed flat/spike vectors, 100 queries vs f32 brute force
+    let big = ResidentVectorStore(model: "t", dim: D)
+    var bigVecs: [[Float]] = []
+    for i in 0..<10_000 {
+        let v = randVec(i % 3 != 0)
+        bigVecs.append(v)
+        big.set(chunkId: i, vector: v)
+    }
+    var recallSum = 0.0, top1Sum = 0.0
+    for _ in 0..<100 {
+        let q = randVec()
+        let brute = bigVecs.enumerated()
+            .map { (idx: $0.offset, score: cos(q, $0.element)) }
+            .sorted { $0.score > $1.score }
+        let wantTop10 = Set(brute.prefix(10).map(\.idx))
+        let got = big.topK(query: q, k: 10)
+        let hit = got.filter { wantTop10.contains($0.chunkId) }.count
+        recallSum += Double(hit) / 10.0
+        top1Sum += got.first?.chunkId == brute[0].idx ? 1 : 0
+    }
+    check("recall@10 >= 0.95 (\(String(format: "%.3f", recallSum / 100)))", recallSum / 100 >= 0.95)
+    check("top1 agree >= 0.98 (\(String(format: "%.3f", top1Sum / 100)))", top1Sum / 100 >= 0.98)
+
+    // 4. boundaries
+    let zs = ResidentVectorStore(model: "t", dim: D)
+    zs.set(chunkId: 1, vector: [Float](repeating: 0, count: D))
+    zs.set(chunkId: 2, vector: randVec())
+    let zHits = zs.topK(query: randVec(), k: 2)
+    check("zero vector no NaN", zHits.allSatisfy { !$0.score.isNaN })
+    check("dim mismatch empty", zs.topK(query: [1, 2, 3], k: 2).isEmpty)
+    zs.remove(chunkId: 2)
+    check("remove works", zs.topK(query: randVec(), k: 5).allSatisfy { $0.chunkId != 2 })
+    zs.set(chunkId: 3, vector: [Float](repeating: 1, count: D))
+    zs.set(chunkId: 3, vector: [Float](repeating: -1, count: D))
+    let dup = zs.topK(query: [Float](repeating: 1, count: D), k: 2)
+    let dup3 = dup.first { $0.chunkId == 3 }
+    check("set twice keeps last", dup3 != nil && dup3!.score < 0 && dup.filter { $0.chunkId == 3 }.count == 1)
+
+    // 5. model isolation
+    let a = ResidentVectorStore(model: "ma", dim: D)
+    let b = ResidentVectorStore(model: "mb", dim: D)
+    a.set(chunkId: 1, vector: randVec())
+    check("model isolation", b.topK(query: randVec(), k: 2).isEmpty && a.model == "ma")
+
+    print(fails == 0 ? "VECTORTEST OK" : "VECTORTEST FAILS=\(fails)")
+    exit(fails == 0 ? 0 : 11)
 }
 
 if args.contains("bench") {
@@ -450,25 +546,50 @@ if args.contains("bench") {
     for _ in 0..<20 { _ = try! idx.search("中文分词") }
     let ftsMs = Date().timeIntervalSince(t) / 20 * 1000
 
-    let vs = ResidentVectorStore(model: "bench-v1", dim: 8)
+    // 768-dim mixed flat/spike distribution (fix-1 §1.3): memory, load,
+    // topK average (release, 20 runs), recall@10 vs f32 brute force.
+    let VD = 768
+    func benchVec(_ spike: Bool) -> [Float] {
+        var v = (0..<VD).map { _ in Float.random(in: -1...1) }
+        if spike { v[VD / 2] *= Float.random(in: 5...10) }
+        return v
+    }
+    let vs = ResidentVectorStore(model: "bench-v1", dim: VD)
+    var benchVecs: [[Float]] = []
+    benchVecs.reserveCapacity(100_000)
     t = Date()
-    for d in 0..<10_000 {
-        for c in 0..<10 {
-            vs.set(chunkId: d * 10 + c,
-                   vector: (0..<8).map { Float((d + c + $0) % 17) })
-        }
+    for i in 0..<100_000 {
+        let v = benchVec(i % 3 != 0)
+        benchVecs.append(v)
+        vs.set(chunkId: i, vector: v)
     }
     let loadSec = Date().timeIntervalSince(t)
+    let memMB = Double(100_000 * VD * 2) / 1_048_576 // int16 rows
     t = Date()
-    for _ in 0..<20 {
-        _ = vs.topK(query: (0..<8).map { Float($0 % 5) }, k: 10)
-    }
+    for _ in 0..<20 { _ = vs.topK(query: benchVec(false), k: 10) }
     let scanMs = Date().timeIntervalSince(t) / 20 * 1000
-
-    print(String(format: "BENCH docs=10000 chunks=100000 index=%.1fs fts=%.1fms vecLoad=%.1fs vecScan=%.1fms",
-                 buildSec, ftsMs, loadSec, scanMs))
+    // recall@10 on 20 queries vs f32 brute force
+    func cosB(_ a: [Float], _ b: [Float]) -> Float {
+        let d = zip(a, b).reduce(0) { $0 + $1.0 * $1.1 }
+        let na = sqrt(a.reduce(0) { $0 + $1 * $1 }); let nb = sqrt(b.reduce(0) { $0 + $1 * $1 })
+        return na > 0 && nb > 0 ? d / (na * nb) : 0
+    }
+    var recallSum = 0.0
+    for _ in 0..<20 {
+        let q = benchVec(false)
+        let want = Set(benchVecs.enumerated().map { ($0.offset, cosB(q, $0.element)) }
+            .sorted { $0.1 > $1.1 }.prefix(10).map(\.0))
+        let got = vs.topK(query: q, k: 10)
+        recallSum += Double(got.filter { want.contains($0.chunkId) }.count) / 10
+    }
+    let recall = recallSum / 20
+    print(String(format: "BENCH docs=10000 chunks=100000 index=%.1fs fts=%.1fms",
+                 buildSec, ftsMs))
+    print(String(format: "VEC dim=768 mem=%.0fMB load=%.2fs topK=%.1fms recall@10=%.3f",
+                 memMB, loadSec, scanMs, recall))
     print(ftsMs < 100 ? "FTS OK (<100ms)" : "FTS SLOW")
-    print(scanMs < 200 ? "SCAN OK (<200ms)" : "SCAN SLOW (100k target; 8-dim stand-in)")
+    print(scanMs < 200 ? "SCAN OK (<200ms)" : "SCAN SLOW (target 200ms)")
+    print(recall >= 0.95 ? "RECALL OK (>=0.95)" : "RECALL LOW")
     try? FileManager.default.removeItem(at: tmp)
     exit(0)
 }
