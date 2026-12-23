@@ -62,13 +62,13 @@ final class LibraryStore {
         try ensureDirs()
         var fm = Frontmatter()
         fm.set("id", id)
-        fm.set("title", title)
+        fm.set("title", FieldSanitizer.title(title))
         fm.set("source_type", sourceType)
-        fm.set("source", source)
+        fm.set("source", FieldSanitizer.source(source))
         fm.set("created", ISO8601DateFormatter().string(from: Date()))
         fm.set("content_hash", Self.contentHash(body))
         fm.set("status", "inbox")
-        fm.set("generated", "false")
+        fm.setBool("generated", false)
         fm.set("kind", "original")
         for (k, v) in extra { fm.set(k, v) }
         fm.body = body

@@ -21,6 +21,9 @@ struct Frontmatter {
     var entries: [Entry] = []
     /// Body INCLUDING the leading newline after the closing `---`.
     var body: Data = Data()
+    /// The file's line ending, recorded at parse time; serialize reuses it
+    /// so a CRLF document never gets mixed endings (fix 2).
+    var newline: String = "\n"
 
     private static let encoder: JSONEncoder = {
         let e = JSONEncoder()
@@ -43,6 +46,7 @@ struct Frontmatter {
             return nil
         }
         var fm = Frontmatter()
+        fm.newline = nl
         var i = 0
         while i < closeIdx {
             let line = lines[i]
@@ -129,10 +133,11 @@ struct Frontmatter {
     // MARK: update
 
     /// Replace (or append) a scalar entry. Preserves position on update.
+    /// Values are sanitized (control chars → spaces, whitespace collapsed)
+    /// and quoted per YAML rules — a model reply can never inject a line
+    /// break, a stray `---`, or a forged key here (fix 2).
     mutating func set(_ key: String, _ value: String) {
-        let quoted = value.contains(":") || value.contains("#") || value.hasPrefix(" ")
-            || value.isEmpty
-        let rendered = "\(key): " + (quoted ? "\"\(value.replacingOccurrences(of: "\"", with: "\\\""))\"" : value)
+        let rendered = "\(key): " + Self.renderScalar(value)
         if let idx = entries.firstIndex(where: { $0.key == key }) {
             entries[idx] = Entry(key: key, raw: [rendered])
         } else {
@@ -140,26 +145,87 @@ struct Frontmatter {
         }
     }
 
-    /// Replace (or append) a flow-list entry.
+    /// Boolean scalar — renders unquoted (`generated: false`).
+    mutating func setBool(_ key: String, _ value: Bool) {
+        Self.replace(&entries, key: key, line: "\(key): \(value)")
+    }
+
+    /// Integer scalar — renders unquoted.
+    mutating func setInt(_ key: String, _ value: Int) {
+        Self.replace(&entries, key: key, line: "\(key): \(value)")
+    }
+
+    /// Replace (or append) a flow-list entry. Each item is sanitized and
+    /// quoted per YAML rules.
     mutating func setList(_ key: String, _ values: [String]) {
-        let inner = values.map { v -> String in
-            v.contains(",") || v.contains("[") || v.contains("]")
-                ? "\"\(v)\"" : v
-        }.joined(separator: ", ")
-        let rendered = "\(key): [\(inner)]"
+        let inner = values.map(Self.renderScalar).joined(separator: ", ")
+        Self.replace(&entries, key: key, line: "\(key): [\(inner)]")
+    }
+
+    private static func replace(_ entries: inout [Entry], key: String, line: String) {
         if let idx = entries.firstIndex(where: { $0.key == key }) {
-            entries[idx] = Entry(key: key, raw: [rendered])
+            entries[idx] = Entry(key: key, raw: [line])
         } else {
-            entries.append(Entry(key: key, raw: [rendered]))
+            entries.append(Entry(key: key, raw: [line]))
         }
+    }
+
+    // MARK: scalar rendering (the single hygiene entry point)
+
+    /// Control characters (Unicode Cc, incl. U+2028/U+2029) → spaces,
+    /// consecutive whitespace collapsed, trimmed.
+    static func sanitize(_ value: String) -> String {
+        var out = ""
+        out.reserveCapacity(value.count)
+        var pendingSpace = false
+        for scal in value.unicodeScalars {
+            // Unicode Cc (control) plus the two line separators.
+            let isControl = (scal.value >= 0x00 && scal.value <= 0x1F)
+                || (scal.value >= 0x7F && scal.value <= 0x9F)
+            if isControl || scal == "\u{2028}" || scal == "\u{2029}" || scal == " " || scal == "\t" {
+                pendingSpace = true
+            } else {
+                if pendingSpace, !out.isEmpty { out.append(" ") }
+                pendingSpace = false
+                out.unicodeScalars.append(scal)
+            }
+        }
+        return out
+    }
+
+    /// Sanitized scalar, double-quoted when YAML would otherwise reinterpret
+    /// it: empty, YAML indicator start (`- ? : , [ ] { } # & * ! | > ' " % @`
+    /// and backtick), contains ": " or " #", or looks like bool/null/number.
+    static func renderScalar(_ value: String) -> String {
+        let s = sanitize(value)
+        guard !needsQuotes(s) else {
+            let esc = s.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            return "\"\(esc)\""
+        }
+        return s
+    }
+
+    static func needsQuotes(_ s: String) -> Bool {
+        if s.isEmpty { return true }
+        let indicators: Set<Character> = Set("-?:,[]{}#&*!|>'\"%@`")
+        if indicators.contains(s.first!) { return true }
+        if s.contains(": ") || s.contains(" #") { return true }
+        if s.contains(",") || s.contains("[") || s.contains("]") { return true } // flow context
+        let lowered = s.lowercased()
+        if ["true", "false", "yes", "no", "null", "~"].contains(lowered) { return true }
+        if Double(s) != nil { return true } // pure number / numeric lookalike
+        return false
     }
 
     // MARK: serialize
 
+    /// Uses the file's own line ending (CRLF stays CRLF — no mixed endings).
     func serialize() -> Data {
-        var out = "---\n"
-        for e in entries { out += e.raw.joined(separator: "\n") + "\n" }
-        out += "---\n"
+        let nl = newline
+        var out = "---" + nl
+        for e in entries { out += e.raw.joined(separator: nl) + nl }
+        out += "---" + nl
         var data = Data(out.utf8)
         data.append(body)
         return data
@@ -172,4 +238,9 @@ struct Frontmatter {
         }
         return t
     }
+}
+
+/// Tiny helper so `sanitize` can build strings without String's growth quirks.
+extension String {
+    static func HeapString() -> String { "" }
 }
