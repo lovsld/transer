@@ -110,6 +110,37 @@ final class ResidentVectorStore: VectorStore {
         return best
     }
 
+    /// Masked scan (spec §3.1 filter-correctness fallback): score EXACTLY
+    /// the given chunk ids — one bounded-top-k pass over the requested rows
+    /// via `indexById`, O(allowed × dim), no full-matrix scan. Used when a
+    /// strict filter starves `topK`: its top-k may be dominated by chunks
+    /// the filters exclude, so the caller asks for the allowed set instead.
+    func scores(chunkIds: [Int], query: [Float], k: Int) -> [(chunkId: Int, score: Float)] {
+        guard query.count == dim, k > 0 else {
+            if query.count != dim { debugLog("VectorStore: query dim \(query.count) != \(dim) — ignored") }
+            return []
+        }
+        let qn = Self.normalize(query)
+        var best: [(chunkId: Int, score: Float)] = []
+        best.reserveCapacity(min(k, chunkIds.count))
+        for cid in chunkIds {
+            guard let r = indexById[cid] else { continue }
+            let base = r * dim
+            var acc = SIMD4<Float>(repeating: 0)
+            var c = 0
+            while c + 4 <= dim {
+                acc += SIMD4<Float>(qn[c], qn[c + 1], qn[c + 2], qn[c + 3])
+                     * SIMD4<Float>(Float(rows[base + c]), Float(rows[base + c + 1]),
+                                    Float(rows[base + c + 2]), Float(rows[base + c + 3]))
+                c += 4
+            }
+            var dot = acc.sum()
+            while c < dim { dot += qn[c] * Float(rows[base + c]); c += 1 }
+            Self.insertBounded(&best, (cid, dot / 32767), k)
+        }
+        return best
+    }
+
     func stats() -> (loaded: Int, dim: Int) { (ids.count, dim) }
 
     /// Single-vector score against a query (test/convenience helper).

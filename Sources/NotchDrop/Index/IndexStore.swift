@@ -163,6 +163,16 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
         }
     }
 
+    /// Do vectors for `model` exist in this index? SearchService only goes
+    /// hybrid when they do (spec §3.1: "embeddings configured AND the index
+    /// has vectors for the current model").
+    func hasVectors(model: String) -> Bool {
+        var n = false
+        _ = try? db.stmt("SELECT EXISTS(SELECT 1 FROM vectors WHERE model=?)")
+            .bind(1, model).each { n = $0.int(0) != 0 }
+        return n
+    }
+
     struct SearchHit { var docId: String; var chunkId: Int; var score: Double }
 
     /// FTS5 search; the query is NLTokenizer-pretokenized and OR-ed, ranked

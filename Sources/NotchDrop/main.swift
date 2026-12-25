@@ -859,6 +859,12 @@ if args.contains("fix4test") {
     exit(fails == 0 ? 0 : 14)
 }
 
+if args.contains("searchtest") {
+    // Step 2a: SearchService acceptance (spec §5.1) — lives in
+    // Sources/NotchDrop/Search/SearchTests.swift.
+    exit(runSearchtest())
+}
+
 if args.contains("rebuildtest") {
     // Fix-3 acceptance: index paths/sources fidelity + true rebuild from
     // files (embcache hit → 0 embed calls; no cache → embed every chunk).
