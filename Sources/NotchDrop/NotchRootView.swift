@@ -34,13 +34,21 @@ struct NotchRootView: View {
                                 : Color.clear, lineWidth: 2)
                 }
                 .frame(width: max(rect.width, 0.01), height: max(rect.height, 0.01))
-                .position(x: rect.midX, y: rect.midY)
+                // shapeRect is AppKit y-up (top = maxY); SwiftUI .position is
+                // y-down, so flip to keep the shape flush with the panel top.
+                .position(x: rect.midX, y: bounds.height - rect.midY)
+                // The window server pins any window's top 33pt below the screen
+                // top, so an idle island can never fuse with the hardware notch —
+                // it hangs as a black tab under it. Keep the shell invisible while
+                // idle; it fades in as soon as a drag or task needs it.
+                .opacity(model.state == .idle ? 0 : 1)
+                .animation(.easeOut(duration: 0.25), value: model.state)
                 .animation(spring, value: shapeKey)
 
             // State content, laid over the shape's rect.
             content
                 .frame(width: max(rect.width, 0.01), height: max(rect.height, 0.01))
-                .position(x: rect.midX, y: rect.midY)
+                .position(x: rect.midX, y: bounds.height - rect.midY)
                 .opacity(fade.visible ? 1 : 0)
                 .allowsHitTesting(fade.visible)
         }
