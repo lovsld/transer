@@ -215,10 +215,14 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
         _ = try? db.stmt("UPDATE jobs SET state='done' WHERE id=?").bind(1, id).run()
     }
 
+    /// Single source of truth for the job attempt budget (fix 4 / step 0):
+    /// IndexerService degrades on the same count retryOrFail fails on.
+    static let defaultMaxAttempts = 5
+
     /// Failure with exponential backoff; after `maxAttempts` → 'failed'
     /// (user decides; never an infinite retry loop). The reason lands in
     /// jobs.last_error for the failure UI (fix 4).
-    func retryOrFail(_ id: Int, reason: String = "", maxAttempts: Int = 5) {
+    func retryOrFail(_ id: Int, reason: String = "", maxAttempts: Int = IndexStore.defaultMaxAttempts) {
         var attempts = 0
         _ = try? db.stmt("SELECT attempts FROM jobs WHERE id=?").bind(1, id).each { attempts = $0.int(0) }
         if attempts >= maxAttempts {
@@ -229,6 +233,14 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
             _ = try? db.stmt("UPDATE jobs SET state='pending', next_at=?, last_error=? WHERE id=?")
                 .bind(1, Int(Date().timeIntervalSince1970) + delay).bind(2, reason).bind(3, id).run()
         }
+    }
+
+    /// Final failure WITHOUT backoff: the work is already finished in its
+    /// degraded form (step 0) and the job stays 'failed' with the reason so
+    /// the failure UI shows it and a later sweepInbox can re-enqueue it.
+    func markFailed(_ id: Int, reason: String = "") {
+        _ = try? db.stmt("UPDATE jobs SET state='failed', last_error=? WHERE id=?")
+            .bind(1, reason).bind(2, id).run()
     }
 
     func lastError(_ id: Int) -> String? {

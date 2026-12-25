@@ -52,12 +52,18 @@ final class IndexerService {
             case .retry(let reason):
                 r.failed += 1
                 index.retryOrFail(job.id, reason: reason)
+            case .degraded(let reason):
+                // Enrich failed AND the attempt budget is exhausted: the
+                // document already landed in the library degraded (step 0),
+                // the job stays failed so a later sweep can retry it.
+                r.failed += 1
+                index.markFailed(job.id, reason: reason)
             }
         }
         return r
     }
 
-    enum Outcome { case processed, skipped, retry(String) }
+    enum Outcome { case processed, skipped, retry(String), degraded(String) }
 
     /// One document through the whole pipeline. Idempotent: re-running on
     /// an unchanged document short-circuits on the content hash.
@@ -92,13 +98,28 @@ final class IndexerService {
         var category: String? = nil
         var tags: [String] = []
         var language: String? = nil
+        /// Set when enrich failed AND the job's attempt budget is exhausted:
+        /// the document degrades into the library instead of being lost.
+        var degradedReason: String?
         if gateway.isConfigured("chat") {
-            let enriched = enrichCached(doc: doc, hash: hash)
-            title = FieldSanitizer.title(enriched.title ?? title)
-            summary = FieldSanitizer.summary(enriched.summary ?? "")
-            category = enriched.category.map(FieldSanitizer.category)
-            tags = FieldSanitizer.tags(enriched.tags ?? [])
-            language = enriched.language.map(FieldSanitizer.language)
+            switch enrichCached(doc: doc, hash: hash) {
+            case .success(let enriched):
+                title = FieldSanitizer.title(enriched.title ?? title)
+                summary = FieldSanitizer.summary(enriched.summary ?? "")
+                category = enriched.category.map(FieldSanitizer.category)
+                tags = FieldSanitizer.tags(enriched.tags ?? [])
+                language = enriched.language.map(FieldSanitizer.language)
+            case .failure(let reason):
+                // Step 0: a failed enrich must never reach EnrichCache and
+                // never touch the file. While attempts remain the task
+                // retries untouched; once the budget is exhausted the
+                // document degrades (FTS-only, empty enrich fields).
+                if jobAttempts(docId: docId) >= IndexStore.defaultMaxAttempts {
+                    degradedReason = reason
+                } else {
+                    return .retry("enrich: \(reason)")
+                }
+            }
         }
 
         let chunks = Chunker.chunk(String(data: doc.body, encoding: .utf8) ?? "")
@@ -171,7 +192,8 @@ final class IndexerService {
             try store.updateFrontmatter(at: doc.url,
                                         fields: [("summary", summary), ("category", category ?? ""),
                                                  ("language", language ?? ""),
-                                                 ("enriched_by", gateway.provider("chat").model),
+                                                 ("enriched_by", degradedReason == nil
+                                                  ? gateway.provider("chat").model : ""),
                                                  ("embedding_model", gateway.provider("embedding").model),
                                                  ("content_hash", hash), ("status", "indexed")],
                                         listFields: [("tags", tags)],
@@ -202,11 +224,17 @@ final class IndexerService {
                 return .retry("move: \(error.localizedDescription)")
             }
         }
+        if let degradedReason {
+            debugLog("indexer: \(docId) degraded into library (enrich exhausted): \(degradedReason)")
+            return .degraded("enrich: \(degradedReason)")
+        }
         return .processed
     }
 
-    /// Enrich with cache (fix 4). `forceReclassify` bypasses reads once.
-    private func enrichCached(doc: LibraryDocument, hash: String) -> Enriched {
+    /// Enrich with cache (fix 4, step 0). `forceReclassify` bypasses reads
+    /// once. Only a SUCCESS writes the cache and clears the flag; a failure
+    /// leaves EnrichCache untouched so the next attempt retries live.
+    private func enrichCached(doc: LibraryDocument, hash: String) -> EnrichOutcome {
         let model = gateway.provider("chat").model
         let ver = Self.promptVersion
         if !forceReclassify, let obj = enrichCache?.get(hash: hash, model: model, version: ver) {
@@ -217,16 +245,21 @@ final class IndexerService {
             e.tags = obj["tags"] as? [String]
             e.language = obj["language"] as? String
             debugLog("indexer: enrich cache hit for \(hash.prefix(12))")
-            return e
+            return .success(e)
         }
-        let e = enrich(doc: doc, hash: hash)
-        var json: [String: Any] = [:]
-        json["title"] = e.title; json["summary"] = e.summary
-        json["category"] = e.category; json["tags"] = e.tags
-        json["language"] = e.language
-        enrichCache?.put(hash: hash, model: model, version: ver, json: json)
-        forceReclassify = false
-        return e
+        switch enrich(doc: doc) {
+        case .success(let e):
+            var json: [String: Any] = [:]
+            json["title"] = e.title; json["summary"] = e.summary
+            json["category"] = e.category; json["tags"] = e.tags
+            json["language"] = e.language
+            enrichCache?.put(hash: hash, model: model, version: ver, json: json)
+            forceReclassify = false
+            return .success(e)
+        case .failure(let reason):
+            debugLog("indexer: enrich failed for \(hash.prefix(12)): \(reason) — cache untouched")
+            return .failure(reason)
+        }
     }
 
     /// Append a source to an existing document's `also_from` list (fix 3).
@@ -245,6 +278,15 @@ final class IndexerService {
 
     struct Enriched { var title: String?; var summary: String?; var category: String?
                       var tags: [String]?; var language: String? }
+
+    /// Step 0: one enrich attempt's outcome. Only `.success` (a validated
+    /// reply — optional fields may still be empty) is cache-worthy;
+    /// `.failure(reason)` covers network/HTTP error, non-JSON reply,
+    /// validation failure and chat timeout, and must never reach the cache.
+    enum EnrichOutcome {
+        case success(Enriched)
+        case failure(String)
+    }
 
     /// Prompt construction (fix 2, case 10): the delimiter is RANDOM per
     /// call, and the document body has any occurrence of it (and of
@@ -275,7 +317,7 @@ final class IndexerService {
         return (prompt, delimiter)
     }
 
-    private func enrich(doc: LibraryDocument, hash: String) -> Enriched {
+    private func enrich(doc: LibraryDocument) -> EnrichOutcome {
         let body = String(data: doc.body, encoding: .utf8) ?? ""
         let (prompt, _) = Self.enrichPrompt(title: doc.title, body: body,
                                             corrections: index.recentCorrections(field: "category"))
@@ -283,27 +325,54 @@ final class IndexerService {
             ["role": "system", "content": "只输出 JSON,不要解释。"],
             ["role": "user", "content": prompt],
         ]
-        var out = Enriched()
+        // The reply box is a class so the completion closure (which may fire
+        // after a timeout) never mutates locals the caller has read back.
+        final class Box { var outcome: EnrichOutcome = .failure("chat: timeout") }
+        let box = Box()
         let sem = DispatchSemaphore(value: 0)
         self.gateway.provider("chat").chat(messages: messages, maxTokens: 600) { [self] result in
             defer { sem.signal() }
-            guard case .success(let reply) = result else { return }
-            gateway.recordUsage(capability: "chat", calls: reply.calls, tokens: reply.tokens)
-            debugLog("enrich reply: \(reply.content.prefix(80))")
-            guard let obj = StructuredOutput.extractJSON(reply.content),
-                  let validated = try? StructuredOutput.validate(obj, required: ["title"]) else {
-                debugLog("enrich: extract/validate failed")
-                return
+            switch result {
+            case .failure(let err):
+                let reason = (err as? LocalizedError)?.errorDescription ?? err.localizedDescription
+                debugLog("enrich: chat failed — \(reason)")
+                box.outcome = .failure(reason)
+            case .success(let reply):
+                gateway.recordUsage(capability: "chat", calls: reply.calls, tokens: reply.tokens)
+                debugLog("enrich reply: \(reply.content.prefix(80))")
+                guard let obj = StructuredOutput.extractJSON(reply.content) else {
+                    debugLog("enrich: no JSON in reply")
+                    box.outcome = .failure("enrich: reply contains no JSON")
+                    return
+                }
+                do {
+                    let validated = try StructuredOutput.validate(obj, required: ["title"])
+                    var out = Enriched()
+                    out.title = validated["title"] as? String
+                    out.summary = validated["summary"] as? String
+                    out.category = validated["category"] as? String
+                    out.tags = validated["tags"] as? [String]
+                    out.language = validated["language"] as? String
+                    box.outcome = .success(out)
+                } catch {
+                    debugLog("enrich: validation failed — \(error)")
+                    box.outcome = .failure("enrich: validation failed — \(error)")
+                }
             }
-            out.title = validated["title"] as? String
-            out.summary = validated["summary"] as? String
-            out.category = validated["category"] as? String
-            out.tags = validated["tags"] as? [String]
-            out.language = validated["language"] as? String
         }
-        _ = sem.wait(timeout: .now() + 130)
-        _ = hash // reserved for per-(hash,model) enrich caching (phase 2)
-        return out
+        if sem.wait(timeout: .now() + 130) == .timedOut {
+            return .failure("chat: timeout after 130s")
+        }
+        return box.outcome
+    }
+
+    /// Attempt count of the doc's latest `process` job row (claimJobs has
+    /// already incremented it for the run asking this).
+    private func jobAttempts(docId: String) -> Int {
+        var n = 0
+        _ = try? index.db.stmt("SELECT attempts FROM jobs WHERE doc_id=? AND stage='process' ORDER BY id DESC LIMIT 1")
+            .bind(1, docId).each { n = $0.int(0) }
+        return n
     }
 
     private func embedBatch(texts: [String], model: String) -> [[Float]]? {

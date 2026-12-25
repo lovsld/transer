@@ -527,6 +527,9 @@ if args.contains("fix4test") {
         var embedRequests = 0
         var failEmbedFromBatch = Int.max // 1-based
         var mutateURL: URL?
+        /// Step 0 (H): switch the chat reply between ok / http-error /
+        /// non-JSON / JSON-missing-title to exercise enrich failure paths.
+        var chatMode = "ok"
         init(_ cap: String, model: String? = nil) {
             capability = cap
             self.modelOverride = model
@@ -542,6 +545,19 @@ if args.contains("fix4test") {
                var fm = Frontmatter.parse(data) {
                 fm.body = Data(((String(data: fm.body, encoding: .utf8) ?? "") + " USER-EDIT").utf8)
                 try? fm.serialize().write(to: u)
+            }
+            switch chatMode {
+            case "http":
+                completion(.failure(GatewayError.http(500, "stub server error")))
+                return
+            case "nonJson":
+                completion(.success(ChatReply(content: "sorry, no json here", calls: 1, tokens: 1)))
+                return
+            case "noTitle":
+                completion(.success(ChatReply(content: "{\"summary\":\"s\",\"category\":\"c\"}", calls: 1, tokens: 1)))
+                return
+            default:
+                break
             }
             let content = (messages.last?["content"] as? String) ?? ""
             let title = content.components(separatedBy: "title=\"").dropFirst().first?
@@ -612,7 +628,7 @@ if args.contains("fix4test") {
 
     // A. enrich cache: second processing → 0 extra chat calls; new model → +1
     let chatA = FStub("chat"), embA = FStub("embedding")
-    var (idx, _, _, vs, svc) = stack(chat: chatA, emb: embA)
+    let (idx, _, _, _, svc) = stack(chat: chatA, emb: embA)
     let docA = try! lib.writeNew(id: ULID.make(), title: "FA", sourceType: "file",
                                  source: "/src/fa", body: Data("文档A正文".utf8))
     svc.sweepInbox()
@@ -671,8 +687,8 @@ if args.contains("fix4test") {
     let chatE = FStub("chat"), embE = FStub("embedding")
     let flaky = try! FlakyIndex(path: idxPath.path)
     let (idxE, _, _, _, svcE) = stack(chat: chatE, emb: embE, index: flaky)
-    let docE = try! lib.writeNew(id: ULID.make(), title: "FE", sourceType: "file",
-                                 source: "/src/fe", body: Data("文档E".utf8))
+    _ = try! lib.writeNew(id: ULID.make(), title: "FE", sourceType: "file",
+                          source: "/src/fe", body: Data("文档E".utf8))
     svcE.sweepInbox()
     let rE = svcE.run()
     check("E retry not processed", rE.processed == 0 && rE.failed == 1)
@@ -730,6 +746,114 @@ if args.contains("fix4test") {
     _ = try? idxG.db.stmt("SELECT status FROM documents WHERE id=?").bind(1, fmIdOf(docG))
         .each { statusG = $0.string(0) ?? "?" }
     check("G recovers to indexed", statusG == "indexed")
+
+    // H. step 0: enrich failure never reaches EnrichCache; retry with the
+    // file untouched; after the attempt budget the doc degrades into the
+    // library (FTS-only) and a later recovery re-enriches it.
+    let enrichCachePath = lib.indexDir.appendingPathComponent("enrichcache.sqlite").path
+    func enrichCacheCount(_ hash: String) -> Int {
+        guard let ec = try? DB(path: enrichCachePath) else { return -1 }
+        var n = -1
+        _ = try? ec.stmt("SELECT COUNT(*) FROM enrich WHERE hash=?").bind(1, hash)
+            .each { n = $0.int(0) }
+        return n
+    }
+    func jobRow(_ idx: IndexStore, _ docId: String) -> (state: String?, err: String?, attempts: Int) {
+        var st: String?; var er: String?; var at = -1
+        _ = try? idx.db.stmt("SELECT state,last_error,attempts FROM jobs WHERE doc_id=? AND stage='process' ORDER BY id DESC LIMIT 1")
+            .bind(1, docId).each { st = $0.string(0); er = $0.string(1); at = $0.int(2) }
+        return (st, er, at)
+    }
+    func failScenario(_ mode: String, title: String, body: String)
+        -> (chat: FStub, idx: IndexStore, svc: IndexerService, url: URL, id: String,
+            hash: String, before: Data, result: IndexerService.Result) {
+        wipeIndex()
+        // Leftover failed docs from earlier scenarios sit in the inbox and
+        // sweepInbox would re-enqueue them (their job rows were just wiped);
+        // each scenario owns a clean inbox.
+        try? FileManager.default.removeItem(at: lib.inbox)
+        try? lib.ensureDirs()
+        let chat = FStub("chat"); chat.chatMode = mode
+        let emb = FStub("embedding")
+        let (idx, _, _, _, svc) = stack(chat: chat, emb: emb)
+        let data = Data(body.utf8)
+        let url = try! lib.writeNew(id: ULID.make(), title: title, sourceType: "file",
+                                    source: "/src/\(title)", body: data)
+        let before = (try? Data(contentsOf: url)) ?? Data()
+        svc.sweepInbox()
+        let r = svc.run()
+        return (chat, idx, svc, url, fmIdOf(url), LibraryStore.contentHash(data), before, r)
+    }
+    func docRow(_ idx: IndexStore, _ id: String) -> (status: String?, category: String?) {
+        var s: String?; var c: String?
+        _ = try? idx.db.stmt("SELECT status,category FROM documents WHERE id=?").bind(1, id)
+            .each { s = $0.string(0); c = $0.string(1) }
+        return (s, c)
+    }
+
+    // ①②③ each failure mode: .retry, no cache row, file untouched, not indexed
+    for (mode, tag) in [("http", "H1"), ("nonJson", "H2"), ("noTitle", "H3")] {
+        let sc = failScenario(mode, title: "F\(tag)", body: "文档\(tag)分词 unique-\(tag)")
+        let row = jobRow(sc.idx, sc.id)
+        check("\(tag) \(mode): retry not processed", sc.result.processed == 0 && sc.result.failed == 1)
+        check("\(tag) \(mode): job pending w/ enrich reason",
+              row.state == "pending" && row.attempts == 1 && (row.err ?? "").hasPrefix("enrich:"))
+        check("\(tag) \(mode): no cache row", enrichCacheCount(sc.hash) == 0)
+        check("\(tag) \(mode): file untouched", (try? Data(contentsOf: sc.url)) == sc.before)
+        check("\(tag) \(mode): not indexed", docRow(sc.idx, sc.id).status == nil)
+        check("\(tag) \(mode): chat called once", sc.chat.chatCalls == 1)
+    }
+
+    // ④ stub recovers from the ① failure: success, chat total 2, re-run still 2
+    let h4 = failScenario("http", title: "FH4", body: "文档H4分词 unique-h4")
+    h4.chat.chatMode = "ok"
+    releaseBackoff(h4.idx)
+    let r4 = h4.svc.run()
+    check("H4 recovered: processed", r4.processed == 1)
+    check("H4 chat total 2 (1 fail + 1 ok)", h4.chat.chatCalls == 2)
+    check("H4 cache written on success", enrichCacheCount(h4.hash) == 1)
+    h4.idx.enqueueJob(docId: h4.id, stage: "process", payload: libFileURL(for: h4.url)?.path)
+    _ = h4.svc.run()
+    check("H4 re-run: cache hit, chat still 2", h4.chat.chatCalls == 2)
+
+    // ⑤ stub always fails → degraded ingest; cache stays empty; recovery works
+    // Spaces around the CJK word: NLTokenizer drops a Han run glued to
+    // Latin ("H5分词" vanishes), which would make the FTS check meaningless.
+    let h5 = failScenario("http", title: "FH5", body: "文档 H5 分词 unique h5")
+    for _ in 0..<4 { releaseBackoff(h5.idx); _ = h5.svc.run() }   // attempts 2..5
+    let row5 = jobRow(h5.idx, h5.id)
+    check("H5 exhausted budget → job failed", row5.state == "failed" && row5.attempts == 5)
+    check("H5 last_error keeps reason", (row5.err ?? "").hasPrefix("enrich:"))
+    check("H5 chat called 5x", h5.chat.chatCalls == 5)
+    check("H5 cache still empty", enrichCacheCount(h5.hash) == 0)
+    let libURL5 = libFileURL(for: h5.url)
+    check("H5 degraded doc moved to library", libURL5 != nil)
+    let row5d = docRow(h5.idx, h5.id)
+    check("H5 degraded doc indexed FTS-only",
+          row5d.status == "indexed" && (row5d.category ?? "").isEmpty
+          && ((try? h5.idx.search("分词", limit: 5)) ?? []).contains { $0.docId == h5.id })
+    if let libURL5, let fm5 = Frontmatter.parse(try! Data(contentsOf: libURL5)) {
+        check("H5 frontmatter enrich fields empty",
+              (fm5.string("summary") ?? "").isEmpty && (fm5.string("category") ?? "").isEmpty
+              && (fm5.string("enriched_by") ?? "").isEmpty
+              && fm5.string("content_hash") == h5.hash && fm5.string("status") == "indexed")
+    } else {
+        check("H5 frontmatter readable", false)
+    }
+    h5.chat.chatMode = "ok"
+    h5.svc.forceReclassify = true
+    h5.idx.enqueueJob(docId: h5.id, stage: "process", payload: libURL5?.path)
+    let r5 = h5.svc.run()
+    check("H5 recovery: processed", r5.processed == 1)
+    check("H5 recovery: chat total 6", h5.chat.chatCalls == 6)
+    check("H5 recovery: cache written", enrichCacheCount(h5.hash) == 1)
+    if let libURL5, let fm5 = Frontmatter.parse(try! Data(contentsOf: libURL5)) {
+        check("H5 recovery: summary/category filled",
+              fm5.string("summary") == "s" && fm5.string("category") == "cat"
+              && fm5.string("enriched_by") == "stub-chat")
+    } else {
+        check("H5 recovery frontmatter readable", false)
+    }
 
     print(fails == 0 ? "FIX4TEST OK" : "FIX4TEST FAILS=\(fails)")
     exit(fails == 0 ? 0 : 14)
