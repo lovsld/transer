@@ -41,6 +41,15 @@ struct AppSettings: Codable {
     /// in between, biased toward refusing (a wasted answer costs more than
     /// a missed one). Tunable in settings.
     var ask_vector_threshold = 0.35
+    /// Ask lexical gate (step 2d.5 A): content-word FTS evidence passes the
+    /// refusal gate when the best BM25 is at least this strong. SQLite bm25
+    /// is negative-is-better, so the gate checks score ≤ −threshold.
+    /// Calibrated on the asktest stub corpus: real content matches measured
+    /// −1.087 ("香蕉怎么保存") and −1.182 ("日语语法怎么学"); 0.8 keeps a
+    /// ~0.3 margin under the weakest observed pass while still rejecting
+    /// pure-stopword queries (which have no FTS evidence at all — the
+    /// threshold only guards weak incidental matches in large corpora).
+    var ask_bm25_threshold = 0.8
     /// Review queue gate (spec §3.4): documents whose enrich confidence is
     /// below this (or whose category is empty) show up in 待整理 until the
     /// user confirms or edits them. Missing confidence counts as 0 → queued.
@@ -73,6 +82,7 @@ struct AppSettings: Codable {
         daily_call_limit = try c.decodeIfPresent(Int.self, forKey: .daily_call_limit) ?? 0
         daily_token_limit = try c.decodeIfPresent(Int.self, forKey: .daily_token_limit) ?? 0
         ask_vector_threshold = try c.decodeIfPresent(Double.self, forKey: .ask_vector_threshold) ?? 0.35
+        ask_bm25_threshold = try c.decodeIfPresent(Double.self, forKey: .ask_bm25_threshold) ?? 0.8
         review_confidence_threshold = try c.decodeIfPresent(Double.self, forKey: .review_confidence_threshold) ?? 0.6
         trash_retention_days = try c.decodeIfPresent(Int.self, forKey: .trash_retention_days) ?? 30
         archive_cold_days = try c.decodeIfPresent(Int.self, forKey: .archive_cold_days) ?? 90

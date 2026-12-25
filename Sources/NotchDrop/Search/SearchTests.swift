@@ -277,6 +277,13 @@ func runSearchtest() -> Int32 {
     check("usage: LRU hit charges 0", u2 == u1)
     check("usage: new query charges 1", u3 == u2 + 1)
 
+    // 2d.5 A: a pure-stopword query carries no lexical evidence at all
+    // (content-word gate) — the ask refusal gate can then fire on vectors.
+    let rcStop = search.retrieveChunks(query: "的 是 了")
+    check("stopwords: no FTS evidence", rcStop.ftsHitCount == 0 && rcStop.bestFTSBM25 == nil)
+    check("stopwords: two-char content words kept",
+          Tokenizer.contentTokens("语法 文档 的 了") == ["语法", "文档"])
+
     // MARK: 7. bench — 10k docs, hybrid, no network
 
     let bRoot = URL(fileURLWithPath: "/tmp/notchdrop-searchtest-bench")

@@ -25,7 +25,24 @@ enum Tokenizer {
     /// Query expression: tokens OR-ed for recall, ranked by bm25. (Phase 2
     /// refines to mixed AND/OR with category filters.)
     static func ftsQuery(_ text: String) -> String {
-        let ts = tokens(text)
+        orQuery(tokens(text))
+    }
+
+    /// Content words only (stopwords + punctuation filtered, see
+    /// Stopwords.swift). FTS candidates and the ask refusal gate use these,
+    /// so a function-word query ("的 是 了") yields NO lexical evidence
+    /// instead of matching every document. Empty result → caller treats it
+    /// as "no FTS hit".
+    static func contentTokens(_ text: String) -> [String] {
+        tokens(text).filter { Stopwords.isContent($0) }
+    }
+
+    /// Content-word OR query; "" when the query has no content words.
+    static func contentFtsQuery(_ text: String) -> String {
+        orQuery(contentTokens(text))
+    }
+
+    private static func orQuery(_ ts: [String]) -> String {
         guard !ts.isEmpty else { return "" }
         return ts.map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }
             .joined(separator: " OR ")

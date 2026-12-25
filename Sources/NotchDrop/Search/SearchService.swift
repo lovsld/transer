@@ -98,7 +98,9 @@ final class SearchService {
         var ftsRank: [String: Int] = [:]
         var ftsBestChunk: [String: Int] = [:]
         let tokens = Tokenizer.tokens(trimmed)
-        let ftsQ = Tokenizer.ftsQuery(trimmed)
+        // Content words only (step 2d.5 A): function-word queries carry no
+        // lexical evidence — an empty content query is "no FTS hit".
+        let ftsQ = Tokenizer.contentFtsQuery(trimmed)
         if !ftsQ.isEmpty {
             var seen: [String: Bool] = [:]
             _ = try? index.db.stmt("""
@@ -204,6 +206,12 @@ final class SearchService {
         /// Chunk hits the lexical side produced BEFORE fusion (the refusal
         /// gate distinguishes "no lexical evidence at all" from vector-only).
         var ftsHitCount: Int
+        /// Best (most negative — SQLite bm25 polarity) content-word BM25 over
+        /// ALL matched chunks, before per-doc caps. nil = no content-word FTS
+        /// hit at all. The ask gate passes a query when this beats the
+        /// `ask_bm25_threshold` setting (score ≤ −threshold) OR the vector
+        /// cosine clears `ask_vector_threshold`.
+        var bestFTSBM25: Double?
         /// Best cosine over allowed chunks on the vector side; nil when the
         /// vector side did not run (embeddings unconfigured or failed).
         var bestVectorScore: Float?
@@ -219,8 +227,8 @@ final class SearchService {
                         totalCap: Int = 8, perDocCap: Int = 3) -> ChunkRetrieval {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            return ChunkRetrieval(chunks: [], ftsHitCount: 0, bestVectorScore: nil,
-                                  mode: "fts", degraded: false)
+            return ChunkRetrieval(chunks: [], ftsHitCount: 0, bestFTSBM25: nil,
+                                  bestVectorScore: nil, mode: "fts", degraded: false)
         }
         // Allowed chunk set (same filter + zone logic as search).
         let (whereSQL, vals) = docFilter(filters)
@@ -237,16 +245,21 @@ final class SearchService {
             }
         }
 
-        // FTS side: chunk-ranked, over-fetched, ≤perDocCap per doc.
+        // FTS side: chunk-ranked, over-fetched, ≤perDocCap per doc. Content
+        // words only (step 2d.5 A); bestFTSBM25 tracks the strongest match
+        // over ALL scanned rows (before the per-doc cap) for the ask gate.
         var ftsRank: [Int: Int] = [:]       // chunkId → rank
         var ftsPerDoc: [String: Int] = [:]
-        let ftsQ = Tokenizer.ftsQuery(trimmed)
+        var bestFTSBM25: Double?
+        let ftsQ = Tokenizer.contentFtsQuery(trimmed)
         if !ftsQ.isEmpty {
             _ = try? index.db.stmt("""
                 SELECT f.chunk_id, bm25(chunks_fts) AS s FROM chunks_fts f
                 WHERE chunks_fts MATCH ? ORDER BY s LIMIT ?
                 """).bind(1, ftsQ).bind(2, totalCap * 8)
                 .each { row in
+                    let s = row.double(1)
+                    if bestFTSBM25 == nil || s < bestFTSBM25! { bestFTSBM25 = s }
                     guard ftsRank.count < totalCap else { return }
                     let cid = row.int(0)
                     guard let docId = chunkToDoc[cid], (ftsPerDoc[docId] ?? 0) < perDocCap
@@ -310,6 +323,7 @@ final class SearchService {
              text: chunkText[$0.cid] ?? "", score: $0.score, matchedBy: $0.by)
         }
         return ChunkRetrieval(chunks: Array(chunks), ftsHitCount: ftsRank.count,
+                              bestFTSBM25: bestFTSBM25,
                               bestVectorScore: bestVecScore, mode: mode, degraded: degraded)
     }
 

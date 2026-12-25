@@ -57,13 +57,20 @@ final class AskService {
     private let search: SearchService
     private let gateway: ModelGateway
     private let vectorThreshold: Double
+    /// Step 2d.5 A: content-word FTS passes the gate when its best BM25 is
+    /// at least this good (SQLite bm25 polarity: lower/more-negative =
+    /// better, so "passes" means bestFTSBM25 ≤ −bm25Threshold). Calibrated
+    /// against the asktest corpus — see commit message.
+    private let bm25Threshold: Double
 
     init(index: IndexStore, search: SearchService, gateway: ModelGateway,
-         vectorThreshold: Double = AppSettings().ask_vector_threshold) {
+         vectorThreshold: Double = AppSettings().ask_vector_threshold,
+         bm25Threshold: Double = AppSettings().ask_bm25_threshold) {
         self.index = index
         self.search = search
         self.gateway = gateway
         self.vectorThreshold = vectorThreshold
+        self.bm25Threshold = bm25Threshold
     }
 
     // MARK: ask
@@ -81,10 +88,15 @@ final class AskService {
 
         let retrieval = search.retrieveChunks(query: q, totalCap: Self.chunkCap,
                                               perDocCap: Self.perDocCap)
-        // Refusal gate: no lexical evidence and the best vector score is
-        // below the threshold (or the vector side never ran → no evidence).
-        if retrieval.ftsHitCount == 0,
-           (retrieval.bestVectorScore.map { Double($0) } ?? -1) < vectorThreshold {
+        // Refusal gate (step 2d.5 A): PASS when the content-word FTS match is
+        // strong enough (best BM25 ≤ −bm25Threshold) OR the best vector
+        // cosine clears ask_vector_threshold. Both weak → refuse WITHOUT a
+        // chat call. A pure-stopword query has no content tokens → no FTS
+        // evidence at all (bestFTSBM25 nil), so only the vector side can
+        // carry it.
+        let ftsOK = (retrieval.bestFTSBM25 ?? .infinity) <= -bm25Threshold
+        let vecOK = (retrieval.bestVectorScore.map { Double($0) } ?? -1) >= vectorThreshold
+        if !ftsOK && !vecOK {
             return fail(.refused, Strings.askNoContext)
         }
         guard !retrieval.chunks.isEmpty else { return fail(.refused, Strings.askNoContext) }
