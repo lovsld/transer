@@ -195,6 +195,124 @@ final class SearchService {
         return SearchResult(hits: hits, mode: mode, degraded: degraded, total: total)
     }
 
+    // MARK: chunk-level retrieval (AskService, spec §3.2)
+
+    struct ChunkRetrieval {
+        /// Fused chunk candidates, best first (RRF over chunk ranks).
+        var chunks: [(chunkId: Int, docId: String, text: String,
+                      score: Double, matchedBy: String)]
+        /// Chunk hits the lexical side produced BEFORE fusion (the refusal
+        /// gate distinguishes "no lexical evidence at all" from vector-only).
+        var ftsHitCount: Int
+        /// Best cosine over allowed chunks on the vector side; nil when the
+        /// vector side did not run (embeddings unconfigured or failed).
+        var bestVectorScore: Float?
+        var mode: String         // "hybrid" | "fts"
+        var degraded: Bool       // embed configured but the call failed
+    }
+
+    /// Chunk-level hybrid retrieval for asking: same candidate logic as
+    /// `search` but chunks stay chunks (≤`perDocCap` per document, ≤
+    /// `totalCap` overall), and the refusal gate needs the best raw vector
+    /// score, which doc-level RRF fusion throws away.
+    func retrieveChunks(query: String, filters: SearchFilters = SearchFilters(),
+                        totalCap: Int = 8, perDocCap: Int = 3) -> ChunkRetrieval {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return ChunkRetrieval(chunks: [], ftsHitCount: 0, bestVectorScore: nil,
+                                  mode: "fts", degraded: false)
+        }
+        // Allowed chunk set (same filter + zone logic as search).
+        let (whereSQL, vals) = docFilter(filters)
+        var chunkToDoc: [Int: String] = [:]
+        var chunkText: [Int: String] = [:]
+        if let stmt = try? index.db.stmt("""
+            SELECT c.id, c.doc_id, c.text FROM chunks c JOIN documents d ON d.id = c.doc_id
+            WHERE \(whereSQL)
+            """) {
+            _ = try? bindAll(stmt, vals).each { row in
+                let cid = row.int(0)
+                chunkToDoc[cid] = row.string(1) ?? ""
+                chunkText[cid] = row.string(2) ?? ""
+            }
+        }
+
+        // FTS side: chunk-ranked, over-fetched, ≤perDocCap per doc.
+        var ftsRank: [Int: Int] = [:]       // chunkId → rank
+        var ftsPerDoc: [String: Int] = [:]
+        let ftsQ = Tokenizer.ftsQuery(trimmed)
+        if !ftsQ.isEmpty {
+            _ = try? index.db.stmt("""
+                SELECT f.chunk_id, bm25(chunks_fts) AS s FROM chunks_fts f
+                WHERE chunks_fts MATCH ? ORDER BY s LIMIT ?
+                """).bind(1, ftsQ).bind(2, totalCap * 8)
+                .each { row in
+                    guard ftsRank.count < totalCap else { return }
+                    let cid = row.int(0)
+                    guard let docId = chunkToDoc[cid], (ftsPerDoc[docId] ?? 0) < perDocCap
+                    else { return }
+                    ftsPerDoc[docId, default: 0] += 1
+                    ftsRank[cid] = ftsRank.count
+                }
+        }
+
+        // Vector side: same gate as search (configured AND current-model
+        // vectors), chunk-level, masked-scan safety net for strict filters.
+        var vecRank: [Int: Int] = [:]
+        var bestVecScore: Float?
+        var mode = "fts"
+        var degraded = false
+        let embModel = gateway.provider("embedding").model
+        if gateway.isConfigured("embedding"), index.hasVectors(model: embModel) {
+            switch queryVector(trimmed, model: embModel) {
+            case .success(let qv):
+                mode = "hybrid"
+                var perDoc: [String: Int] = [:]
+                var pool: [(chunkId: Int, score: Float)] = vectors
+                    .topK(query: qv, k: Self.vectorCandidateCap * 2)
+                    .filter { chunkToDoc[$0.chunkId] != nil }
+                if pool.count < Self.vectorCandidateCap, !chunkToDoc.isEmpty {
+                    pool += vectors.scores(chunkIds: Array(chunkToDoc.keys), query: qv,
+                                           k: Self.vectorCandidateCap * 4)
+                        .filter { chunkToDoc[$0.chunkId] != nil }
+                }
+                for item in pool.sorted(by: { $0.score > $1.score }) {
+                    bestVecScore = max(bestVecScore ?? item.score, item.score)
+                    guard vecRank.count < totalCap else { continue }
+                    let docId = chunkToDoc[item.chunkId]!
+                    guard (perDoc[docId] ?? 0) < perDocCap else { continue }
+                    perDoc[docId, default: 0] += 1
+                    vecRank[item.chunkId] = vecRank.count
+                }
+            case .failure:
+                degraded = true
+            }
+        }
+
+        // RRF fusion at chunk level (same k as the doc-level fusion).
+        let k = 60.0
+        var fused: [(cid: Int, score: Double, by: String)] = []
+        for cid in Set(ftsRank.keys).union(vecRank.keys) {
+            var s = 0.0
+            var by = ""
+            if let r = ftsRank[cid] { s += 1 / (k + Double(r)); by = "fts" }
+            if let r = vecRank[cid] { s += 1 / (k + Double(r)); by = by == "fts" ? "both" : "vector" }
+            fused.append((cid, s, by))
+        }
+        fused.sort { a, b in
+            if a.score != b.score { return a.score > b.score }
+            let ra = ftsRank[a.cid] ?? 999, rb = ftsRank[b.cid] ?? 999
+            if ra != rb { return ra < rb }
+            return a.cid < b.cid
+        }
+        let chunks = fused.prefix(totalCap).map {
+            (chunkId: $0.cid, docId: chunkToDoc[$0.cid] ?? "",
+             text: chunkText[$0.cid] ?? "", score: $0.score, matchedBy: $0.by)
+        }
+        return ChunkRetrieval(chunks: Array(chunks), ftsHitCount: ftsRank.count,
+                              bestVectorScore: bestVecScore, mode: mode, degraded: degraded)
+    }
+
     // MARK: snippets
 
     /// ≤200 chars of RAW chunk text centered on the earliest query-token hit
@@ -226,7 +344,10 @@ final class SearchService {
 
     enum VecError: Error { case budget, failed(String) }
 
-    private func queryVector(_ query: String, model: String) -> Result<[Float], VecError> {
+    /// Query vector with LRU + budget + usage accounting. Internal (not
+    /// private) so AskService shares the exact same cache/ledger — one
+    /// query string is embedded once per model across search AND ask.
+    func queryVector(_ query: String, model: String) -> Result<[Float], VecError> {
         let key = query + "\u{0}" + model
         if let i = queryVecCache.firstIndex(where: { $0.key == key }) {
             let v = queryVecCache[i].vec

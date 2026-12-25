@@ -865,6 +865,12 @@ if args.contains("searchtest") {
     exit(runSearchtest())
 }
 
+if args.contains("asktest") {
+    // Step 2b: AskService + SafeMarkdown acceptance (spec §5.1) — lives in
+    // Sources/NotchDrop/Ask/AskTests.swift.
+    exit(runAsktest())
+}
+
 if args.contains("rebuildtest") {
     // Fix-3 acceptance: index paths/sources fidelity + true rebuild from
     // files (embcache hit → 0 embed calls; no cache → embed every chunk).

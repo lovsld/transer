@@ -34,6 +34,13 @@ struct AppSettings: Codable {
     /// Daily budget: 0 = unlimited. Background tasks pause when exceeded.
     var daily_call_limit = 0
     var daily_token_limit = 0
+    /// Ask refusal gate (spec §3.2): when FTS finds nothing AND the best
+    /// vector cosine is below this, AskService refuses without a chat call.
+    /// Calibration: with common embedding models unrelated pairs typically
+    /// score < 0.2 and related pairs > 0.4 on cosine similarity; 0.35 sits
+    /// in between, biased toward refusing (a wasted answer costs more than
+    /// a missed one). Tunable in settings.
+    var ask_vector_threshold = 0.35
 
     // Lenient: missing keys fall back to defaults instead of failing the decode.
     init() {}
@@ -52,6 +59,7 @@ struct AppSettings: Codable {
         output_mode = try c.decodeIfPresent(String.self, forKey: .output_mode) ?? "library"
         daily_call_limit = try c.decodeIfPresent(Int.self, forKey: .daily_call_limit) ?? 0
         daily_token_limit = try c.decodeIfPresent(Int.self, forKey: .daily_token_limit) ?? 0
+        ask_vector_threshold = try c.decodeIfPresent(Double.self, forKey: .ask_vector_threshold) ?? 0.35
     }
 }
 

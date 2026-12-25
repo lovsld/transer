@@ -30,4 +30,24 @@ enum Strings {
     static var notConfigured: String {
         pick("未配置 — 在设置里填 base_url 与 model", "Not configured — set base_url and model in Settings")
     }
+
+    // MARK: ask (spec §3.2)
+
+    static var askNoContext: String {
+        pick("知识库里没有相关内容", "Nothing related in the library")
+    }
+    static var askRefusedNoCitations: String {
+        pick("模型没有给出可核验的引用,已按拒答处理",
+             "The model gave no verifiable citations — treated as a refusal")
+    }
+    static var askBudgetExceeded: String {
+        pick("今日用量已达上限,提问已暂停", "Daily usage limit reached — asking paused")
+    }
+    static func askNetwork(_ reason: String) -> String {
+        lang == .en ? "Network error: \(reason)" : "网络错误:\(reason)"
+    }
+    static func askBadReply(_ reason: String) -> String {
+        lang == .en ? "The model returned something unusable: \(reason)"
+                    : "模型返回了无法使用的内容:\(reason)"
+    }
 }
