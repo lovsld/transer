@@ -45,6 +45,15 @@ struct AppSettings: Codable {
     /// below this (or whose category is empty) show up in 待整理 until the
     /// user confirms or edits them. Missing confidence counts as 0 → queued.
     var review_confidence_threshold = 0.6
+    /// Trash retention (spec §3.5): trashed documents are purged permanently
+    /// after this many days. 0 = never auto-clean.
+    var trash_retention_days = 30
+    /// Cold-document gate (spec §3.5): never opened (or opened) AND zero hits
+    /// for this many days → suggested for archiving.
+    var archive_cold_days = 90
+    /// Suspected-duplicate gate (spec §3.5): doc-level mean-vector cosine at
+    /// or above this → suggested as a duplicate pair.
+    var duplicate_similarity_threshold = 0.95
 
     // Lenient: missing keys fall back to defaults instead of failing the decode.
     init() {}
@@ -65,6 +74,9 @@ struct AppSettings: Codable {
         daily_token_limit = try c.decodeIfPresent(Int.self, forKey: .daily_token_limit) ?? 0
         ask_vector_threshold = try c.decodeIfPresent(Double.self, forKey: .ask_vector_threshold) ?? 0.35
         review_confidence_threshold = try c.decodeIfPresent(Double.self, forKey: .review_confidence_threshold) ?? 0.6
+        trash_retention_days = try c.decodeIfPresent(Int.self, forKey: .trash_retention_days) ?? 30
+        archive_cold_days = try c.decodeIfPresent(Int.self, forKey: .archive_cold_days) ?? 90
+        duplicate_similarity_threshold = try c.decodeIfPresent(Double.self, forKey: .duplicate_similarity_threshold) ?? 0.95
     }
 }
 

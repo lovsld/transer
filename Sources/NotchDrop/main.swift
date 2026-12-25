@@ -882,6 +882,12 @@ if args.contains("reviewtest") {
     exit(runReviewtest())
 }
 
+if args.contains("cleanuptest") {
+    // Step 2d: TrashService + CleanupService + StorageService + NoteService
+    // acceptance (spec §5.1) — lives in Sources/NotchDrop/Cleanup/CleanupTests.swift.
+    exit(runCleanuptest())
+}
+
 if args.contains("rebuildtest") {
     // Fix-3 acceptance: index paths/sources fidelity + true rebuild from
     // files (embcache hit → 0 embed calls; no cache → embed every chunk).

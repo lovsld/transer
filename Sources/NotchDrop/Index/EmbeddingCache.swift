@@ -45,6 +45,14 @@ final class EmbeddingCache {
         return n
     }
 
+    /// Drop every cached vector for one model (spec §3.5 storage panel:
+    /// "clean embedding cache" — the caller shows the re-cost warning
+    /// BEFORE calling this). Returns the number of entries removed.
+    @discardableResult
+    func removeAll(model: String) -> Int {
+        (try? db.stmt("DELETE FROM emb WHERE model=?").bind(1, model).run()) ?? 0
+    }
+
     // f32 little-endian blob
     static func encode(_ v: [Float]) -> Data {
         var data = Data(count: v.count * 4)

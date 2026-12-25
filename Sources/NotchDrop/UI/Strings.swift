@@ -50,4 +50,37 @@ enum Strings {
         lang == .en ? "The model returned something unusable: \(reason)"
                     : "模型返回了无法使用的内容:\(reason)"
     }
+
+    // MARK: trash / cleanup (spec §3.5)
+
+    /// First empty-trash prompt: states the count, asks for confirmation.
+    static func trashConfirmEmpty(_ n: Int) -> String {
+        lang == .en ? "Empty the trash? \(n) file(s) will be deleted permanently."
+                    : "清空回收站?\(n) 个文件将被永久删除。"
+    }
+    /// Second empty-trash prompt (double confirmation, spec §3.5).
+    static var trashConfirmEmptyAgain: String {
+        pick("再次确认:此操作不可撤销", "Confirm again: this cannot be undone")
+    }
+    static func trashEmptied(_ n: Int) -> String {
+        lang == .en ? "Trash emptied (\(n) deleted)" : "回收站已清空(删除 \(n) 项)"
+    }
+    /// Re-cost warning shown BEFORE cleaning the embedding cache: the chunks
+    /// that would need (paid) re-embedding afterwards.
+    static func cacheCleanWarning(_ chunks: Int) -> String {
+        lang == .en ? "Cleaning the cache means \(chunks) chunk(s) must be re-embedded — this may cost money."
+                    : "清理缓存后需重新嵌入 \(chunks) 个分块,可能产生费用。"
+    }
+    static func cacheCleaned(_ n: Int) -> String {
+        lang == .en ? "Embedding cache cleaned (\(n) entries)" : "嵌入缓存已清理(\(n) 条)"
+    }
+    static func docTrashed(_ title: String) -> String {
+        lang == .en ? "Moved to trash: \(title)" : "已移到回收站:\(title)"
+    }
+    static func docRestored(_ title: String) -> String {
+        lang == .en ? "Restored: \(title)" : "已恢复:\(title)"
+    }
+    static func docArchived(_ title: String) -> String {
+        lang == .en ? "Archived: \(title)" : "已归档:\(title)"
+    }
 }

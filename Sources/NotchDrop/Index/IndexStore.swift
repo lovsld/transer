@@ -62,6 +62,15 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
         try addColumn(db, table: "documents", column: "confidence", decl: "REAL")
         try addColumn(db, table: "documents", column: "category_source", decl: "TEXT")
         try addColumn(db, table: "documents", column: "tags_source", decl: "TEXT")
+        // Step 2d (spec §3.5): cold-document tracking for archive suggestions.
+        try addColumn(db, table: "documents", column: "last_opened", decl: "INT")
+        try addColumn(db, table: "documents", column: "hit_count", decl: "INT")
+        // Step 2d (spec §3.5): "keep both" decisions on suspected duplicate
+        // pairs — user intent, NOT derivable from files, so it survives
+        // clearForRebuild (like meta/usage).
+        try db.exec("""
+        CREATE TABLE IF NOT EXISTS dismissed_pairs(a TEXT, b TEXT, PRIMARY KEY(a, b));
+        """)
     }
 
     /// ALTER TABLE … ADD COLUMN guarded by PRAGMA table_info (idempotent).
@@ -287,6 +296,34 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
         _ = try? db.stmt("SELECT state FROM jobs WHERE doc_id=? AND stage=? ORDER BY id DESC LIMIT 1")
             .bind(1, docId).bind(2, stage).each { s = $0.string(0) }
         return s
+    }
+
+    // MARK: cold-document tracking (step 2d, spec §3.5)
+
+    /// A document was opened/read: bump hit_count, stamp last_opened. The
+    /// cleanup suggestions use these to tell cold docs from live ones.
+    func recordOpen(docId: String) {
+        _ = try? db.stmt("""
+        UPDATE documents SET hit_count=COALESCE(hit_count,0)+1, last_opened=? WHERE id=?
+        """).bind(1, Int(Date().timeIntervalSince1970)).bind(2, docId).run()
+    }
+
+    // MARK: dismissed duplicate pairs (step 2d, spec §3.5)
+
+    /// "Keep both" — the pair never shows up in duplicate suggestions again.
+    /// Order-insensitive: stored with a < b.
+    func dismissPair(_ a: String, _ b: String) {
+        let (x, y) = a < b ? (a, b) : (b, a)
+        _ = try? db.stmt("INSERT OR IGNORE INTO dismissed_pairs(a,b) VALUES(?,?)")
+            .bind(1, x).bind(2, y).run()
+    }
+
+    func isDismissed(_ a: String, _ b: String) -> Bool {
+        let (x, y) = a < b ? (a, b) : (b, a)
+        var n = false
+        _ = try? db.stmt("SELECT EXISTS(SELECT 1 FROM dismissed_pairs WHERE a=? AND b=?)")
+            .bind(1, x).bind(2, y).each { n = $0.int(0) != 0 }
+        return n
     }
 
     // MARK: corrections / usage
