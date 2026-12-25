@@ -77,7 +77,10 @@ final class EngineClient {
         stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             guard let self else { return }
             let chunk = handle.availableData
-            if chunk.isEmpty { return }
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil // EOF — stop the fd source
+                return
+            }
             self.lineBuffer.append(chunk)
             while let nl = self.lineBuffer.firstIndex(of: 0x0A) {
                 let line = self.lineBuffer.subdata(in: self.lineBuffer.startIndex..<nl)
@@ -88,8 +91,13 @@ final class EngineClient {
             }
         }
         stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            guard let self, let s = String(data: handle.availableData, encoding: .utf8) else { return }
-            self.appendLog(s)
+            guard let self else { return }
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil // EOF — stop the fd source
+                return
+            }
+            if let s = String(data: chunk, encoding: .utf8) { self.appendLog(s) }
         }
         p.terminationHandler = { [weak self] proc in
             self?.onExit?(proc.terminationStatus)
