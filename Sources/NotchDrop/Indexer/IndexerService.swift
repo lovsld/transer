@@ -98,9 +98,27 @@ final class IndexerService {
         var category: String? = nil
         var tags: [String] = []
         var language: String? = nil
+        var confidence: Double? = nil
         /// Set when enrich failed AND the job's attempt budget is exhausted:
         /// the document degrades into the library instead of being lost.
         var degradedReason: String?
+
+        // Step 2c (§3.4): user-confirmed category/tags are never overwritten
+        // by re-indexing. The FILE frontmatter is the source of truth for
+        // provenance: `category_source`/`tags_source` = "user" pins the
+        // current values; "ai" (or absent, for older files) lets the model
+        // re-classify.
+        var categorySource = "ai"
+        var tagsSource = "ai"
+        var keptCategory: String?
+        var keptTags: [String]?
+        if let data = try? Data(contentsOf: doc.url), let fm = Frontmatter.parse(data) {
+            categorySource = fm.string("category_source") ?? "ai"
+            tagsSource = fm.string("tags_source") ?? "ai"
+            if categorySource == "user" { keptCategory = fm.string("category") }
+            if tagsSource == "user" { keptTags = fm.list("tags") }
+        }
+
         if gateway.isConfigured("chat") {
             switch enrichCached(doc: doc, hash: hash) {
             case .success(let enriched):
@@ -109,6 +127,7 @@ final class IndexerService {
                 category = enriched.category.map(FieldSanitizer.category)
                 tags = FieldSanitizer.tags(enriched.tags ?? [])
                 language = enriched.language.map(FieldSanitizer.language)
+                confidence = enriched.confidence
             case .failure(let reason):
                 // Step 0: a failed enrich must never reach EnrichCache and
                 // never touch the file. While attempts remain the task
@@ -121,6 +140,10 @@ final class IndexerService {
                 }
             }
         }
+        // User-pinned fields win over anything enrich produced (including
+        // the degraded path, where the AI fields are empty anyway).
+        if categorySource == "user" { category = keptCategory }
+        if tagsSource == "user" { tags = keptTags ?? [] }
 
         let chunks = Chunker.chunk(String(data: doc.body, encoding: .utf8) ?? "")
         let embedConfigured = gateway.isConfigured("embedding") && !chunks.isEmpty
@@ -136,7 +159,9 @@ final class IndexerService {
                       contentHash: hash, status: embedConfigured ? "embedding_pending" : "indexed",
                       source: doc.source, createdISO: doc.created),
                 category: category, tags: tags, language: language,
-                generated: false, kind: "original")
+                generated: false, kind: "original",
+                confidence: confidence,
+                categorySource: categorySource, tagsSource: tagsSource)
             try index.setChunks(docId: docId, texts: chunks)
         } catch {
             debugLog("indexer: index write failed for \(docId): \(error)")
@@ -188,14 +213,20 @@ final class IndexerService {
         // CURRENT body hash against the one this run processed (fix 4) —
         // a concurrent user edit fails the write and the task retries on
         // the new content.
+        var fmFields: [(String, String)] = [
+            ("summary", summary), ("category", category ?? ""),
+            ("language", language ?? ""),
+            ("enriched_by", degradedReason == nil ? gateway.provider("chat").model : ""),
+            ("embedding_model", gateway.provider("embedding").model),
+            ("content_hash", hash), ("status", "indexed"),
+            ("category_source", categorySource), ("tags_source", tagsSource),
+        ]
+        // Only overwrite a previously stored confidence when this run has
+        // one — a degraded/un-enriched re-run must not erase the old value.
+        if let confidence { fmFields.append(("confidence", String(confidence))) }
         do {
             try store.updateFrontmatter(at: doc.url,
-                                        fields: [("summary", summary), ("category", category ?? ""),
-                                                 ("language", language ?? ""),
-                                                 ("enriched_by", degradedReason == nil
-                                                  ? gateway.provider("chat").model : ""),
-                                                 ("embedding_model", gateway.provider("embedding").model),
-                                                 ("content_hash", hash), ("status", "indexed")],
+                                        fields: fmFields,
                                         listFields: [("tags", tags)],
                                         expectedBodyHash: hash)
         } catch {
@@ -244,6 +275,7 @@ final class IndexerService {
             e.category = obj["category"] as? String
             e.tags = obj["tags"] as? [String]
             e.language = obj["language"] as? String
+            e.confidence = obj["confidence"] as? Double
             debugLog("indexer: enrich cache hit for \(hash.prefix(12))")
             return .success(e)
         }
@@ -253,6 +285,7 @@ final class IndexerService {
             json["title"] = e.title; json["summary"] = e.summary
             json["category"] = e.category; json["tags"] = e.tags
             json["language"] = e.language
+            json["confidence"] = e.confidence   // nil removes the key
             enrichCache?.put(hash: hash, model: model, version: ver, json: json)
             forceReclassify = false
             return .success(e)
@@ -277,7 +310,10 @@ final class IndexerService {
     // MARK: enrich
 
     struct Enriched { var title: String?; var summary: String?; var category: String?
-                      var tags: [String]?; var language: String? }
+                      var tags: [String]?; var language: String?
+                      /// Step 2c (§3.4): the model's self-rated confidence,
+                      /// clamped to 0...1; nil when the reply omitted it.
+                      var confidence: Double? }
 
     /// Step 0: one enrich attempt's outcome. Only `.success` (a validated
     /// reply — optional fields may still be empty) is cache-worthy;
@@ -353,6 +389,14 @@ final class IndexerService {
                     out.category = validated["category"] as? String
                     out.tags = validated["tags"] as? [String]
                     out.language = validated["language"] as? String
+                    // Confidence: number (normal) or numeric string (models
+                    // vary); clamped to 0...1, non-finite dropped.
+                    if let n = validated["confidence"] as? Double, n.isFinite {
+                        out.confidence = min(max(n, 0), 1)
+                    } else if let s = validated["confidence"] as? String,
+                              let n = Double(s), n.isFinite {
+                        out.confidence = min(max(n, 0), 1)
+                    }
                     box.outcome = .success(out)
                 } catch {
                     debugLog("enrich: validation failed — \(error)")

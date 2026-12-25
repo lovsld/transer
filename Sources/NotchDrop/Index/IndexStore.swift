@@ -56,6 +56,20 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
         CREATE INDEX IF NOT EXISTS idx_tags_doc ON tags(doc_id);
         CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state, next_at);
         """)
+        // Step 2c (spec §3.4): review metadata. Additive ALTER for indexes
+        // created before this step — CREATE TABLE IF NOT EXISTS never touches
+        // an existing table, so the columns are added explicitly.
+        try addColumn(db, table: "documents", column: "confidence", decl: "REAL")
+        try addColumn(db, table: "documents", column: "category_source", decl: "TEXT")
+        try addColumn(db, table: "documents", column: "tags_source", decl: "TEXT")
+    }
+
+    /// ALTER TABLE … ADD COLUMN guarded by PRAGMA table_info (idempotent).
+    static func addColumn(_ db: DB, table: String, column: String, decl: String) throws {
+        var names: [String] = []
+        try db.stmt("PRAGMA table_info(\(table))").each { names.append($0.string(1) ?? "") }
+        guard !names.contains(column) else { return }
+        try db.exec("ALTER TABLE \(table) ADD COLUMN \(column) \(decl)")
     }
 
     // MARK: documents
@@ -78,26 +92,35 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
         return Int(f.date(from: iso)?.timeIntervalSince1970 ?? 0)
     }
 
+    /// Step 2c: `confidence`/`categorySource`/`tagsSource` default so
+    /// pre-2c call sites keep compiling; the Indexer always passes them
+    /// explicitly (user-sourced fields are preserved by the CALLER —
+    /// upsert overwrites whatever it is given, per spec §3.4).
     func upsertDocument(_ d: DocRow, category: String?, tags: [String],
-                        language: String?, generated: Bool, kind: String) throws {
+                        language: String?, generated: Bool, kind: String,
+                        confidence: Double? = nil,
+                        categorySource: String = "ai", tagsSource: String = "ai") throws {
         try db.transaction { db in
             try db.stmt("""
             INSERT INTO documents(id,path,title,source_type,source,created,content_hash,
-                language,category,status,generated,kind,enriched_by,embedding_model,indexed_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                language,category,status,generated,kind,enriched_by,embedding_model,indexed_at,
+                confidence,category_source,tags_source)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET path=excluded.path, title=excluded.title,
                 source_type=excluded.source_type, source=excluded.source,
                 content_hash=excluded.content_hash, language=excluded.language,
                 category=excluded.category, status=excluded.status,
                 generated=excluded.generated, kind=excluded.kind,
                 enriched_by=excluded.enriched_by, embedding_model=excluded.embedding_model,
-                indexed_at=excluded.indexed_at
+                indexed_at=excluded.indexed_at, confidence=excluded.confidence,
+                category_source=excluded.category_source, tags_source=excluded.tags_source
             """)
             .bind(1, d.id).bind(2, d.path).bind(3, d.title).bind(4, d.sourceType)
             .bind(5, d.source).bind(6, Self.epoch(d.createdISO))
             .bind(7, d.contentHash).bind(8, language).bind(9, category)
             .bind(10, d.status).bind(11, generated ? 1 : 0).bind(12, kind)
             .bind(13, "").bind(14, embeddingModel).bind(15, Int(Date().timeIntervalSince1970))
+            .bind(16, confidence).bind(17, categorySource).bind(18, tagsSource)
             .run()
             try db.stmt("DELETE FROM tags WHERE doc_id=?").bind(1, d.id).run()
             for t in tags {

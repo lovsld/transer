@@ -87,6 +87,11 @@ final class DB {
             if let v { bind(i, v) } else { sqlite3_bind_null(st, Int32(i)) }
             return self
         }
+        @discardableResult
+        func bind(_ i: Int, _ v: Double?) -> Stmt {
+            if let v { bind(i, v) } else { sqlite3_bind_null(st, Int32(i)) }
+            return self
+        }
 
         /// Runs the statement once per row; `row` gets 0-based column access.
         /// Call `reset()` between runs when rebinding.

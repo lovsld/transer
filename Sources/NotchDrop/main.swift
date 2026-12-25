@@ -395,7 +395,12 @@ if args.contains("pipelinetest") {
     let baseKeys: Set<String> = ["id", "title", "source_type", "source", "created",
                                  "content_hash", "status", "generated", "kind"]
     let writebackKeys: Set<String> = ["summary", "category", "tags", "language",
-                                      "enriched_by", "embedding_model"]
+                                      "enriched_by", "embedding_model",
+                                      // Step 2c: review metadata. `confidence`
+                                      // is written only when the model actually
+                                      // returned one (the stub below doesn't),
+                                      // so it is intentionally NOT expected here.
+                                      "category_source", "tags_source"]
     let expectedKeys = baseKeys.union(writebackKeys)
     var malBodies: [String: Data] = [:]
     for p in 0...7 {
@@ -869,6 +874,12 @@ if args.contains("asktest") {
     // Step 2b: AskService + SafeMarkdown acceptance (spec §5.1) — lives in
     // Sources/NotchDrop/Ask/AskTests.swift.
     exit(runAsktest())
+}
+
+if args.contains("reviewtest") {
+    // Step 2c: ReviewService + user-field protection acceptance (spec §5.1)
+    // — lives in Sources/NotchDrop/Review/ReviewTests.swift.
+    exit(runReviewtest())
 }
 
 if args.contains("rebuildtest") {
