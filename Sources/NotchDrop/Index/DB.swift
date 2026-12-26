@@ -10,6 +10,24 @@ enum DBError: Error { case open(String), prepare(String), step(String) }
 final class DB {
     private var handle: OpaquePointer?
 
+    /// Serializes EVERY access to the connection (step 2d.5 B). A RECURSIVE
+    /// lock rather than a serial GCD queue: `transaction { db in ... }`
+    /// bodies call db.exec/stmt/each on the SAME thread, and a plain serial
+    /// queue would deadlock on that re-entry. The recursive lock delivers the
+    /// same guarantee — transactions can never interleave, and
+    /// `lastInsertRowId` is always read inside the critical section that
+    /// performed the insert — while keeping the synchronous API unchanged.
+    /// Single lock, never nested with another lock (the vector store's
+    /// rwlock is only ever taken while NO DB lock is held), so no deadlock
+    /// is possible.
+    private let lock = NSRecursiveLock()
+
+    fileprivate func locked<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
+
     init(path: String) throws {
         guard sqlite3_open_v2(path, &handle,
                               SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
@@ -25,27 +43,34 @@ final class DB {
     deinit { sqlite3_close_v2(handle) }
 
     var isOpen: Bool { handle != nil }
-    var lastInsertRowId: Int { Int(sqlite3_last_insert_rowid(handle)) }
+    var lastInsertRowId: Int { locked { Int(sqlite3_last_insert_rowid(handle)) } }
 
     @discardableResult
     func exec(_ sql: String) throws -> DB {
-        var err: UnsafeMutablePointer<CChar>?
-        if sqlite3_exec(handle, sql, nil, nil, &err) != SQLITE_OK {
-            let msg = err.map { String(cString: $0) } ?? sql
-            if err != nil { sqlite3_free(err) }
-            throw DBError.prepare(msg)
+        try locked {
+            var err: UnsafeMutablePointer<CChar>?
+            if sqlite3_exec(self.handle, sql, nil, nil, &err) != SQLITE_OK {
+                let msg = err.map { String(cString: $0) } ?? sql
+                if err != nil { sqlite3_free(err) }
+                throw DBError.prepare(msg)
+            }
+            return self
         }
-        return self
     }
 
+    /// The whole transaction runs inside ONE critical section (the lock is
+    /// recursive, so the body's db.exec/stmt calls re-enter safely on the
+    /// same thread; other threads block until COMMIT/ROLLBACK).
     func transaction(_ body: (DB) throws -> Void) throws {
-        try exec("BEGIN IMMEDIATE")
-        do {
-            try body(self)
-            try exec("COMMIT")
-        } catch {
-            _ = try? exec("ROLLBACK")
-            throw error
+        try locked {
+            try exec("BEGIN IMMEDIATE")
+            do {
+                try body(self)
+                try exec("COMMIT")
+            } catch {
+                _ = try? exec("ROLLBACK")
+                throw error
+            }
         }
     }
 
@@ -94,39 +119,46 @@ final class DB {
         }
 
         /// Runs the statement once per row; `row` gets 0-based column access.
-        /// Call `reset()` between runs when rebinding.
+        /// Call `reset()` between runs when rebinding. The whole step loop
+        /// runs inside the connection's critical section (step 2d.5 B), so
+        /// row reads can never interleave with another thread's write.
         func each(_ row: (Row) -> Void) throws {
-            var rc: Int32
-            repeat {
-                rc = sqlite3_step(st)
-                switch rc {
-                case SQLITE_ROW:
-                    row(Row(st: st))
-                case SQLITE_DONE:
-                    break
-                default:
-                    throw DBError.step(String(cString: sqlite3_errmsg(db.handle)))
-                }
-            } while rc == SQLITE_ROW
+            try db.locked {
+                var rc: Int32
+                repeat {
+                    rc = sqlite3_step(st)
+                    switch rc {
+                    case SQLITE_ROW:
+                        row(Row(st: st))
+                    case SQLITE_DONE:
+                        break
+                    default:
+                        throw DBError.step(String(cString: sqlite3_errmsg(db.handle)))
+                    }
+                } while rc == SQLITE_ROW
+            }
         }
 
         /// For row-less statements (INSERT/UPDATE/DELETE): step once, report
-        /// the number of changed rows.
+        /// the number of changed rows. Step + changes + reset are ONE
+        /// critical section, so `changes` describes THIS statement.
         @discardableResult
         func run() throws -> Int {
-            let rc = sqlite3_step(st)
-            let changes = Int(sqlite3_changes(db.handle))
-            sqlite3_reset(st)
-            if rc != SQLITE_DONE && rc != SQLITE_ROW {
-                throw DBError.step(String(cString: sqlite3_errmsg(db.handle)))
+            try db.locked {
+                let rc = sqlite3_step(st)
+                let changes = Int(sqlite3_changes(db.handle))
+                sqlite3_reset(st)
+                if rc != SQLITE_DONE && rc != SQLITE_ROW {
+                    throw DBError.step(String(cString: sqlite3_errmsg(db.handle)))
+                }
+                return changes
             }
-            return changes
         }
 
-        func reset() { sqlite3_reset(st) }
+        func reset() { _ = db.locked { sqlite3_reset(st) } }
     }
 
-    func stmt(_ sql: String) throws -> Stmt { try Stmt(self, sql) }
+    func stmt(_ sql: String) throws -> Stmt { try locked { try Stmt(self, sql) } }
 
     /// Column access for one stepped row.
     struct Row {

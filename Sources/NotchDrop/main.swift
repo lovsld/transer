@@ -888,6 +888,12 @@ if args.contains("cleanuptest") {
     exit(runCleanuptest())
 }
 
+if args.contains("concurrencytest") {
+    // Step 2d.5 B: concurrency model acceptance (spec §2d.5-B) — lives in
+    // Sources/NotchDrop/Concurrency/ConcurrencyTests.swift.
+    exit(runConcurrencytest())
+}
+
 if args.contains("rebuildtest") {
     // Fix-3 acceptance: index paths/sources fidelity + true rebuild from
     // files (embcache hit → 0 embed calls; no cache → embed every chunk).

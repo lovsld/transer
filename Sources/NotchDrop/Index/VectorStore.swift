@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Vector search behind a protocol (DESIGN_RAG.md §5.2): v1 = resident
 /// int8-quantized matrix with SIMD dot products; swap in sqlite-vec/HNSW
@@ -40,44 +41,77 @@ final class ResidentVectorStore: VectorStore {
     private var rows: [Int16] = []       // flat, stride = dim
     private var indexById: [Int: Int] = [:]
 
+    /// Reader-writer lock (step 2d.5 B): `topK`/`scores`/`stats` hold the
+    /// READ lock for their whole scan; `set`/`remove`/`loadAll` take the
+    /// WRITE lock. A scan can therefore never observe the half-applied
+    /// swap-pop of `remove` or a row mid-update, and writers never run
+    /// concurrently with a scan. pthread_rwlock (not os_unfair_lock) so
+    /// concurrent searches don't serialize against each other. Never nested
+    /// with the DB lock (callers take them sequentially), so no deadlock.
+    private var rwlock = pthread_rwlock_t()
+
     init(model: String, dim: Int) {
         self.model = model
         self.dim = dim
+        pthread_rwlock_init(&rwlock, nil)
+    }
+
+    deinit { pthread_rwlock_destroy(&rwlock) }
+
+    private func read<T>(_ body: () -> T) -> T {
+        pthread_rwlock_rdlock(&rwlock)
+        defer { pthread_rwlock_unlock(&rwlock) }
+        return body()
+    }
+
+    private func write<T>(_ body: () -> T) -> T {
+        pthread_rwlock_wrlock(&rwlock)
+        defer { pthread_rwlock_unlock(&rwlock) }
+        return body()
     }
 
     /// Bulk load (rebuild path). `vectors` order is preserved.
     func loadAll(vectors: [(id: Int, vec: [Float])]) {
-        ids = vectors.map(\.id)
-        rows.reserveCapacity(ids.count * dim)
-        rows.removeAll(keepingCapacity: true)
-        for v in vectors { rows.append(contentsOf: Self.quantizeNormalized(v.vec, dim: dim)) }
-        indexById = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
+        write {
+            self.ids = vectors.map(\.id)
+            self.rows.reserveCapacity(self.ids.count * self.dim)
+            self.rows.removeAll(keepingCapacity: true)
+            for v in vectors {
+                self.rows.append(contentsOf: Self.quantizeNormalized(v.vec, dim: self.dim))
+            }
+            self.indexById = Dictionary(uniqueKeysWithValues:
+                self.ids.enumerated().map { ($1, $0) })
+        }
     }
 
     func set(chunkId: Int, vector: [Float]) {
-        let q = Self.quantizeNormalized(vector, dim: dim)
-        if let i = indexById[chunkId] {
-            let base = i * dim
-            for c in 0..<dim { rows[base + c] = q[c] }
-            return
+        let q = Self.quantizeNormalized(vector, dim: dim)   // pure compute, outside the lock
+        write {
+            if let i = self.indexById[chunkId] {
+                let base = i * self.dim
+                for c in 0..<self.dim { self.rows[base + c] = q[c] }
+                return
+            }
+            self.indexById[chunkId] = self.ids.count
+            self.ids.append(chunkId)
+            self.rows.append(contentsOf: q)
         }
-        indexById[chunkId] = ids.count
-        ids.append(chunkId)
-        rows.append(contentsOf: q)
     }
 
     /// O(1): swap the row with the last one, then pop.
     func remove(chunkId: Int) {
-        guard let i = indexById.removeValue(forKey: chunkId) else { return }
-        let last = ids.count - 1
-        if i != last {
-            ids[i] = ids[last]
-            indexById[ids[i]] = i
-            rows.replaceSubrange(i * dim ..< (i + 1) * dim,
-                                 with: rows[last * dim ..< (last + 1) * dim])
+        write {
+            guard let i = self.indexById.removeValue(forKey: chunkId) else { return }
+            let last = self.ids.count - 1
+            if i != last {
+                self.ids[i] = self.ids[last]
+                self.indexById[self.ids[i]] = i
+                self.rows.replaceSubrange(i * self.dim ..< (i + 1) * self.dim,
+                                          with: self.rows[last * self.dim ..< (last + 1) * self.dim])
+            }
+            self.ids.removeLast()
+            self.rows.removeSubrange(last * self.dim ..< self.rows.count)
         }
-        ids.removeLast()
-        rows.removeSubrange(last * dim ..< rows.count)
     }
 
     func topK(query: [Float], k: Int) -> [(chunkId: Int, score: Float)] {
@@ -86,28 +120,30 @@ final class ResidentVectorStore: VectorStore {
             debugLog("VectorStore: query dim \(query.count) != \(dim) — ignored")
             return []
         }
-        guard !rows.isEmpty, k > 0 else { return [] }
         let qn = Self.normalize(query)
-        var best: [(chunkId: Int, score: Float)] = [] // sorted desc, size ≤ k
-        best.reserveCapacity(min(k, ids.count))
-        rows.withUnsafeBufferPointer { buf in
-            for r in ids.indices {
-                let base = r * dim
-                var acc = SIMD4<Float>(repeating: 0)
-                var c = 0
-                while c + 4 <= dim {
-                    let qv = SIMD4<Float>(qn[c], qn[c + 1], qn[c + 2], qn[c + 3])
-                    let rv = SIMD4<Float>(Float(buf[base + c]), Float(buf[base + c + 1]),
-                                          Float(buf[base + c + 2]), Float(buf[base + c + 3]))
-                    acc += qv * rv
-                    c += 4
+        return read {
+            guard !self.rows.isEmpty, k > 0 else { return [] }
+            var best: [(chunkId: Int, score: Float)] = [] // sorted desc, size ≤ k
+            best.reserveCapacity(min(k, self.ids.count))
+            self.rows.withUnsafeBufferPointer { buf in
+                for r in self.ids.indices {
+                    let base = r * self.dim
+                    var acc = SIMD4<Float>(repeating: 0)
+                    var c = 0
+                    while c + 4 <= self.dim {
+                        let qv = SIMD4<Float>(qn[c], qn[c + 1], qn[c + 2], qn[c + 3])
+                        let rv = SIMD4<Float>(Float(buf[base + c]), Float(buf[base + c + 1]),
+                                              Float(buf[base + c + 2]), Float(buf[base + c + 3]))
+                        acc += qv * rv
+                        c += 4
+                    }
+                    var dot = acc.sum()
+                    while c < self.dim { dot += qn[c] * Float(buf[base + c]); c += 1 }
+                    Self.insertBounded(&best, (self.ids[r], dot / 32767), k)
                 }
-                var dot = acc.sum()
-                while c < dim { dot += qn[c] * Float(buf[base + c]); c += 1 }
-                Self.insertBounded(&best, (ids[r], dot / 32767), k)
             }
+            return best
         }
-        return best
     }
 
     /// Masked scan (spec §3.1 filter-correctness fallback): score EXACTLY
@@ -121,27 +157,29 @@ final class ResidentVectorStore: VectorStore {
             return []
         }
         let qn = Self.normalize(query)
-        var best: [(chunkId: Int, score: Float)] = []
-        best.reserveCapacity(min(k, chunkIds.count))
-        for cid in chunkIds {
-            guard let r = indexById[cid] else { continue }
-            let base = r * dim
-            var acc = SIMD4<Float>(repeating: 0)
-            var c = 0
-            while c + 4 <= dim {
-                acc += SIMD4<Float>(qn[c], qn[c + 1], qn[c + 2], qn[c + 3])
-                     * SIMD4<Float>(Float(rows[base + c]), Float(rows[base + c + 1]),
-                                    Float(rows[base + c + 2]), Float(rows[base + c + 3]))
-                c += 4
+        return read {
+            var best: [(chunkId: Int, score: Float)] = []
+            best.reserveCapacity(min(k, chunkIds.count))
+            for cid in chunkIds {
+                guard let r = self.indexById[cid] else { continue }
+                let base = r * self.dim
+                var acc = SIMD4<Float>(repeating: 0)
+                var c = 0
+                while c + 4 <= self.dim {
+                    acc += SIMD4<Float>(qn[c], qn[c + 1], qn[c + 2], qn[c + 3])
+                         * SIMD4<Float>(Float(self.rows[base + c]), Float(self.rows[base + c + 1]),
+                                        Float(self.rows[base + c + 2]), Float(self.rows[base + c + 3]))
+                    c += 4
+                }
+                var dot = acc.sum()
+                while c < self.dim { dot += qn[c] * Float(self.rows[base + c]); c += 1 }
+                Self.insertBounded(&best, (cid, dot / 32767), k)
             }
-            var dot = acc.sum()
-            while c < dim { dot += qn[c] * Float(rows[base + c]); c += 1 }
-            Self.insertBounded(&best, (cid, dot / 32767), k)
+            return best
         }
-        return best
     }
 
-    func stats() -> (loaded: Int, dim: Int) { (ids.count, dim) }
+    func stats() -> (loaded: Int, dim: Int) { read { (self.ids.count, self.dim) } }
 
     /// Single-vector score against a query (test/convenience helper).
     func scoreOf(_ vector: [Float], query: [Float]) -> Float {

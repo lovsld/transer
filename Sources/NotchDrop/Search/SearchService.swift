@@ -64,7 +64,13 @@ final class SearchService {
     static let ftsOverfetch = 4
 
     /// Small LRU of query vectors keyed by (query, model) — spec §3.1.
+    /// Step 2d.5 B: guarded by `vecCacheLock` — search and ask threads share
+    /// one SearchService (AskService holds the same instance), so the LRU's
+    /// read-touch-append is a read-modify-write that must be atomic. The
+    /// embed call itself runs OUTSIDE the lock (it is a slow network round
+    /// trip; holding the lock there would serialize every query).
     private var queryVecCache: [(key: String, vec: [Float])] = []
+    private let vecCacheLock = NSLock()
     private let queryVecCacheLimit = 64
 
     init(index: IndexStore, vectors: ResidentVectorStore, gateway: ModelGateway) {
@@ -363,12 +369,15 @@ final class SearchService {
     /// query string is embedded once per model across search AND ask.
     func queryVector(_ query: String, model: String) -> Result<[Float], VecError> {
         let key = query + "\u{0}" + model
+        vecCacheLock.lock()
         if let i = queryVecCache.firstIndex(where: { $0.key == key }) {
             let v = queryVecCache[i].vec
             queryVecCache.remove(at: i)          // LRU touch
             queryVecCache.append((key, v))
+            vecCacheLock.unlock()
             return .success(v)
         }
+        vecCacheLock.unlock()
         if gateway.budgetExceeded() { return .failure(.budget) }
         var out: Result<[Float], VecError>?
         let sem = DispatchSemaphore(value: 0)
@@ -385,8 +394,14 @@ final class SearchService {
         guard let out else { return .failure(.failed("no reply")) }
         if case .success(let v) = out {
             gateway.recordUsage(capability: "embedding", calls: 1, tokens: query.count)
-            if queryVecCache.count >= queryVecCacheLimit { queryVecCache.removeFirst() }
-            queryVecCache.append((key, v))
+            vecCacheLock.lock()
+            // Another thread may have inserted the same key while this one
+            // was embedding — keep the first, don't duplicate the entry.
+            if !queryVecCache.contains(where: { $0.key == key }) {
+                if queryVecCache.count >= queryVecCacheLimit { queryVecCache.removeFirst() }
+                queryVecCache.append((key, v))
+            }
+            vecCacheLock.unlock()
         }
         return out
     }

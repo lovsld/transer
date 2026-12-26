@@ -234,6 +234,28 @@ engine → Swift:  pong | result | progress | fragment | log | usage | error | c
   再降级。**Swift 侧统一后,agent 编排也在 Swift,v1 "两侧共用"的空头支票兑现**;
   引擎侧 fetch 提取是纯文本处理,不过模型。
 
+### 5.5 线程模型(step 2d.5 B)
+
+后台 Indexer 与搜索、提问、回收站、清理会同时运行,共享一个 SQLite 连接和
+一份常驻向量矩阵。约定如下(验收:`concurrencytest`,含 Thread Sanitizer):
+
+- **数据库串行化**:`DB` 内部用一把**递归锁**(`NSRecursiveLock`)罩住所有
+  连接访问——`exec`/`stmt` 准备/`each`/`run`/`reset`/`lastInsertRowId`/
+  `transaction`。选递归锁而非串行 GCD 队列,是因为 `transaction { db in … }`
+  的闭包会在**同一线程**再入 `db.exec`/`db.stmt`,普通串行队列会死锁;递归锁
+  给出同等的串行化保证(事务绝不交错;`lastInsertRowId` 总在产生它的那段
+  临界区内读取),且保持同步 API 不变。事务体整体在一个临界区内开始和提交。
+- **向量矩阵读写保护**:`ResidentVectorStore` 用 `pthread_rwlock`——
+  `topK`/`scores`/`stats` 全程持**读锁**扫描,`set`/`remove`/`loadAll` 持
+  **写锁**。读期间不会被 swap-pop 或行更新破坏;读与读并发,写与任何操作
+  互斥。选 rwlock 而非 `os_unfair_lock`,是为了让并发搜索不互相串行化。
+- **锁序**:两把锁从不嵌套持有——调用方(如 `SearchService`)先做完数据库
+  读取、释放,再去扫向量矩阵。不存在循环等待,故无死锁。
+- **线程边界**:UI(主线程)**不直接碰数据库**;搜索、提问、清理、入库一律
+  在后台队列执行,结果经 `DispatchQueue.main.async` 回主线程刷新。
+- **ModelGateway**:`providers` 字典只在启动期 `setProvider` 写入,运行期只
+  读;用量计数走 `DB`(已被上面的锁串行化)。
+
 ---
 
 ## 6. §12 逐条回答(v2)
