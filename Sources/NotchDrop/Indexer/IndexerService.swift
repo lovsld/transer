@@ -36,7 +36,7 @@ final class IndexerService {
 
     // MARK: pipeline
 
-    struct Result { var processed = 0; var skipped = 0; var failed = 0 }
+    struct Result { var processed = 0; var skipped = 0; var failed = 0; var canceled = 0 }
 
     /// Process pending jobs until the queue drains or a failure/backoff
     /// blocks it. Returns counts for the caller (CLI / UI).
@@ -46,9 +46,14 @@ final class IndexerService {
             guard !gateway.budgetExceeded() else { break } // daily limit → pause
             let jobs = index.claimJobs(stage: "process", limit: 1)
             guard let job = jobs.first else { break }
-            switch process(docId: job.docId, payload: job.payload) {
+            switch process(docId: job.docId, payload: job.payload, jobId: job.id) {
             case .processed: r.processed += 1; index.completeJob(job.id)
             case .skipped: r.skipped += 1; index.completeJob(job.id)
+            case .canceled:
+                // Step 2d.6 A: the user deleted this document while it was
+                // being processed. The job is already 'canceled' (TrashService
+                // set it); nothing was written; no retry, no state change.
+                r.canceled += 1
             case .retry(let reason):
                 r.failed += 1
                 index.retryOrFail(job.id, reason: reason)
@@ -63,11 +68,32 @@ final class IndexerService {
         return r
     }
 
-    enum Outcome { case processed, skipped, retry(String), degraded(String) }
+    enum Outcome { case processed, skipped, retry(String), degraded(String), canceled }
+
+    /// Step 2d.6 A: sentinel thrown inside a write-phase critical section
+    /// when the job was canceled (user deleted the file) or the file is no
+    /// longer where this run expects it. Propagates out as `.canceled` —
+    /// clean exit, NOTHING written, no retry.
+    struct CancelledError: Error {}
+
+    /// True when this run's job was canceled by TrashService.delete.
+    private func isCanceled(_ jobId: Int?) -> Bool {
+        guard let jobId, index.jobStateById(jobId) == "canceled" else { return false }
+        return true
+    }
 
     /// One document through the whole pipeline. Idempotent: re-running on
     /// an unchanged document short-circuits on the content hash.
-    func process(docId: String, payload: String?) -> Outcome {
+    ///
+    /// `jobId` (step 2d.6 A): the claimed job's id. Every write phase below
+    /// runs inside ONE `index.db.critical { }` that first re-checks (a) the
+    /// job is not canceled and (b) the file is still at the expected path —
+    /// check and write share the critical section, so a concurrent delete
+    /// (which cancels jobs and removes the doc inside ITS OWN critical
+    /// section) can never interleave and leave a ghost row. Slow network I/O
+    /// (enrich/embed) stays OUTSIDE the critical sections; a cancel landing
+    /// during them is caught by the next phase's check.
+    func process(docId: String, payload: String?, jobId: Int? = nil) -> Outcome {
         // First-run documents have no index row yet — the job payload carries
         // the file path; later runs fall back to the indexed path.
         let doc: LibraryDocument?
@@ -77,6 +103,7 @@ final class IndexerService {
             doc = findDocument(docId)
         }
         guard let doc else { return .skipped }
+        if isCanceled(jobId) { return .canceled }
         let hash = LibraryStore.contentHash(doc.body)
 
         // Dedupe: same hash already indexed under another id → append this
@@ -84,8 +111,15 @@ final class IndexerService {
         // duplicate to trash/ (never delete; fix 3). Task completes.
         if let existingId = existingDuplicate(hash: hash, exceptId: docId) {
             debugLog("indexer: \(docId) duplicates \(existingId)")
-            appendAlsoFrom(existingId: existingId, source: doc.source.isEmpty ? doc.url.path : doc.source)
-            do { _ = try store.moveToTrash(doc.url) } catch { return .retry("trash move failed") }
+            do {
+                try index.db.critical {
+                    if isCanceled(jobId) { throw CancelledError() }
+                    appendAlsoFrom(existingId: existingId,
+                                   source: doc.source.isEmpty ? doc.url.path : doc.source)
+                    _ = try store.moveToTrash(doc.url)
+                }
+            } catch is CancelledError { return .canceled }
+            catch { return .retry("trash move failed") }
             return .processed
         }
 
@@ -153,16 +187,33 @@ final class IndexerService {
         // rebuildable from files (fix 3). Errors are NOT swallowed (fix 4):
         // any failure returns .retry with a reason recorded on the job.
         do {
-            try index.upsertDocument(
-                .init(id: docId, path: doc.url.path, title: title,
-                      sourceType: doc.sourceType,
-                      contentHash: hash, status: embedConfigured ? "embedding_pending" : "indexed",
-                      source: doc.source, createdISO: doc.created),
-                category: category, tags: tags, language: language,
-                generated: false, kind: "original",
-                confidence: confidence,
-                categorySource: categorySource, tagsSource: tagsSource)
-            try index.setChunks(docId: docId, texts: chunks)
+            try index.db.critical {
+                if isCanceled(jobId) { throw CancelledError() }
+                guard FileManager.default.fileExists(atPath: doc.url.path) else {
+                    throw CancelledError()   // deleted/moved underneath us
+                }
+                // Step 2d.6 A: re-index churn — collect the OLD chunk ids so
+                // their resident-matrix entries can be removed below. Without
+                // this, a re-index whose new chunks land on different rowids
+                // leaves stale resident rows forever (memory growth; the
+                // concurrencytest asserts resident loaded == live chunks).
+                var oldChunkIds: [Int] = []
+                _ = try? index.db.stmt("SELECT id FROM chunks WHERE doc_id=?")
+                    .bind(1, docId).each { oldChunkIds.append($0.int(0)) }
+                try index.upsertDocument(
+                    .init(id: docId, path: doc.url.path, title: title,
+                          sourceType: doc.sourceType,
+                          contentHash: hash, status: embedConfigured ? "embedding_pending" : "indexed",
+                          source: doc.source, createdISO: doc.created),
+                    category: category, tags: tags, language: language,
+                    generated: false, kind: "original",
+                    confidence: confidence,
+                    categorySource: categorySource, tagsSource: tagsSource)
+                try index.setChunks(docId: docId, texts: chunks)
+                for cid in oldChunkIds { vectors.remove(chunkId: cid) }
+            }
+        } catch is CancelledError {
+            return .canceled
         } catch {
             debugLog("indexer: index write failed for \(docId): \(error)")
             return .retry("index write: \(error.localizedDescription)")
@@ -195,17 +246,23 @@ final class IndexerService {
                 }
                 j += embedBatchSize
             }
-            for (i, v) in vecs.enumerated() {
-                guard let v else { continue }
-                let chunkId = chunkIdAt(docId: docId, ordinal: i) ?? i
-                do {
-                    try index.db.stmt("INSERT OR REPLACE INTO vectors(chunk_id,model,vec) VALUES(?,?,?)")
-                        .bind(1, chunkId).bind(2, model).bind(3, EmbeddingCache.encode(v)).run()
-                } catch {
-                    return .retry("vector write: \(error.localizedDescription)")
+            // Step 2d.6 A: the whole vector-write loop is ONE critical
+            // section with a cancel check up front — a vector can never land
+            // after a cancel (delete removes resident vectors inside its own
+            // critical section, serialized against this one).
+            do {
+                try index.db.critical {
+                    if isCanceled(jobId) { throw CancelledError() }
+                    for (i, v) in vecs.enumerated() {
+                        guard let v else { continue }
+                        let chunkId = chunkIdAt(docId: docId, ordinal: i) ?? i
+                        try index.db.stmt("INSERT OR REPLACE INTO vectors(chunk_id,model,vec) VALUES(?,?,?)")
+                            .bind(1, chunkId).bind(2, model).bind(3, EmbeddingCache.encode(v)).run()
+                        vectors.set(chunkId: chunkId, vector: v)
+                    }
                 }
-                vectors.set(chunkId: chunkId, vector: v)
-            }
+            } catch is CancelledError { return .canceled }
+            catch { return .retry("vector write: \(error.localizedDescription)") }
             index.embeddingModel = model
         }
 
@@ -224,36 +281,39 @@ final class IndexerService {
         // Only overwrite a previously stored confidence when this run has
         // one — a degraded/un-enriched re-run must not erase the old value.
         if let confidence { fmFields.append(("confidence", String(confidence))) }
-        do {
-            try store.updateFrontmatter(at: doc.url,
-                                        fields: fmFields,
-                                        listFields: [("tags", tags)],
-                                        expectedBodyHash: hash)
-        } catch {
-            debugLog("indexer: frontmatter write failed for \(docId): \(error)")
-            return .retry("frontmatter: \(error.localizedDescription)")
-        }
 
-        // Embedding completed (or was never configured) → indexed (fix 4).
+        // Step 2d.6 A: frontmatter + status + library move is ONE critical
+        // section (cancel + file-existence check first). Serialized against
+        // TrashService.delete's own critical section, so the file can never
+        // move to trash between the check and the write. The body-hash guard
+        // inside updateFrontmatter still converts a concurrent USER edit
+        // into .retry (fix 4) — that is not a cancel.
         do {
-            try index.db.stmt("UPDATE documents SET status='indexed' WHERE id=?")
-                .bind(1, docId).run()
-        } catch {
-            return .retry("status update: \(error.localizedDescription)")
-        }
-
-        // Move inbox → library/YYYY/MM when it was still in inbox, and keep
-        // documents.path pointing at the FINAL location (fix 3). A failed
-        // move retries the task instead of leaving a stale path behind.
-        if doc.url.deletingLastPathComponent().lastPathComponent == "inbox" {
-            do {
-                let moved = try store.moveToLibrary(doc.url)
-                try index.db.stmt("UPDATE documents SET path=? WHERE id=?")
-                    .bind(1, moved.path).bind(2, docId).run()
-            } catch {
-                debugLog("indexer: move failed for \(docId): \(error)")
-                return .retry("move: \(error.localizedDescription)")
+            try index.db.critical {
+                if isCanceled(jobId) { throw CancelledError() }
+                guard FileManager.default.fileExists(atPath: doc.url.path) else {
+                    throw CancelledError()
+                }
+                try store.updateFrontmatter(at: doc.url,
+                                            fields: fmFields,
+                                            listFields: [("tags", tags)],
+                                            expectedBodyHash: hash)
+                // Embedding completed (or was never configured) → indexed (fix 4).
+                try index.db.stmt("UPDATE documents SET status='indexed' WHERE id=?")
+                    .bind(1, docId).run()
+                // Move inbox → library/YYYY/MM when it was still in inbox, and
+                // keep documents.path pointing at the FINAL location (fix 3).
+                if doc.url.deletingLastPathComponent().lastPathComponent == "inbox" {
+                    let moved = try store.moveToLibrary(doc.url)
+                    try index.db.stmt("UPDATE documents SET path=? WHERE id=?")
+                        .bind(1, moved.path).bind(2, docId).run()
+                }
             }
+        } catch is CancelledError {
+            return .canceled
+        } catch {
+            debugLog("indexer: write phase failed for \(docId): \(error)")
+            return .retry("write phase: \(error.localizedDescription)")
         }
         if let degradedReason {
             debugLog("indexer: \(docId) degraded into library (enrich exhausted): \(degradedReason)")

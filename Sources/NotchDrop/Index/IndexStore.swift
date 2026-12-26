@@ -298,6 +298,27 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
         return s
     }
 
+    /// Step 2d.6 A: cancel a document's pending/running process jobs — the
+    /// user deleted the file. Canceled jobs are never claimed again
+    /// (claimJobs only takes pending/running) and IndexerService.process
+    /// aborts cleanly when it finds ITS job canceled. Returns how many were
+    /// canceled.
+    @discardableResult
+    func cancelJobs(docId: String, stage: String) -> Int {
+        (try? db.stmt("""
+        UPDATE jobs SET state='canceled'
+        WHERE doc_id=? AND stage=? AND state IN ('pending','running')
+        """).bind(1, docId).bind(2, stage).run()) ?? 0
+    }
+
+    /// State of one specific job by id (process aborts on 'canceled';
+    /// nil = no such job).
+    func jobStateById(_ id: Int) -> String? {
+        var s: String?
+        _ = try? db.stmt("SELECT state FROM jobs WHERE id=?").bind(1, id).each { s = $0.string(0) }
+        return s
+    }
+
     // MARK: cold-document tracking (step 2d, spec §3.5)
 
     /// A document was opened/read: bump hit_count, stamp last_opened. The

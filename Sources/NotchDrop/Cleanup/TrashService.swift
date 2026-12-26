@@ -39,31 +39,80 @@ final class TrashService {
 
     // MARK: ops
 
-    /// Delete = frontmatter trashed_from/trashed_at → move to trash/ → drop
-    /// from index (documents/chunks/FTS/vectors/tags/links) + resident matrix.
+    /// Delete = cancel the document's process jobs → frontmatter
+    /// trashed_from/trashed_at → move to trash/ → drop from index
+    /// (documents/chunks/FTS/vectors/tags/links) + resident matrix.
+    ///
+    /// Step 2d.6 A: the WHOLE sequence runs inside ONE `index.db.critical`
+    /// section, atomic against IndexerService.process's write phases (which
+    /// check cancellation inside their own critical sections). Jobs are
+    /// canceled FIRST, so an indexer mid-enrich aborts at its next write
+    /// check instead of resurrecting a ghost row after the file is gone.
+    /// Documents that were never indexed (dropped and deleted before first
+    /// processing) are handled too: no index row → skip deleteDocument, but
+    /// still cancel the pending job and move the file.
     @discardableResult
     func delete(docId: String) -> Bool {
-        guard let path = dbPath(docId), FileManager.default.fileExists(atPath: path),
-              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              let fm = Frontmatter.parse(data) else { return false }
-        let url = URL(fileURLWithPath: path)
+        // Locate the file: the indexed path, else an inbox file carrying this
+        // frontmatter id (first-run documents have no index row yet).
+        var found = dbPath(docId)
+        if found == nil || !FileManager.default.fileExists(atPath: found ?? "") {
+            found = findUnindexedFile(docId)
+        }
+        guard let first = found, FileManager.default.fileExists(atPath: first) else { return false }
         do {
-            try store.updateFrontmatter(at: url,
-                                        fields: [("trashed_from", path),
-                                                 ("trashed_at", Self.iso.string(from: now()))],
-                                        expectedBodyHash: LibraryStore.contentHash(fm.body))
-        } catch { return false }   // body changed on disk → leave it alone
-        // Chunk ids BEFORE the index drop — the resident matrix removal needs
-        // them and deleteDocument wipes the chunks table.
-        var chunkIds: [Int] = []
-        _ = try? index.db.stmt("SELECT id FROM chunks WHERE doc_id=?")
-            .bind(1, docId).each { chunkIds.append($0.int(0)) }
-        do {
-            _ = try store.moveToTrash(url)
-            try index.deleteDocument(id: docId)
+            try index.db.critical {
+                // 1. Cancel pending/running jobs FIRST (the indexer's write
+                //    phases abort cleanly on a canceled job).
+                index.cancelJobs(docId: docId, stage: "process")
+                // 2. Re-resolve the path inside the critical section — an
+                //    indexer write phase that finished just before this one
+                //    may have moved the file inbox → library.
+                var path = first
+                if let indexed = dbPath(docId),
+                   FileManager.default.fileExists(atPath: indexed) {
+                    path = indexed
+                }
+                let current = URL(fileURLWithPath: path)
+                // 3. trashed_from/trashed_at frontmatter (body-hash guard
+                //    refuses a concurrent user edit — delete then retries).
+                guard let data = try? Data(contentsOf: current),
+                      let fm = Frontmatter.parse(data) else {
+                    throw NSError(domain: "TrashService", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "unreadable file"])
+                }
+                try store.updateFrontmatter(at: current,
+                                            fields: [("trashed_from", path),
+                                                     ("trashed_at", Self.iso.string(from: now()))],
+                                            expectedBodyHash: LibraryStore.contentHash(fm.body))
+                // 4. Drop from the index — chunk ids first (the resident
+                //    matrix removal needs them; deleteDocument wipes chunks).
+                if dbPath(docId) != nil {
+                    var chunkIds: [Int] = []
+                    _ = try? index.db.stmt("SELECT id FROM chunks WHERE doc_id=?")
+                        .bind(1, docId).each { chunkIds.append($0.int(0)) }
+                    try index.deleteDocument(id: docId)
+                    for cid in chunkIds { vectors?.remove(chunkId: cid) }
+                }
+                // 5. Move the file — last, so a failed index drop never
+                //    leaves the file in trash while still indexed.
+                _ = try store.moveToTrash(current)
+            }
+            return true
         } catch { return false }
-        for cid in chunkIds { vectors?.remove(chunkId: cid) }
-        return true
+    }
+
+    /// Find a not-yet-indexed document's file in inbox/ by its frontmatter id.
+    private func findUnindexedFile(_ docId: String) -> String? {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: store.inbox, includingPropertiesForKeys: nil) else { return nil }
+        for url in entries where url.pathExtension == "md" {
+            guard let data = try? Data(contentsOf: url),
+                  let fm = Frontmatter.parse(data),
+                  fm.string("id") == docId else { continue }
+            return url.path
+        }
+        return nil
     }
 
     /// Restore: move the file back to its `trashed_from` directory (library

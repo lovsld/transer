@@ -28,6 +28,16 @@ final class DB {
         return try body()
     }
 
+    /// Step 2d.6 A: public entry to the connection's critical section.
+    /// Services that must check-then-act atomically against a concurrent
+    /// delete (IndexerService.process's write phase, TrashService.delete)
+    /// wrap the whole sequence in one `critical { }` — the recursive lock
+    /// makes nested stmt/transaction calls from the body safe. NOTE: never
+    /// hold this across slow network I/O (embed/chat calls stay OUTSIDE).
+    func critical<T>(_ body: () throws -> T) rethrows -> T {
+        try locked(body)
+    }
+
     init(path: String) throws {
         guard sqlite3_open_v2(path, &handle,
                               SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,

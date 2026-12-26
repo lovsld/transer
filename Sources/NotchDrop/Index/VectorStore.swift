@@ -200,6 +200,10 @@ final class ResidentVectorStore: VectorStore {
 
     func stats() -> (loaded: Int, dim: Int) { read { (self.ids.count, self.dim) } }
 
+    /// Step 2d.6 A: membership probe — concurrencytest checks that a
+    /// deleted document left NO residue in the resident matrix.
+    func contains(chunkId: Int) -> Bool { read { self.indexById[chunkId] != nil } }
+
     /// Single-vector score against a query (test/convenience helper).
     func scoreOf(_ vector: [Float], query: [Float]) -> Float {
         let tmp = ResidentVectorStore(model: model, dim: dim)
