@@ -1,8 +1,19 @@
 #!/bin/bash
 # Build NotchDrop.app from the SwiftPM release binary (no Xcode needed).
+#
+# TARGET PLATFORM: Apple Silicon only (arm64). Intel is NOT supported and is
+# not planned — the bundled self-contained Python (python-build-standalone,
+# below) is an aarch64-apple-darwin build, and the vector/FTS performance
+# targets are calibrated on arm64. Building on Intel would produce a bundle
+# that cannot run its own engine; the guard below refuses instead.
 set -eu
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
+
+if [ "$(uname -m)" != "arm64" ]; then
+  echo "error: NotchDrop targets Apple Silicon (arm64) only — refusing to build on $(uname -m)." >&2
+  exit 1
+fi
 
 swift build -c release
 

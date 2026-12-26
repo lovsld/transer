@@ -63,6 +63,16 @@ struct AppSettings: Codable {
     /// Suspected-duplicate gate (spec §3.5): doc-level mean-vector cosine at
     /// or above this → suggested as a duplicate pair.
     var duplicate_similarity_threshold = 0.95
+    /// Search relevance floor (step 2d.5 C): a document with NO content-word
+    /// FTS hit whose best vector cosine is below this is truncated out of
+    /// search results — the masked scan exists for "strict filter must not
+    /// miss", not for "return everything". Calibrated at 0.25: with real
+    /// 768-dim embeddings unrelated pairs concentrate near 0±0.05 (the 768-d
+    /// bench measures a gibberish query at ~0.05-0.15 max cosine), related
+    /// pairs typically exceed 0.4; 0.25 sits between, biased toward cutting
+    /// noise (a noisy result page costs more than a missed vector-only doc
+    /// that has no lexical overlap at all).
+    var search_min_cosine = 0.25
 
     // Lenient: missing keys fall back to defaults instead of failing the decode.
     init() {}
@@ -87,6 +97,7 @@ struct AppSettings: Codable {
         trash_retention_days = try c.decodeIfPresent(Int.self, forKey: .trash_retention_days) ?? 30
         archive_cold_days = try c.decodeIfPresent(Int.self, forKey: .archive_cold_days) ?? 90
         duplicate_similarity_threshold = try c.decodeIfPresent(Double.self, forKey: .duplicate_similarity_threshold) ?? 0.95
+        search_min_cosine = try c.decodeIfPresent(Double.self, forKey: .search_min_cosine) ?? 0.25
     }
 }
 

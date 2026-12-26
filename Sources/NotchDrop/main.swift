@@ -870,6 +870,12 @@ if args.contains("searchtest") {
     exit(runSearchtest())
 }
 
+if args.contains("searchbench") {
+    // Step 2d.5 C: 768-dim / 100k-chunk performance bench — runs against
+    // the RELEASE build (test_all.sh); lives in SearchTests.swift.
+    exit(runSearchbench())
+}
+
 if args.contains("asktest") {
     // Step 2b: AskService + SafeMarkdown acceptance (spec §5.1) — lives in
     // Sources/NotchDrop/Ask/AskTests.swift.

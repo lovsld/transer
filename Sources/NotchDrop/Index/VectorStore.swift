@@ -125,21 +125,32 @@ final class ResidentVectorStore: VectorStore {
             guard !self.rows.isEmpty, k > 0 else { return [] }
             var best: [(chunkId: Int, score: Float)] = [] // sorted desc, size ≤ k
             best.reserveCapacity(min(k, self.ids.count))
-            self.rows.withUnsafeBufferPointer { buf in
-                for r in self.ids.indices {
-                    let base = r * self.dim
-                    var acc = SIMD4<Float>(repeating: 0)
-                    var c = 0
-                    while c + 4 <= self.dim {
-                        let qv = SIMD4<Float>(qn[c], qn[c + 1], qn[c + 2], qn[c + 3])
-                        let rv = SIMD4<Float>(Float(buf[base + c]), Float(buf[base + c + 1]),
-                                              Float(buf[base + c + 2]), Float(buf[base + c + 3]))
-                        acc += qv * rv
-                        c += 4
+            // Step 2d.5 C: unchecked pointer scan. Per-element bounds checks
+            // on qn/rows/ids dominated the loop (measured: ~2s for a 100k×768
+            // matrix in a debug build); baseAddress arithmetic keeps the
+            // inner loop to loads + FMA. All three buffers are stable for the
+            // whole read lock, and the offsets are in-bounds by construction
+            // (rows.count == ids.count × dim, set/remove maintain it).
+            self.ids.withUnsafeBufferPointer { ib in
+                self.rows.withUnsafeBufferPointer { buf in
+                    qn.withUnsafeBufferPointer { qb in
+                        let dim = self.dim
+                        for r in 0..<ib.count {
+                            let rowOff = r * dim
+                            var acc = SIMD4<Float>(repeating: 0)
+                            var c = 0
+                            while c + 4 <= dim {
+                                let qv = SIMD4<Float>(qb[c], qb[c + 1], qb[c + 2], qb[c + 3])
+                                let rv = SIMD4<Float>(Float(buf[rowOff + c]), Float(buf[rowOff + c + 1]),
+                                                      Float(buf[rowOff + c + 2]), Float(buf[rowOff + c + 3]))
+                                acc += qv * rv
+                                c += 4
+                            }
+                            var dot = acc.sum()
+                            while c < dim { dot += qb[c] * Float(buf[rowOff + c]); c += 1 }
+                            Self.insertBounded(&best, (ib[r], dot / 32767), k)
+                        }
                     }
-                    var dot = acc.sum()
-                    while c < self.dim { dot += qn[c] * Float(buf[base + c]); c += 1 }
-                    Self.insertBounded(&best, (self.ids[r], dot / 32767), k)
                 }
             }
             return best
@@ -160,20 +171,28 @@ final class ResidentVectorStore: VectorStore {
         return read {
             var best: [(chunkId: Int, score: Float)] = []
             best.reserveCapacity(min(k, chunkIds.count))
-            for cid in chunkIds {
-                guard let r = self.indexById[cid] else { continue }
-                let base = r * self.dim
-                var acc = SIMD4<Float>(repeating: 0)
-                var c = 0
-                while c + 4 <= self.dim {
-                    acc += SIMD4<Float>(qn[c], qn[c + 1], qn[c + 2], qn[c + 3])
-                         * SIMD4<Float>(Float(self.rows[base + c]), Float(self.rows[base + c + 1]),
-                                        Float(self.rows[base + c + 2]), Float(self.rows[base + c + 3]))
-                    c += 4
+            // Step 2d.5 C: unchecked pointer scan (same rationale as topK).
+            chunkIds.withUnsafeBufferPointer { cb in
+                self.rows.withUnsafeBufferPointer { buf in
+                    qn.withUnsafeBufferPointer { qb in
+                        let dim = self.dim
+                        for i in 0..<cb.count {
+                            guard let r = self.indexById[cb[i]] else { continue }
+                            let base = r * dim
+                            var acc = SIMD4<Float>(repeating: 0)
+                            var c = 0
+                            while c + 4 <= dim {
+                                acc += SIMD4<Float>(qb[c], qb[c + 1], qb[c + 2], qb[c + 3])
+                                     * SIMD4<Float>(Float(buf[base + c]), Float(buf[base + c + 1]),
+                                                    Float(buf[base + c + 2]), Float(buf[base + c + 3]))
+                                c += 4
+                            }
+                            var dot = acc.sum()
+                            while c < dim { dot += qb[c] * Float(buf[base + c]); c += 1 }
+                            Self.insertBounded(&best, (cb[i], dot / 32767), k)
+                        }
+                    }
                 }
-                var dot = acc.sum()
-                while c < self.dim { dot += qn[c] * Float(self.rows[base + c]); c += 1 }
-                Self.insertBounded(&best, (cid, dot / 32767), k)
             }
             return best
         }

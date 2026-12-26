@@ -73,10 +73,27 @@ final class SearchService {
     private let vecCacheLock = NSLock()
     private let queryVecCacheLimit = 64
 
-    init(index: IndexStore, vectors: ResidentVectorStore, gateway: ModelGateway) {
+    /// Step 2d.5 C: vector-only relevance floor — see Settings.
+    private let searchMinCosine: Double
+
+    /// True when the filter carries no selection predicate (zone defaults
+    /// included). The masked-scan safety net only matters for strict
+    /// filters — with no filter, top-K over the full matrix IS the global
+    /// ranking, and the relevance floor cuts everything the scan would add
+    /// beyond the top ranks. Skipping it keeps plain queries off the
+    /// O(corpus) scan path (step 2d.5 C bench).
+    static func isDefaultFilters(_ f: SearchFilters) -> Bool {
+        f.categoryPrefix == nil && f.tagsAny.isEmpty && f.sourceTypes.isEmpty
+            && f.kind == nil && f.createdAfter == nil && f.createdBefore == nil
+            && f.status == nil && !f.includeTrash && !f.includeArchive
+    }
+
+    init(index: IndexStore, vectors: ResidentVectorStore, gateway: ModelGateway,
+         searchMinCosine: Double = AppSettings().search_min_cosine) {
         self.index = index
         self.vectors = vectors
         self.gateway = gateway
+        self.searchMinCosine = searchMinCosine
     }
 
     // MARK: public
@@ -143,7 +160,10 @@ final class SearchService {
                     }
                 }
                 // Strict-filter safety net: masked scan over allowed chunks.
-                if docBest.count < Self.vectorCandidateCap, !chunkToDoc.isEmpty {
+                // Skipped for unfiltered queries (step 2d.5 C — top-K is
+                // already the global ranking there; see isDefaultFilters).
+                if !Self.isDefaultFilters(filters),
+                   docBest.count < Self.vectorCandidateCap, !chunkToDoc.isEmpty {
                     for (cid, score) in vectors.scores(chunkIds: Array(chunkToDoc.keys),
                                                        query: qv, k: Self.vectorCandidateCap * 4)
                     where chunkToDoc[cid] != nil {
@@ -155,6 +175,11 @@ final class SearchService {
                 }
                 for (docId, v) in docBest.sorted(by: { $0.value.score > $1.value.score })
                     where vecRank.count < Self.vectorCandidateCap {
+                    // Step 2d.5 C: truncate relevance — a doc with NO
+                    // content-word FTS hit whose best vector score is below
+                    // the floor is noise (the masked scan serves strict
+                    // filters, not "return everything"). FTS-hit docs stay.
+                    if ftsRank[docId] == nil, Double(v.score) < searchMinCosine { continue }
                     vecRank[docId] = vecRank.count
                     vecBestChunk[docId] = v.chunk
                 }
@@ -290,15 +315,31 @@ final class SearchService {
                 var pool: [(chunkId: Int, score: Float)] = vectors
                     .topK(query: qv, k: Self.vectorCandidateCap * 2)
                     .filter { chunkToDoc[$0.chunkId] != nil }
-                if pool.count < Self.vectorCandidateCap, !chunkToDoc.isEmpty {
+                // Masked-scan safety net — strict filters only (step 2d.5 C,
+                // same rationale as search()).
+                if !Self.isDefaultFilters(filters),
+                   pool.count < Self.vectorCandidateCap, !chunkToDoc.isEmpty {
                     pool += vectors.scores(chunkIds: Array(chunkToDoc.keys), query: qv,
                                            k: Self.vectorCandidateCap * 4)
                         .filter { chunkToDoc[$0.chunkId] != nil }
+                }
+                // Per-doc best from the pool — drives the step 2d.5 C floor
+                // below. bestVecScore stays the RAW pool max (the ask refusal
+                // gate needs the true best cosine, floor or no floor).
+                var poolDocBest: [String: Float] = [:]
+                for item in pool {
+                    let d = chunkToDoc[item.chunkId] ?? ""
+                    poolDocBest[d] = max(poolDocBest[d] ?? -.infinity, item.score)
                 }
                 for item in pool.sorted(by: { $0.score > $1.score }) {
                     bestVecScore = max(bestVecScore ?? item.score, item.score)
                     guard vecRank.count < totalCap else { continue }
                     let docId = chunkToDoc[item.chunkId]!
+                    // Step 2d.5 C: vector-only chunks of a doc with no FTS
+                    // evidence and a below-floor doc best are cut from the
+                    // prompt pool (same rule as search()).
+                    if ftsPerDoc[docId] == nil,
+                       (poolDocBest[docId] ?? -.infinity) < Float(searchMinCosine) { continue }
                     guard (perDoc[docId] ?? 0) < perDocCap else { continue }
                     perDoc[docId, default: 0] += 1
                     vecRank[item.chunkId] = vecRank.count

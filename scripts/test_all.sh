@@ -22,5 +22,13 @@ for t in libtest indextest vectortest pipelinetest rebuildtest fix4test searchte
 done
 run python3 scripts/check_frontmatter.py /tmp/notchdrop-pipelinetest-lib
 
+# Performance bench (step 2d.5 C): the 300ms target is a production target —
+# measure it against the release build (a debug build's unoptimized scalar
+# loops are ~10× slower on the 100k×768 matrix).
+echo "== swift build -c release (searchbench)"
+swift build -c release 2>&1 | grep -E "error|warning" | grep -v "ld: warning" && FAILS=1
+swift build -c release >/dev/null 2>&1 || FAILS=1
+run .build/release/NotchDrop searchbench
+
 if [ "$FAILS" -eq 0 ]; then echo "TEST_ALL OK"; else echo "TEST_ALL FAILURES"; fi
 exit "$FAILS"
