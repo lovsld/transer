@@ -115,6 +115,15 @@ final class ResidentVectorStore: VectorStore {
     }
 
     func topK(query: [Float], k: Int) -> [(chunkId: Int, score: Float)] {
+        topK(query: query, k: k, excluding: [])
+    }
+
+    /// Step 2d.6 calibration fix: same scan, but chunk ids in `excluding`
+    /// never enter the candidate set — the calibrator's fallback path
+    /// measures "nearest OTHER document" similarity instead of the sample's
+    /// own source chunk (self-match would pin the cosine at ≈1 and inflate
+    /// every recommended threshold).
+    func topK(query: [Float], k: Int, excluding: Set<Int>) -> [(chunkId: Int, score: Float)] {
         guard query.count == dim else {
             // Never silently truncate or read out of bounds.
             debugLog("VectorStore: query dim \(query.count) != \(dim) — ignored")
@@ -136,6 +145,7 @@ final class ResidentVectorStore: VectorStore {
                     qn.withUnsafeBufferPointer { qb in
                         let dim = self.dim
                         for r in 0..<ib.count {
+                            if excluding.contains(ib[r]) { continue }
                             let rowOff = r * dim
                             var acc = SIMD4<Float>(repeating: 0)
                             var c = 0
