@@ -73,8 +73,11 @@ final class SearchService {
     private let vecCacheLock = NSLock()
     private let queryVecCacheLimit = 64
 
-    /// Step 2d.5 C: vector-only relevance floor — see Settings.
-    private let searchMinCosine: Double
+    /// Step 2d.6 C: per-embedding-model thresholds. The relevance floor is
+    /// resolved AT QUERY TIME for the current embedding model (switching
+    /// models switches thresholds automatically); uncalibrated models fall
+    /// back to the conservative AppSettings defaults.
+    private let calibrationStore: CalibrationStore
     /// Step 2d.6 B: broad-query planner settings — see Settings + ftsPlan.
     private let maxTokenDF: Double
     private let ftsHitBudget: Double
@@ -160,13 +163,13 @@ final class SearchService {
     }
 
     init(index: IndexStore, vectors: ResidentVectorStore, gateway: ModelGateway,
-         searchMinCosine: Double = AppSettings().search_min_cosine,
+         calibrationStore: CalibrationStore = .shared,
          maxTokenDF: Double = AppSettings().search_max_token_df,
          ftsHitBudget: Double = AppSettings().search_fts_hit_budget) {
         self.index = index
         self.vectors = vectors
         self.gateway = gateway
-        self.searchMinCosine = searchMinCosine
+        self.calibrationStore = calibrationStore
         self.maxTokenDF = maxTokenDF
         self.ftsHitBudget = ftsHitBudget
     }
@@ -228,6 +231,8 @@ final class SearchService {
             switch queryVector(trimmed, model: embModel) {
             case .success(let qv):
                 mode = "hybrid"
+                // Step 2d.6 C: floor for the CURRENT model's calibration.
+                let minCosine = calibrationStore.thresholds(for: embModel).searchMinCosine
                 var docBest: [String: (score: Float, chunk: Int)] = [:]
                 for (cid, score) in vectors.topK(query: qv, k: Self.vectorCandidateCap)
                 where chunkToDoc[cid] != nil {
@@ -256,7 +261,7 @@ final class SearchService {
                     // content-word FTS hit whose best vector score is below
                     // the floor is noise (the masked scan serves strict
                     // filters, not "return everything"). FTS-hit docs stay.
-                    if ftsRank[docId] == nil, Double(v.score) < searchMinCosine { continue }
+                    if ftsRank[docId] == nil, Double(v.score) < minCosine { continue }
                     vecRank[docId] = vecRank.count
                     vecBestChunk[docId] = v.chunk
                 }
@@ -390,6 +395,8 @@ final class SearchService {
             switch queryVector(trimmed, model: embModel) {
             case .success(let qv):
                 mode = "hybrid"
+                // Step 2d.6 C: floor for the CURRENT model's calibration.
+                let minCosine = calibrationStore.thresholds(for: embModel).searchMinCosine
                 var perDoc: [String: Int] = [:]
                 var pool: [(chunkId: Int, score: Float)] = vectors
                     .topK(query: qv, k: Self.vectorCandidateCap * 2)
@@ -418,7 +425,7 @@ final class SearchService {
                     // evidence and a below-floor doc best are cut from the
                     // prompt pool (same rule as search()).
                     if ftsPerDoc[docId] == nil,
-                       (poolDocBest[docId] ?? -.infinity) < Float(searchMinCosine) { continue }
+                       (poolDocBest[docId] ?? -.infinity) < Float(minCosine) { continue }
                     guard (perDoc[docId] ?? 0) < perDocCap else { continue }
                     perDoc[docId, default: 0] += 1
                     vecRank[item.chunkId] = vecRank.count

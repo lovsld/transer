@@ -900,6 +900,17 @@ if args.contains("concurrencytest") {
     exit(runConcurrencytest())
 }
 
+if args.contains("calibrationtest") {
+    // Step 2d.6 C: per-model thresholds + calibrate acceptance (spec §2d.6-C)
+    // — lives in Sources/NotchDrop/Gateway/CalibrationTests.swift.
+    exit(runCalibrationtest())
+}
+
+if args.contains("calibrate") {
+    // Step 2d.6 C: the calibration CLI — Sources/NotchDrop/Gateway/CalibrateCLI.swift.
+    exit(CalibrateCLI.run(args: args))
+}
+
 if args.contains("rebuildtest") {
     // Fix-3 acceptance: index paths/sources fidelity + true rebuild from
     // files (embcache hit → 0 embed calls; no cache → embed every chunk).

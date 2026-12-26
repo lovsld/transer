@@ -56,21 +56,18 @@ final class AskService {
     private let index: IndexStore
     private let search: SearchService
     private let gateway: ModelGateway
-    private let vectorThreshold: Double
-    /// Step 2d.5 A: content-word FTS passes the gate when its best BM25 is
-    /// at least this good (SQLite bm25 polarity: lower/more-negative =
-    /// better, so "passes" means bestFTSBM25 ≤ −bm25Threshold). Calibrated
-    /// against the asktest corpus — see commit message.
-    private let bm25Threshold: Double
+    /// Step 2d.6 C: thresholds (ask_vector_threshold / ask_bm25_threshold /
+    /// search floor) are resolved AT ASK TIME for the current embedding
+    /// model — switching models switches thresholds. Uncalibrated models
+    /// fall back to the conservative AppSettings defaults (calibrated=false).
+    private let calibrationStore: CalibrationStore
 
     init(index: IndexStore, search: SearchService, gateway: ModelGateway,
-         vectorThreshold: Double = AppSettings().ask_vector_threshold,
-         bm25Threshold: Double = AppSettings().ask_bm25_threshold) {
+         calibrationStore: CalibrationStore = .shared) {
         self.index = index
         self.search = search
         self.gateway = gateway
-        self.vectorThreshold = vectorThreshold
-        self.bm25Threshold = bm25Threshold
+        self.calibrationStore = calibrationStore
     }
 
     // MARK: ask
@@ -88,14 +85,15 @@ final class AskService {
 
         let retrieval = search.retrieveChunks(query: q, totalCap: Self.chunkCap,
                                               perDocCap: Self.perDocCap)
-        // Refusal gate (step 2d.5 A): PASS when the content-word FTS match is
-        // strong enough (best BM25 ≤ −bm25Threshold) OR the best vector
-        // cosine clears ask_vector_threshold. Both weak → refuse WITHOUT a
-        // chat call. A pure-stopword query has no content tokens → no FTS
-        // evidence at all (bestFTSBM25 nil), so only the vector side can
-        // carry it.
-        let ftsOK = (retrieval.bestFTSBM25 ?? .infinity) <= -bm25Threshold
-        let vecOK = (retrieval.bestVectorScore.map { Double($0) } ?? -1) >= vectorThreshold
+        // Refusal gate (step 2d.5 A, per-model thresholds from 2d.6 C): PASS
+        // when the content-word FTS match is strong enough (best BM25 ≤
+        // −askBM25Threshold) OR the best vector cosine clears the model's
+        // ask_vector_threshold. Both weak → refuse WITHOUT a chat call. A
+        // pure-stopword query has no content tokens → no FTS evidence at all
+        // (bestFTSBM25 nil), so only the vector side can carry it.
+        let th = calibrationStore.thresholds(for: gateway.provider("embedding").model)
+        let ftsOK = (retrieval.bestFTSBM25 ?? .infinity) <= -th.askBM25Threshold
+        let vecOK = (retrieval.bestVectorScore.map { Double($0) } ?? -1) >= th.askVectorThreshold
         if !ftsOK && !vecOK {
             return fail(.refused, Strings.askNoContext)
         }
