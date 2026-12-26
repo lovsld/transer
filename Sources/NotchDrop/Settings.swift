@@ -63,6 +63,15 @@ struct AppSettings: Codable {
     /// Suspected-duplicate gate (spec §3.5): doc-level mean-vector cosine at
     /// or above this → suggested as a duplicate pair.
     var duplicate_similarity_threshold = 0.95
+    /// Broad-query df gate (step 2d.6 B): when a query has other words
+    /// besides it, drop a token whose document frequency exceeds this
+    /// fraction of chunks (default 30%). The last token is never dropped.
+    var search_max_token_df = 0.3
+    /// Broad-query hit budget (step 2d.6 B): if the content-word OR query
+    /// would match more than this fraction of chunks, do NOT bm25-score all
+    /// hits — the vector side carries the query when embeddings are
+    /// configured, otherwise the query narrows to AND (default 10%).
+    var search_fts_hit_budget = 0.1
     /// Search relevance floor (step 2d.5 C): a document with NO content-word
     /// FTS hit whose best vector cosine is below this is truncated out of
     /// search results — the masked scan exists for "strict filter must not
@@ -98,6 +107,8 @@ struct AppSettings: Codable {
         archive_cold_days = try c.decodeIfPresent(Int.self, forKey: .archive_cold_days) ?? 90
         duplicate_similarity_threshold = try c.decodeIfPresent(Double.self, forKey: .duplicate_similarity_threshold) ?? 0.95
         search_min_cosine = try c.decodeIfPresent(Double.self, forKey: .search_min_cosine) ?? 0.25
+        search_max_token_df = try c.decodeIfPresent(Double.self, forKey: .search_max_token_df) ?? 0.3
+        search_fts_hit_budget = try c.decodeIfPresent(Double.self, forKey: .search_fts_hit_budget) ?? 0.1
     }
 }
 

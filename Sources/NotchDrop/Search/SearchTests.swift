@@ -301,6 +301,15 @@ func runSearchtest() -> Int32 {
     check("stopwords: two-char content words kept",
           Tokenizer.contentTokens("语法 文档 的 了") == ["语法", "文档"])
 
+    // 2d.6 B: dynamic df drop — 内容 sits in 60+ of ~69 docs (> 30%), so a
+    // multi-token query drops it and keeps the rare token; pure-stopword
+    // queries plan to no FTS query at all.
+    let planB = search.ftsPlan("内容 语法")
+    check("planner: broad token dropped, rare kept",
+          planB.q == "\"语法\"" && planB.mode == .or)
+    let planStop = search.ftsPlan("的 是 了")
+    check("planner: pure stopwords → no query", planStop.q == "" && planStop.mode == .none)
+
     return testSummary("SEARCHTEST", fails: fails)
 }
 
@@ -391,9 +400,15 @@ func runSearchbench() -> Int32 {
                 .bind(10, "indexed").bind(11, 0).bind(12, "original")
                 .bind(13, "stub-chat").bind(14, "stub-embedding-768").bind(15, now).run()
             for j in 0..<chunksPerDoc {
-                // 稀土 in exactly the i%100==0 docs (1% of the library).
+                // 稀土 in exactly the i%100==0 docs (1% of the library);
+                // 常见词 in the i%5∈{0,1} docs (40% — the broad-query bench);
+                // 桶词 in the i%128==0 == "c000" bucket docs (the strict-filter
+                // bench query — every one of its 790 matches is inside the
+                // allowed set, so the FTS side deterministically finds docs).
                 let body = "文档 \(i) 章节 \(j) 行 \(i)-\(j) 内容 \(i)-\(j)"
                     + (i % 100 == 0 ? " 稀土" : "")
+                    + (i % 5 < 2 ? " 常见词" : "")
+                    + (i % 128 == 0 ? " 桶词" : "")
                 let vec = BenchEmbed768.vector(for: body, dim: benchDim)
                 try db.stmt("INSERT INTO chunks(doc_id,ordinal,text,dim) VALUES(?,?,?,?)")
                     .bind(1, "b\(i)").bind(2, j).bind(3, body).bind(4, benchDim).run()
@@ -434,17 +449,39 @@ func runSearchbench() -> Int32 {
     check("bench: plain p50 < 300ms", plain.p50 < 300)
     check("bench: plain p95 < 300ms", plain.p95 < 300)
 
-    // 7b. strict filter (<1% of docs) — lexical side nearly starved inside
-    // the bucket (2 docs), so the masked scan over the allowed 790 chunks is
-    // the path under measurement.
+    // 7b. strict filter (<1% of docs) — 桶词 occurs only inside the c000
+    // bucket (79 docs, 790 chunks): the FTS side finds bucket docs directly
+    // (deterministic — no sampling luck against the 200-chunk overfetch),
+    // and the vector side's top-K is dominated by EXCLUDED chunks, so the
+    // masked scan over the allowed 790 chunks is the path under measurement.
     var fStrict = SearchFilters()
     fStrict.categoryPrefix = "c000"
-    let strict = benchTimed("稀土", filters: fStrict)
-    check("bench: strict filter returns the bucket docs", strict.total >= 1 && strict.total <= 10)
+    let strict = benchTimed("桶词", filters: fStrict)
+    check("bench: strict filter returns bucket docs", strict.total >= 1 && strict.total <= 20)
     print(String(format: "bench: strict-filter(<1%%) masked p50=%.1fms p95=%.1fms (limit 300ms)",
                  strict.p50, strict.p95))
     check("bench: strict p50 < 300ms", strict.p50 < 300)
     check("bench: strict p95 < 300ms", strict.p95 < 300)
+
+    // 7c-b. broad query (step 2d.6 B): 常见词 occurs in ~40% of chunks
+    // (~40k matches). BEFORE (2d.5-C behavior) the OR was bm25-scored over
+    // every match — the probe measures that raw cost. AFTER: the planner's
+    // hit-budget probe skips FTS scoring entirely (the vector side carries
+    // the query) — the timed full-query numbers are the assertion. (The stub
+    // query vector is near-orthogonal to doc vectors, so `total` is expected
+    // ~0 here; this bench asserts latency, not recall — with real embeddings
+    // topic-similar docs clear the floor.)
+    let tBef = DispatchTime.now()
+    _ = try? bIdx.db.stmt("""
+        SELECT doc_id, bm25(chunks_fts) AS s FROM chunks_fts
+        WHERE chunks_fts MATCH ? ORDER BY s LIMIT 20
+        """).bind(1, Tokenizer.contentFtsQuery("常见词")).each { _ in () }
+    let beforeMs = Double(DispatchTime.now().uptimeNanoseconds - tBef.uptimeNanoseconds) / 1e6
+    let broad = benchTimed("常见词", filters: SearchFilters())
+    print(String(format: "bench: common-word(40%%) BEFORE raw-bm25=%.1fms  AFTER p50=%.1fms p95=%.1fms total=%d (limit 300ms)",
+                 beforeMs, broad.p50, broad.p95, broad.total))
+    check("bench: common-word p50 < 300ms", broad.p50 < 300)
+    check("bench: common-word p95 < 300ms", broad.p95 < 300)
 
     // 7c. gibberish at 768 dims: no FTS hits, vector cosines concentrate near
     // 0 → the floor truncates to ~nothing (spec §2d.5-C acceptance #1).

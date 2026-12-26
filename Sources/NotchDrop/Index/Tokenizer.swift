@@ -42,7 +42,10 @@ enum Tokenizer {
         orQuery(contentTokens(text))
     }
 
-    private static func orQuery(_ ts: [String]) -> String {
+    /// Quote-and-join tokens with OR (step 2d.6 B: the query planner builds
+    /// its own token lists — dynamic df dropping, AND narrowing — so the
+    /// joiner is shared, not private).
+    static func orQuery(_ ts: [String]) -> String {
         guard !ts.isEmpty else { return "" }
         return ts.map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }
             .joined(separator: " OR ")

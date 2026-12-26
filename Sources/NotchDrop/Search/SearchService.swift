@@ -75,6 +75,9 @@ final class SearchService {
 
     /// Step 2d.5 C: vector-only relevance floor — see Settings.
     private let searchMinCosine: Double
+    /// Step 2d.6 B: broad-query planner settings — see Settings + ftsPlan.
+    private let maxTokenDF: Double
+    private let ftsHitBudget: Double
 
     /// True when the filter carries no selection predicate (zone defaults
     /// included). The masked-scan safety net only matters for strict
@@ -88,12 +91,84 @@ final class SearchService {
             && f.status == nil && !f.includeTrash && !f.includeArchive
     }
 
+    // MARK: broad-query planner (step 2d.6 B)
+
+    enum FtsPlanMode { case or, and, none }
+
+    /// Hard cap on query tokens (spec §2d.6-B).
+    static let maxQueryTokens = 8
+
+    /// FTS query plan for one text:
+    /// 1. content words only (2d.5 A), capped at `maxQueryTokens`;
+    /// 2. dynamic df drop — with ≥2 tokens left, drop tokens matching more
+    ///    than `maxTokenDF` (default 30%) of chunks; the last token always
+    ///    survives;
+    /// 3. hit-budget probe — a cheap LIMIT scan (NO bm25 scoring): if the OR
+    ///    would match more than `ftsHitBudget` (default 10%) of chunks, do
+    ///    NOT score all hits. Embeddings configured → mode `.none` (the
+    ///    vector side carries the query); otherwise narrow to AND; if the
+    ///    AND matches nothing, keep the OR (correctness over speed in the
+    ///    rare all-broad case), and if even the AND is over budget, score
+    ///    the OR anyway (FTS-only mode must still return results).
+    func ftsPlan(_ text: String) -> (q: String, mode: FtsPlanMode) {
+        var tokens = Array(Tokenizer.contentTokens(text).prefix(Self.maxQueryTokens))
+        guard !tokens.isEmpty else { return ("", .none) }
+        let total = chunkCount()
+        if tokens.count >= 2, total > 0 {
+            let kept = tokens.filter { !tokenExceedsDF($0, totalChunks: total) }
+            if !kept.isEmpty { tokens = kept }
+        }
+        let budget = max(200, Int(Double(total) * ftsHitBudget))
+        let orQ = Tokenizer.orQuery(tokens)
+        guard ftsHitCount(orQ, cap: budget + 1) > budget else { return (orQ, .or) }
+        if gateway.isConfigured("embedding"),
+           index.hasVectors(model: gateway.provider("embedding").model) {
+            return (orQ, .none)     // vector side carries; skip FTS scoring
+        }
+        let andQ = tokens.map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }
+            .joined(separator: " AND ")
+        let andHits = ftsHitCount(andQ, cap: budget + 1)
+        if andHits == 0 { return (orQ, .or) }        // empty AND is worse than OR
+        if andHits <= budget { return (andQ, .and) } // narrowed — score it
+        return (orQ, .or)                            // even AND too broad — score it
+    }
+
+    private func chunkCount() -> Int {
+        var n = 0
+        _ = try? index.db.stmt("SELECT COUNT(*) FROM chunks").each { n = $0.int(0) }
+        return n
+    }
+
+    /// True when the token matches more than `maxTokenDF` of chunks. The
+    /// LIMIT/OFFSET scan stops at the first row past the threshold — cost is
+    /// bounded by the threshold scan, not by the full posting list.
+    private func tokenExceedsDF(_ token: String, totalChunks: Int) -> Bool {
+        let offset = Int(Double(totalChunks) * maxTokenDF)
+        var found = false
+        _ = try? index.db.stmt("SELECT 1 FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT 1 OFFSET ?")
+            .bind(1, "\"\(token.replacingOccurrences(of: "\"", with: "\"\""))\"")
+            .bind(2, offset).each { _ in found = true }
+        return found
+    }
+
+    /// Capped match count — never touches more than `cap` rows, never scores.
+    private func ftsHitCount(_ query: String, cap: Int) -> Int {
+        var n = 0
+        _ = try? index.db.stmt("SELECT 1 FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT ?")
+            .bind(1, query).bind(2, cap).each { _ in n += 1 }
+        return n
+    }
+
     init(index: IndexStore, vectors: ResidentVectorStore, gateway: ModelGateway,
-         searchMinCosine: Double = AppSettings().search_min_cosine) {
+         searchMinCosine: Double = AppSettings().search_min_cosine,
+         maxTokenDF: Double = AppSettings().search_max_token_df,
+         ftsHitBudget: Double = AppSettings().search_fts_hit_budget) {
         self.index = index
         self.vectors = vectors
         self.gateway = gateway
         self.searchMinCosine = searchMinCosine
+        self.maxTokenDF = maxTokenDF
+        self.ftsHitBudget = ftsHitBudget
     }
 
     // MARK: public
@@ -121,10 +196,12 @@ final class SearchService {
         var ftsRank: [String: Int] = [:]
         var ftsBestChunk: [String: Int] = [:]
         let tokens = Tokenizer.tokens(trimmed)
-        // Content words only (step 2d.5 A): function-word queries carry no
-        // lexical evidence — an empty content query is "no FTS hit".
-        let ftsQ = Tokenizer.contentFtsQuery(trimmed)
-        if !ftsQ.isEmpty {
+        // Step 2d.6 B: the FTS query planner (content words + dynamic df
+        // drop + hit-budget probe). mode .none = over-broad OR with the
+        // vector side carrying the query — no FTS scoring at all.
+        let plan = ftsPlan(trimmed)
+        let ftsQ = plan.q
+        if plan.mode != .none, !ftsQ.isEmpty {
             var seen: [String: Bool] = [:]
             _ = try? index.db.stmt("""
                 SELECT f.doc_id, f.chunk_id, bm25(chunks_fts) AS s FROM chunks_fts f
@@ -276,14 +353,16 @@ final class SearchService {
             }
         }
 
-        // FTS side: chunk-ranked, over-fetched, ≤perDocCap per doc. Content
-        // words only (step 2d.5 A); bestFTSBM25 tracks the strongest match
-        // over ALL scanned rows (before the per-doc cap) for the ask gate.
+        // FTS side: chunk-ranked, over-fetched, ≤perDocCap per doc. Planner
+        // from step 2d.6 B (content words + df drop + hit budget; .none =
+        // vector side carries). bestFTSBM25 tracks the strongest match over
+        // ALL scanned rows (before the per-doc cap) for the ask gate.
         var ftsRank: [Int: Int] = [:]       // chunkId → rank
         var ftsPerDoc: [String: Int] = [:]
         var bestFTSBM25: Double?
-        let ftsQ = Tokenizer.contentFtsQuery(trimmed)
-        if !ftsQ.isEmpty {
+        let plan = ftsPlan(trimmed)
+        let ftsQ = plan.q
+        if plan.mode != .none, !ftsQ.isEmpty {
             _ = try? index.db.stmt("""
                 SELECT f.chunk_id, bm25(chunks_fts) AS s FROM chunks_fts f
                 WHERE chunks_fts MATCH ? ORDER BY s LIMIT ?
