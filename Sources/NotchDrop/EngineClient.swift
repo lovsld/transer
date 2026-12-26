@@ -14,6 +14,11 @@ final class EngineClient {
     var onLine: ((String) -> Void)?
     /// Called once when the engine process terminates.
     var onExit: ((Int32) -> Void)?
+    /// Step S2: called (reader queue) when the engine terminates WITHOUT a
+    /// matching stop() — the supervisor restarts with backoff or surfaces a
+    /// retry prompt after the attempt budget is exhausted.
+    var onUnexpectedExit: ((Int32) -> Void)?
+    private var intentionalStop = false
 
     init(logURL: URL? = nil) {
         self.logURL = logURL ?? FileManager.default
@@ -61,6 +66,19 @@ final class EngineClient {
             throw NSError(domain: "NotchDrop", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "engine venv missing at \(py.path) — run: python3.15 -m venv engine/.venv"])
         }
+        // Step S2: pre-flight the engine PACKAGE — the dev-path failure mode
+        // (engine.log evidence: repeated "ModuleNotFoundError: No module
+        // named 'notch_engine'") is a missing package, not a missing venv,
+        // and the old code only checked the interpreter. Fail with an
+        // actionable message BEFORE spawning instead of letting the process
+        // die silently a millisecond after launch.
+        let server = Self.engineDir().appendingPathComponent("notch_engine/server.py")
+        guard FileManager.default.fileExists(atPath: server.path) else {
+            throw NSError(domain: "NotchDrop", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey:
+                            "engine package missing at \(Self.engineDir().path) — dev setup: copy the repo's engine/ directory there; packaged app: reinstall"])
+        }
+        intentionalStop = false
         let p = Process()
         p.executableURL = py
         p.arguments = ["-m", "notch_engine.server"]
@@ -100,7 +118,13 @@ final class EngineClient {
             if let s = String(data: chunk, encoding: .utf8) { self.appendLog(s) }
         }
         p.terminationHandler = { [weak self] proc in
-            self?.onExit?(proc.terminationStatus)
+            guard let self else { return }
+            self.onExit?(proc.terminationStatus)
+            // Step S2: unexpected termination (no matching stop()) → the
+            // supervisor decides: backoff restart or a user retry prompt.
+            if !self.intentionalStop {
+                self.onUnexpectedExit?(proc.terminationStatus)
+            }
         }
         try p.run()
         process = p
@@ -115,6 +139,7 @@ final class EngineClient {
     }
 
     func stop() {
+        intentionalStop = true
         process?.terminate()
         process = nil
     }

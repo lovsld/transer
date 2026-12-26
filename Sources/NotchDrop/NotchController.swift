@@ -37,6 +37,7 @@ final class NotchController {
             model: model,
             onOpenFailures: { [weak box] in box?.value?.openFailures() },
             onClearFailures: { [weak box] in box?.value?.clearFailures() },
+            onRetryEngine: { [weak box] in box?.value?.retryEngine() },
             panelSize: NotchPanel.size)
         let h = NotchHostingView(rootView: root)
         h.sizingOptions = [] // SwiftUI content never resizes the window
@@ -84,7 +85,31 @@ final class NotchController {
             self?.logPanelState("steady+1s")
         }
         monitor.start()
-        try? queue.start()
+        // Step S2: engine lifecycle → UI. Failed phase shows the clear prompt
+        // + 重试; a recovered running phase dismisses it. Launch failure is
+        // reported by Queue.start() through the same path (no more silent
+        // `try?`).
+        queue.supervisor.onPhase = { [weak self] phase in
+            guard let self else { return }
+            switch phase {
+            case .failed(let message):
+                self.model.engineError = message
+                self.model.state = .engineFailed
+            case .running:
+                if self.model.state == .engineFailed {
+                    self.model.engineError = nil
+                    self.model.state = self.queue.remaining > 0 ? .working : .idle
+                }
+            case .idle, .restarting:
+                break   // transient; the prompt stays up until resolved
+            }
+        }
+        do {
+            try queue.start()
+        } catch {
+            debugLog("engine start failed: \(error.localizedDescription)")
+            // supervisor.launchFailed already fired .failed → prompt is up.
+        }
         wireLibrary()
         if let env = ProcessInfo.processInfo.environment["NOTCH_DEBUG_ENQUEUE"], !env.isEmpty {
             queue.enqueue(targets: env.components(separatedBy: ",").filter { !$0.isEmpty })
@@ -229,6 +254,11 @@ final class NotchController {
     private func clearFailures() {
         queue.clearFailures()
         model.state = queue.remaining > 0 ? .working : .idle
+    }
+
+    /// Step S2: the 重试 button — fresh attempt budget, restart now.
+    private func retryEngine() {
+        queue.supervisor.userRetry()
     }
 
     // MARK: screen changes

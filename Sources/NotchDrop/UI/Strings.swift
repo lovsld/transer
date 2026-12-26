@@ -83,4 +83,13 @@ enum Strings {
     static func docArchived(_ title: String) -> String {
         lang == .en ? "Archived: \(title)" : "已归档:\(title)"
     }
+
+    // MARK: engine failure (step S2)
+
+    static var engineFailedTitle: String {
+        pick("转换引擎不可用", "Conversion engine unavailable")
+    }
+    static var engineRetry: String {
+        pick("重试", "Retry")
+    }
 }

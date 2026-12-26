@@ -20,6 +20,9 @@ final class NotchModel {
         case failed
         /// The failure list is expanded.
         case failureList
+        /// Step S2: the conversion engine is unavailable (launch failure or
+        /// restart budget exhausted). Clear prompt + 重试 button.
+        case engineFailed
     }
 
     var state: State = .idle {
@@ -31,6 +34,8 @@ final class NotchModel {
     var remaining: Int = 0
     var progress: Double = 0
     var failures: [(name: String, reason: String)] = []
+    /// Step S2: engine failure detail shown under the prompt title.
+    var engineError: String?
     /// Geometry for the current screen; drives shape sizing and hit rects.
     var geometry: NotchGeometry
 
@@ -60,6 +65,9 @@ final class NotchModel {
         case .failureList:
             let rows = CGFloat(min(failures.count, 4))
             return (g.notchWidth + 112 + 2 * topR, g.notchHeight + 34 + rows * 26 + 40)
+        case .engineFailed:
+            // title + up to 3 error lines + retry button
+            return (g.notchWidth + 112 + 2 * topR, g.notchHeight + 96)
         }
     }
 
@@ -73,7 +81,8 @@ final class NotchModel {
             let bottom: CGFloat
             switch state {
             case .idle: bottom = 8 // matches the hardware notch's bottom corners
-            case .working, .failed, .done, .failureList: bottom = min(20.0, g.notchHeight)
+            case .working, .failed, .done, .failureList, .engineFailed:
+                bottom = min(20.0, g.notchHeight)
             default: bottom = min(24.0, g.notchHeight)
             }
             return (top, bottom)

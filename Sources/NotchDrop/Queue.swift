@@ -24,6 +24,9 @@ final class Queue {
     private var nextId = 1
     private var running = false
     private let engine = EngineClient()
+    /// Step S2: engine lifecycle supervisor — backoff restarts on unexpected
+    /// exit, attempt budget, launch-failure surfacing, user retry.
+    let supervisor = EngineSupervisor()
 
     /// Fired on the main thread whenever task states change.
     var onDirty: (() -> Void)?
@@ -49,7 +52,29 @@ final class Queue {
         }
     }
 
-    func start() throws { try engine.start() }
+    /// Step S2: start the engine under supervision. Launch failure is
+    /// reported to the supervisor (UI shows a prompt + 重试) AND rethrown.
+    /// Unexpected exits later flow through supervisor.engineExited.
+    func start() throws {
+        engine.onUnexpectedExit = { [weak self] status in
+            DispatchQueue.main.async { self?.supervisor.engineExited(status: status) }
+        }
+        supervisor.restartAction = { [weak self] in
+            guard let self else {
+                throw NSError(domain: "NotchDrop", code: 10,
+                              userInfo: [NSLocalizedDescriptionKey: "queue 已释放"])
+            }
+            try self.engine.start()
+            self.supervisor.engineStarted()
+        }
+        do {
+            try engine.start()
+            supervisor.engineStarted()
+        } catch {
+            supervisor.launchFailed(error.localizedDescription)
+            throw error
+        }
+    }
 
     func enqueue(targets: [String], options: [String: Any] = [:]) {
         for t in targets { tasks.append(Task(id: nextId, target: t, options: options)); nextId += 1 }

@@ -11,6 +11,8 @@ struct NotchRootView: View {
     /// Red ✕N tap → expand the failure list; "清除" button.
     var onOpenFailures: () -> Void
     var onClearFailures: () -> Void
+    /// Step S2: engine-failure prompt's 重试 button.
+    var onRetryEngine: () -> Void = {}
     /// Fixed panel size (the window never resizes).
     var panelSize: CGSize = NSSize(width: 640, height: 240)
 
@@ -96,7 +98,37 @@ struct NotchRootView: View {
                 .padding(.bottom, 10)
         case .failureList:
             failureListContent
+        case .engineFailed:
+            engineFailedContent
         }
+    }
+
+    /// Step S2: clear engine-unavailable prompt + 重试 (spec: 明确提示和重试).
+    private var engineFailedContent: some View {
+        VStack(spacing: 6) {
+            Text(Strings.engineFailedTitle)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(.white)
+            Text(model.engineError ?? "")
+                .font(.system(size: 10))
+                .foregroundColor(.white.opacity(0.75))
+                .lineLimit(3)
+                .multilineTextAlignment(.center)
+            Button(action: onRetryEngine) {
+                Text(Strings.engineRetry)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 3)
+                    .background(Color.white.opacity(0.15))
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, model.geometry.notchHeight + 6)
+        .frame(maxHeight: .infinity, alignment: .bottom)
+        .padding(.bottom, 8)
     }
 
     /// Compact layout: remaining count to the LEFT of the notch, ring (or red

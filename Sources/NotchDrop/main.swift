@@ -906,6 +906,12 @@ if args.contains("calibrationtest") {
     exit(runCalibrationtest())
 }
 
+if args.contains("supervisortest") {
+    // Step S2: engine restart policy acceptance — lives in
+    // Sources/NotchDrop/EngineSupervisorTests.swift.
+    exit(runSupervisortest())
+}
+
 if args.contains("calibrate") {
     // Step 2d.6 C: the calibration CLI — Sources/NotchDrop/Gateway/CalibrateCLI.swift.
     exit(CalibrateCLI.run(args: args))
