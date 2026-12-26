@@ -22,6 +22,12 @@ for t in libtest indextest vectortest pipelinetest rebuildtest fix4test searchte
 done
 run python3 scripts/check_frontmatter.py /tmp/notchdrop-pipelinetest-lib
 
+# Step 2e: UI-logic tests via swift test (XCTest). The CLI suites above stay
+# until migrated piece by piece (spec: 不要一次性迁移).
+echo "== swift test (XCTest UI logic)"
+swift test > /tmp/test_all_xctest.log 2>&1 && echo "XCTEST OK" || { echo "   ^^ FAILED"; FAILS=1; }
+grep -E "Executed .* tests" /tmp/test_all_xctest.log | tail -2
+
 # Performance bench (step 2d.5 C): the 300ms target is a production target —
 # measure it against the release build (a debug build's unoptimized scalar
 # loops are ~10× slower on the 100k×768 matrix).

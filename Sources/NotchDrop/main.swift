@@ -912,6 +912,70 @@ if args.contains("supervisortest") {
     exit(runSupervisortest())
 }
 
+if args.contains("seedkb") {
+    // Step 2e dev utility: seed a library (documents + index rows, no
+    // embeddings — FTS-only) for screenshots / Instruments runs.
+    //   seedkb --dir <path> --count <n>
+    func nextArg(_ flag: String) -> String? {
+        guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
+        return args[i + 1]
+    }
+    guard let dir = nextArg("--dir"), let countStr = nextArg("--count"),
+          let n = Int(countStr), n > 0 else {
+        print("usage: seedkb --dir <path> --count <n>")
+        exit(1)
+    }
+    let slib = LibraryStore(root: URL(fileURLWithPath: dir))
+    try! slib.ensureDirs()
+    let sidx = try! IndexStore(path: slib.indexDir.appendingPathComponent("index.sqlite").path)
+    let zone = slib.library.appendingPathComponent("2026/12")
+    try! FileManager.default.createDirectory(at: zone, withIntermediateDirectories: true)
+    let bodies = [
+        "苹果 香蕉 水果 清单 颜色 知识 水果 的 保存 方法 说明",
+        "日语 文法 学习 资料 语法 重点 笔记 整理",
+        "english grammar rules and syntax overview with examples",
+        "旅行 计划 日本 京都 寺庙 清单 交通 住宿",
+        "机器学习 笔记 梯度 下降 反向 传播 公式 推导",
+    ]
+    let sNow = Int(Date().timeIntervalSince1970)
+    try! sidx.db.transaction { db in
+        for i in 0..<n {
+            let id = String(format: "seed%06d", i)
+            let body = bodies[i % bodies.count] + " 编号 \(i) 补充 内容 \(i)"
+            let title = "SeedDoc\(i)"
+            var fm = Frontmatter()
+            fm.set("id", id)
+            fm.set("title", title)
+            fm.set("source_type", "file")
+            fm.set("source", "/seed/\(i)")
+            fm.set("created", "2026-12-01T00:00:00Z")
+            fm.set("content_hash", LibraryStore.contentHash(Data(body.utf8)))
+            fm.set("status", "indexed")
+            fm.setBool("generated", false)
+            fm.set("kind", "original")
+            fm.body = Data(body.utf8)
+            let file = zone.appendingPathComponent("\(id)-seed.md")
+            try fm.serialize().write(to: file, options: [.atomic])
+            try db.stmt("""
+                INSERT INTO documents(id,path,title,source_type,source,created,content_hash,
+                    language,category,status,generated,kind,enriched_by,embedding_model,indexed_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """)
+                .bind(1, id).bind(2, file.path).bind(3, title).bind(4, "file").bind(5, "/seed/\(i)")
+                .bind(6, sNow).bind(7, "h\(i)").bind(8, "zh").bind(9, "misc")
+                .bind(10, "indexed").bind(11, 0).bind(12, "original")
+                .bind(13, "").bind(14, "").bind(15, sNow).run()
+            try db.stmt("INSERT INTO chunks(doc_id,ordinal,text,dim) VALUES(?,?,?,?)")
+                .bind(1, id).bind(2, 0).bind(3, body).bind(4, 0).run()
+            let cid = db.lastInsertRowId
+            try db.stmt("INSERT INTO chunks_fts(tokens,doc_id,chunk_id) VALUES(?,?,?)")
+                .bind(1, Tokenizer.ftsValue(body)).bind(2, id).bind(3, cid).run()
+        }
+    }
+    print("seedkb: wrote \(n) docs to \(dir)")
+    exit(0)
+}
+
 if args.contains("calibrate") {
     // Step 2d.6 C: the calibration CLI — Sources/NotchDrop/Gateway/CalibrateCLI.swift.
     exit(CalibrateCLI.run(args: args))
@@ -1440,6 +1504,20 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let controller = NotchController()
 controller.run()
+
+// Step 2e: knowledge-base window + menu-bar entry ("打开知识库…"). The app
+// is LSUIElement, so the entry is an NSStatusItem. Automation hooks
+// (NOTCH_OPEN_KB / NOTCH_KB_QUERY / NOTCH_KB_SELECT / NOTCH_KB_SCROLL /
+// NOTCH_KB_SHOT) drive the window for screenshots and Instruments runs.
+let kbModel = makeKnowledgeBaseModel()
+let kbWindow = KnowledgeBaseWindowController(model: kbModel)
+KnowledgeBaseWindowController.shared = kbWindow
+KnowledgeBaseMenu.install { kbWindow.show() }
+if ProcessInfo.processInfo.environment["NOTCH_OPEN_KB"] != nil
+    || ProcessInfo.processInfo.environment["NOTCH_KB_SHOT"] != nil {
+    kbWindow.show()
+}
+
 if ProcessInfo.processInfo.environment["NOTCH_OPEN_SETTINGS"] != nil {
     SettingsWindowController().show()
 }
