@@ -70,12 +70,32 @@ final class NotchController {
     func run() {
         panel.orderFront(nil)
         debugLog("panel frame after orderFront: \(panel.frame)")
+        // S1 diagnostics: log the panel state in BOTH active (becomeKey) and
+        // inactive (resignKey) states — answers "is the active state pushed
+        // down 33pt as well?" — plus a steady-state sample 1s after launch.
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            NotificationCenter.default.addObserver(
+                forName: name, object: panel, queue: .main) { [weak self] _ in
+                self?.logPanelState(name == NSWindow.didBecomeKeyNotification
+                                    ? "becomeKey(active)" : "resignKey(inactive)")
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            self?.logPanelState("steady+1s")
+        }
         monitor.start()
         try? queue.start()
         wireLibrary()
         if let env = ProcessInfo.processInfo.environment["NOTCH_DEBUG_ENQUEUE"], !env.isEmpty {
             queue.enqueue(targets: env.components(separatedBy: ",").filter { !$0.isEmpty })
         }
+    }
+
+    /// S1: frame vs the intended top-glued position, with the level.
+    private func logPanelState(_ tag: String) {
+        let targetTop = screen.frame.maxY
+        debugLog("panel state [\(tag)]: frame=\(panel.frame) level=\(panel.level.rawValue) "
+            + "topDelta(target-actual)=\(targetTop - panel.frame.maxY)")
     }
 
     // MARK: library wiring
