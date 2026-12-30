@@ -37,6 +37,11 @@ run .build/release/NotchDrop searchbench
 # incremental +10 docs < 200ms, concurrent-search p95 reported).
 run .build/release/NotchDrop dupbench --dir /tmp/notchdrop-dupbench-lib
 
+# Step 2f fix §4 deliverable: kbprof on a freshly seeded 10k×768 library —
+# refreshCounts cold/warm end-to-end, one search's main-thread slice, and
+# the scroll primitives (200KB body parse + citation lookup + browse page 2).
+run .build/release/NotchDrop kbprof --dir /tmp/notchdrop-kbprof-lib --seed 10000
+
 # Step 2e fix 4: the KB automation hooks (NOTCH_KB_* / NOTCH_OPEN_KB) are
 # DEBUG-only — a release binary must not contain them.
 echo "== release build: no NOTCH_KB_ hooks"

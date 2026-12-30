@@ -1061,25 +1061,43 @@ if args.contains("kbtest") {
 }
 
 if args.contains("kbprof") {
-    // Step 2e deliverable: main-window cost profiling on a seeded library
-    // (release build). Times the pieces refreshCounts assembles, one search,
-    // and one browse page — the numbers the Instruments pass reports.
-    //   kbprof --dir <path> [--query <text>]
+    // Step 2e deliverable + step 2f fix §4: main-window cost profiling on a
+    // seeded library (release build). --seed <n> builds the acceptance
+    // library in place (n docs + chunks + FTS + near-duplicate 768-dim mean
+    // vectors, SQL-only — no files, so storageStats reflects an index-sized
+    // library, not a file-walk); without --seed it profiles the existing
+    // --dir library. Times: the refreshCounts pieces, one search, one
+    // browse page, refreshCounts end-to-end (cold/warm through a real
+    // KnowledgeBaseModel), the search's MAIN-THREAD slice (the dispatchMain
+    // callback — what the UI thread actually pays), and the scroll
+    // primitives (200KB markup body parse + citation-range lookup +
+    // browse page 2 at library scale).
+    //   kbprof --dir <path> [--seed <n>] [--dim <d>] [--query <text>]
     func pnext(_ flag: String) -> String? {
         guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
         return args[i + 1]
     }
     guard let dir = pnext("--dir") else {
-        print("usage: kbprof --dir <path> [--query <text>]")
+        print("usage: kbprof --dir <path> [--seed <n>] [--dim <d>] [--query <text>]")
         exit(1)
     }
-    let plib = LibraryStore(root: URL(fileURLWithPath: dir))
-    let pidx = try! IndexStore(path: plib.indexDir.appendingPathComponent("index.sqlite").path)
-    pidx.libraryRoot = plib.root
+    let plib: LibraryStore
+    let pidx: IndexStore
+    if let seedStr = pnext("--seed"), let n = Int(seedStr), n > 0 {
+        let dim = Int(pnext("--dim") ?? "") ?? 768
+        let seeded = DupSeeder.seed(rootPath: dir, docs: n, dim: dim)
+        plib = seeded.lib
+        pidx = seeded.idx
+    } else {
+        plib = LibraryStore(root: URL(fileURLWithPath: dir))
+        pidx = try! IndexStore(path: plib.indexDir.appendingPathComponent("index.sqlite").path)
+        pidx.libraryRoot = plib.root
+    }
     let pcache = try! EmbeddingCache(
         path: plib.indexDir.appendingPathComponent("embcache.sqlite").path)
     let pgw = ModelGateway(usageStore: pidx)
-    let pvs = ResidentVectorStore(model: pgw.provider("embedding").model, dim: 1)
+    pgw.setProvider(UnconfiguredEmbed())   // offline, deterministic (FTS-only)
+    let pvs = ResidentVectorStore(model: "none", dim: 1)
     let psearch = SearchService(index: pidx, vectors: pvs, gateway: pgw, libraryRoot: plib.root)
     let preview = ReviewService(store: plib, index: pidx)
     let ptrash = TrashService(store: plib, index: pidx)
@@ -1094,7 +1112,7 @@ if args.contains("kbprof") {
     }
 
     let docs = pidx.documentCount()
-    print("kbprof: library docs=\(docs)")
+    print("kbprof: library docs=\(docs)\(pnext("--seed") != nil ? " (seeded)" : "")")
     print(String(format: "refreshCounts pieces: reviewQueue=%.1fms suggestDuplicates=%.1fms "
         + "failedJobCount=%.2fms trashList=%.1fms documentCount=%.2fms storageStats=%.1fms",
         ms { _ = preview.reviewQueue().count },
@@ -1112,6 +1130,84 @@ if args.contains("kbprof") {
                  pidx.browseDocuments(offset: 0, limit: 50).count,
                  ms { _ = pidx.browseCount() },
                  pidx.browseCount()))
+
+    // ---- §4: model-driven numbers (real KnowledgeBaseModel + timed
+    // dispatcher; the CLI has no runloop, so the synchronous injection
+    // kbtest uses is the honest seam here).
+    let pmodel = KnowledgeBaseModel(lib: plib, index: pidx, search: psearch, review: preview,
+                                    cleanup: CleanupService(store: plib, index: pidx, trash: ptrash),
+                                    trash: ptrash, storage: pstorage, gateway: pgw,
+                                    debouncer: QueryDebouncer(delay: 0) { _, body in body() })
+    let slock = NSLock()
+    var slices: [Double] = []
+    pmodel.dispatchMain = { body in
+        let t0 = DispatchTime.now()
+        body()
+        let msDone = Double(DispatchTime.now().rawValue - t0.rawValue) / 1_000_000
+        slock.lock(); slices.append(msDone); slock.unlock()
+    }
+    func waitSlices(_ atLeast: Int, timeout: TimeInterval = 120) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            slock.lock(); let n = slices.count; slock.unlock()
+            if n >= atLeast { return true }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return false
+    }
+    func p95of(_ v: [Double]) -> Double {
+        guard !v.isEmpty else { return 0 }
+        let s = v.sorted()
+        return s[min(s.count - 1, Int(Double(s.count) * 0.95))]
+    }
+
+    // refreshCounts end-to-end: cold (a fresh CleanupService → the first
+    // full duplicates build is inside it) + warm (watermark/active-count
+    // probes and the cached pair count only).
+    slock.lock(); slices = []; slock.unlock()
+    let tCold = DispatchTime.now()
+    pmodel.refreshCounts(force: true)
+    _ = waitSlices(1)
+    let coldMs = Double(DispatchTime.now().rawValue - tCold.rawValue) / 1_000_000
+    slock.lock(); slices = []; slock.unlock()
+    let tWarm = DispatchTime.now()
+    pmodel.refreshCounts(force: true)
+    _ = waitSlices(1)
+    let warmMs = Double(DispatchTime.now().rawValue - tWarm.rawValue) / 1_000_000
+    print(String(format: "refreshCounts end-to-end: cold=%.1fms warm=%.2fms "
+        + "(docs=%d duplicates=%d review=%d trash=%d failed=%d)",
+                 coldMs, warmMs, pmodel.counts.docs, pmodel.counts.duplicates,
+                 pmodel.counts.review, pmodel.counts.trash, pmodel.counts.failedJobs))
+
+    // one search's main-thread occupancy: 20 runs; each search's callback
+    // slice is what the UI thread pays in production (main.async dispatch).
+    slock.lock(); slices = []; slock.unlock()
+    for i in 0..<20 {
+        pmodel.queryChanged(q)
+        _ = waitSlices(i + 1)
+    }
+    slock.lock(); let searchSlices = slices; slock.unlock()
+    print(String(format: "search main-thread slice (%@ ×20): p95=%.3fms max=%.3fms avg=%.3fms",
+                 q, p95of(searchSlices), searchSlices.max() ?? 0,
+                 searchSlices.isEmpty ? 0
+                    : searchSlices.reduce(0, +) / Double(searchSlices.count)))
+
+    // scroll: the citation/detail primitives at library scale — parse a
+    // 200KB markup-rich body into blocks, locate a chunk-range overlap,
+    // and pull browse page 2 (offset 50) out of the seeded library.
+    let bigBody = DupSeeder.largeMarkupBody(chars: 200_000)
+    var bigBlocks: [SafeMarkdown.Block] = []
+    let parseMs = ms { bigBlocks = SafeMarkdown.blocks(bigBody) }
+    let cStart = bigBody.index(bigBody.startIndex, offsetBy: 100_000)
+    let cEnd = bigBody.index(bigBody.startIndex, offsetBy: 100_600)
+    let chunkText = String(bigBody[cStart..<cEnd])
+    var lookupMs = 0.0
+    if let r = AskService.locateChunk(chunkText, in: bigBody) {
+        lookupMs = ms { _ = SafeMarkdown.blockIndex(overlapping: r, in: bigBlocks) }
+    }
+    let page2Ms = ms { _ = pidx.browseDocuments(offset: 50, limit: 50) }
+    print(String(format: "scroll: detail parse(200KB)=%.1fms blocks=%d citation-lookup=%.3fms "
+        + "browse page2=%.2fms", parseMs, bigBlocks.count, lookupMs, page2Ms))
     exit(0)
 }
 

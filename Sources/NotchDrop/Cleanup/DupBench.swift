@@ -1,5 +1,136 @@
 import Foundation
 
+/// Offline + deterministic embedding stub — keeps benches FTS-only
+/// regardless of the machine's real settings (no network calls, no spend).
+final class UnconfiguredEmbed: ModelProvider {
+    let capability = "embedding"
+    var baseURL: String { "" }
+    var model: String { "" }
+    var isConfigured: Bool { false }
+    func chat(messages: [[String: Any]], maxTokens: Int,
+              completion: @escaping (Result<ChatReply, Error>) -> Void) {
+        completion(.failure(GatewayError.notConfigured("chat")))
+    }
+    func embed(texts: [String], completion: @escaping (Result<[[Float]], Error>) -> Void) {
+        completion(.failure(GatewayError.notConfigured("embedding")))
+    }
+    func testConnection(completion: @escaping (Result<String, Error>) -> Void) {
+        completion(.failure(GatewayError.notConfigured("embedding")))
+    }
+}
+
+/// Step 2f fix §2/§4: reusable library seeder — SQL-only (no files):
+/// documents + chunks + FTS rows + near-duplicate mean-vector rows.
+/// Every `clusterEvery`-th doc is a 3%-noise copy of its predecessor
+/// (cos ≈ 0.9995 ≥ the 0.95 threshold), so the duplicate build has real
+/// pairs to find and the bench can assert the exact expected count.
+/// Used by `dupbench` (§2 acceptance) and `kbprof --seed` (§4 deliverable).
+enum DupSeeder {
+    struct Seeded {
+        var lib: LibraryStore
+        var idx: IndexStore
+        var vectors: [[Float]]   // row i = mean vector of doc i
+        var model: String
+        var baseEpoch: Int
+    }
+
+    @discardableResult
+    static func seed(rootPath: String, docs: Int, dim: Int,
+                     model: String = "bench-embed",
+                     baseEpoch: Int? = nil,
+                     clusterEvery: Int = 20) -> Seeded {
+        let root = URL(fileURLWithPath: rootPath)
+        try? FileManager.default.removeItem(at: root)
+        let lib = LibraryStore(root: root)
+        try! lib.ensureDirs()
+        let idx = try! IndexStore(path: lib.indexDir.appendingPathComponent("index.sqlite").path)
+        idx.libraryRoot = lib.root
+        idx.embeddingModel = model
+        let base = baseEpoch ?? Int(Date().timeIntervalSince1970) - 100
+        let words = ["苹果 香蕉 水果 清单", "日语 文法 学习 语法", "旅行 计划 京都 寺庙",
+                     "机器 学习 笔记 梯度", "english grammar rules syntax"]
+        var rng = UInt64(0x2545F4914F6CDD1D)
+        var vectors: [[Float]] = []
+        vectors.reserveCapacity(docs)
+        for i in 0..<docs {
+            var v = randUnit(&rng, dim: dim)
+            if clusterEvery > 1, i % clusterEvery == clusterEvery - 1, i > 0 {
+                let b = vectors[i - 1]
+                for d in 0..<dim { v[d] = b[d] + (v[d] - b[d]) * 0.03 }
+            }
+            vectors.append(v)
+        }
+        try! idx.db.transaction { db in
+            for i in 0..<docs {
+                try insertDoc(idx: idx, root: root, i: i,
+                              body: words[i % words.count] + " 编号 \(i)",
+                              vec: vectors[i], model: model, updatedAt: base)
+            }
+        }
+        return Seeded(lib: lib, idx: idx, vectors: vectors, model: model, baseEpoch: base)
+    }
+
+    /// splitmix64-family deterministic unit vector, uniform in [-7,7]
+    /// (same geometry family as searchbench's BenchEmbed768 vectors).
+    static func randUnit(_ rng: inout UInt64, dim: Int) -> [Float] {
+        rng = rng &* 6364136223846793005 &+ 1442695040888963407
+        var h = rng &+ 0x9E3779B97F4A7C15
+        var v = [Float](repeating: 0, count: dim)
+        for d in 0..<dim {
+            h = h &* 6364136223846793005 &+ 1442695040888963407
+            var z = h
+            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+            z = z ^ (z >> 31)
+            v[d] = Float(z & 15) - 7
+        }
+        if v.allSatisfy({ $0 == 0 }) { v[0] = 1 }
+        let nrm = sqrt(v.reduce(0) { $0 + $1 * $1 })
+        return v.map { $0 / nrm }
+    }
+
+    /// One document + chunk + FTS row + mean row (doc ids bench%06d).
+    static func insertDoc(idx: IndexStore, root: URL, i: Int, body: String,
+                          vec: [Float], model: String, updatedAt: Int) throws {
+        let id = String(format: "bench%06d", i)
+        try idx.db.stmt("""
+            INSERT INTO documents(id,path,title,source_type,source,created,content_hash,
+                language,category,status,generated,kind,enriched_by,embedding_model,indexed_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """)
+            .bind(1, id).bind(2, "\(root.path)/library/2026/12/\(id)-bench.md")
+            .bind(3, "Bench\(i)").bind(4, "file").bind(5, "/bench/\(i)")
+            .bind(6, updatedAt).bind(7, "h\(id)").bind(8, "zh").bind(9, "misc")
+            .bind(10, "indexed").bind(11, 0).bind(12, "original")
+            .bind(13, "").bind(14, model).bind(15, updatedAt).run()
+        try idx.db.stmt("INSERT INTO chunks(doc_id,ordinal,text,dim) VALUES(?,?,?,?)")
+            .bind(1, id).bind(2, 0).bind(3, body).bind(4, 0).run()
+        let cid = idx.db.lastInsertRowId
+        try idx.db.stmt("INSERT INTO chunks_fts(tokens,doc_id,chunk_id) VALUES(?,?,?)")
+            .bind(1, Tokenizer.ftsValue(body)).bind(2, id).bind(3, cid).run()
+        try idx.db.stmt("""
+            INSERT OR REPLACE INTO doc_mean_vectors(doc_id,model,dim,vec,updated_at)
+            VALUES(?,?,?,?,?)
+            """)
+            .bind(1, id).bind(2, model).bind(3, vec.count)
+            .bind(4, EmbeddingCache.encode(vec)).bind(5, updatedAt).run()
+    }
+
+    /// ~`chars` of deterministic markup-rich markdown (headings, bold,
+    /// links, inline code, lists, quotes, fences, rules) — the §4 scroll
+    /// measurement input (block parsing + citation-range lookup).
+    static func largeMarkupBody(chars: Int) -> String {
+        var out = ""
+        var k = 0
+        while out.count < chars {
+            out += "# 标题 \(k)\n\n**加粗** 正文内容 [链](http://x.test/\(k)) `code` 混合标记段落。\n\n"
+                + "- 项目一\n- 项目二\n\n> 引用行内容\n\n```swift\nlet value = \(k)\n```\n\n---\n\n"
+            k += 1
+        }
+        return String(out.prefix(chars))
+    }
+}
+
 /// Step 2f fix §2 acceptance bench — 10k docs × 768-dim mean vectors, run
 /// against the RELEASE build (scripts/test_all.sh):
 ///   dupbench --dir <path> [--docs 10000] [--dim 768] [--searches 200]
@@ -12,25 +143,6 @@ import Foundation
 ///   4. incremental rebuild after 10 new docs (target < 200ms).
 /// Exit code 0 only when both hard targets hold; the p95 ratio is reported.
 enum DupBench {
-
-    /// Keeps the bench offline + deterministic regardless of the machine's
-    /// real settings (search stays FTS-only; no embed/chat calls).
-    private final class UnconfiguredEmbed: ModelProvider {
-        let capability = "embedding"
-        var baseURL: String { "" }
-        var model: String { "" }
-        var isConfigured: Bool { false }
-        func chat(messages: [[String: Any]], maxTokens: Int,
-                  completion: @escaping (Result<ChatReply, Error>) -> Void) {
-            completion(.failure(GatewayError.notConfigured("chat")))
-        }
-        func embed(texts: [String], completion: @escaping (Result<[[Float]], Error>) -> Void) {
-            completion(.failure(GatewayError.notConfigured("embedding")))
-        }
-        func testConnection(completion: @escaping (Result<String, Error>) -> Void) {
-            completion(.failure(GatewayError.notConfigured("embedding")))
-        }
-    }
 
     static func run(args: [String]) -> Int32 {
         func next(_ flag: String) -> String? {
@@ -45,82 +157,13 @@ enum DupBench {
         let dim = max(2, Int(next("--dim") ?? "") ?? 768)
         let nSearches = max(10, Int(next("--searches") ?? "") ?? 200)
 
-        // ---- seed: documents + chunks + FTS + mean rows, SQL-only (the
-        // duplicate math and FTS search never touch the files). Every 20th
-        // doc is a near-duplicate of its predecessor (cos ≈ 0.9995 ≥ 0.95)
-        // so the full build has real pairs to find.
-        let root = URL(fileURLWithPath: dir)
-        try? FileManager.default.removeItem(at: root)
-        let lib = LibraryStore(root: root)
-        try! lib.ensureDirs()
-        let idx = try! IndexStore(path: lib.indexDir.appendingPathComponent("index.sqlite").path)
-        idx.libraryRoot = lib.root
-        let benchModel = "bench-embed"
-        idx.embeddingModel = benchModel
-        let baseEpoch = Int(Date().timeIntervalSince1970) - 100
-        let words = ["苹果 香蕉 水果 清单", "日语 文法 学习 语法", "旅行 计划 京都 寺庙",
-                     "机器 学习 笔记 梯度", "english grammar rules syntax"]
-
-        var rng = UInt64(0x2545F4914F6CDD1D)
-        func randUnit() -> [Float] {
-            // splitmix64-family deterministic expansion, uniform in [-7,7],
-            // normalized (same geometry family as searchbench's vectors).
-            rng = rng &* 6364136223846793005 &+ 1442695040888963407
-            var h = rng &+ 0x9E3779B97F4A7C15
-            var v = [Float](repeating: 0, count: dim)
-            for d in 0..<dim {
-                h = h &* 6364136223846793005 &+ 1442695040888963407
-                var z = h
-                z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
-                z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
-                z = z ^ (z >> 31)
-                v[d] = Float(z & 15) - 7
-            }
-            if v.allSatisfy({ $0 == 0 }) { v[0] = 1 }
-            let nrm = sqrt(v.reduce(0) { $0 + $1 * $1 })
-            return v.map { $0 / nrm }
-        }
-        var vectors: [[Float]] = []
-        vectors.reserveCapacity(nDocs + 10)
-        for i in 0..<nDocs {
-            var v = randUnit()
-            if i % 20 == 19, i > 0 {
-                let b = vectors[i - 1]
-                for d in 0..<dim { v[d] = b[d] + (v[d] - b[d]) * 0.03 }
-            }
-            vectors.append(v)
-        }
-
-        func insertDoc(_ i: Int, vec: [Float], updatedAt: Int) throws {
-            let id = String(format: "bench%06d", i)
-            let body = words[i % words.count] + " 编号 \(i)"
-            try idx.db.stmt("""
-                INSERT INTO documents(id,path,title,source_type,source,created,content_hash,
-                    language,category,status,generated,kind,enriched_by,embedding_model,indexed_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """)
-                .bind(1, id).bind(2, "\(root.path)/library/2026/12/\(id)-bench.md")
-                .bind(3, "Bench\(i)").bind(4, "file").bind(5, "/bench/\(i)")
-                .bind(6, baseEpoch).bind(7, "h\(i)").bind(8, "zh").bind(9, "misc")
-                .bind(10, "indexed").bind(11, 0).bind(12, "original")
-                .bind(13, "").bind(14, benchModel).bind(15, updatedAt).run()
-            try idx.db.stmt("INSERT INTO chunks(doc_id,ordinal,text,dim) VALUES(?,?,?,?)")
-                .bind(1, id).bind(2, 0).bind(3, body).bind(4, 0).run()
-            let cid = idx.db.lastInsertRowId
-            try idx.db.stmt("INSERT INTO chunks_fts(tokens,doc_id,chunk_id) VALUES(?,?,?)")
-                .bind(1, Tokenizer.ftsValue(body)).bind(2, id).bind(3, cid).run()
-            try idx.db.stmt("""
-                INSERT OR REPLACE INTO doc_mean_vectors(doc_id,model,dim,vec,updated_at)
-                VALUES(?,?,?,?,?)
-                """)
-                .bind(1, id).bind(2, benchModel).bind(3, dim)
-                .bind(4, EmbeddingCache.encode(vec)).bind(5, updatedAt).run()
-        }
-
+        // ---- seed (SQL-only; every 20th doc is a near-duplicate cluster).
         let tSeed = Date()
-        try! idx.db.transaction { db in
-            for i in 0..<nDocs { try insertDoc(i, vec: vectors[i], updatedAt: baseEpoch) }
-        }
+        let seeded = DupSeeder.seed(rootPath: dir, docs: nDocs, dim: dim)
+        let idx = seeded.idx
+        let lib = seeded.lib
+        let benchModel = seeded.model
+        let vectors = seeded.vectors
         let seedS = Date().timeIntervalSince(tSeed)
 
         // ---- search harness (FTS-only; UnconfiguredEmbed keeps it offline).
@@ -193,21 +236,24 @@ enum DupBench {
         // doc 0) on the SAME instance → watermark/active-count probe + the
         // changed-rows-only sgemm.
         let incEpoch = Int(Date().timeIntervalSince1970)
+        var incRng = UInt64(0x9E3779B97F4A7C15)
         try! idx.db.transaction { db in
             for j in 0..<10 {
-                var v = randUnit()
+                var v = DupSeeder.randUnit(&incRng, dim: dim)
                 if j == 0 {
                     let b = vectors[0]
                     for d in 0..<dim { v[d] = b[d] + (v[d] - b[d]) * 0.03 }
                 }
-                try insertDoc(nDocs + j, vec: v, updatedAt: incEpoch + j)
+                try DupSeeder.insertDoc(idx: idx, root: lib.root, i: nDocs + j,
+                                        body: "苹果 水果 清单 增量 \(j)",
+                                        vec: v, model: benchModel, updatedAt: incEpoch + j)
             }
         }
         let tInc = DispatchTime.now()
         let incPairs = clean.suggestDuplicates(limit: Int.max)
         let incMs = Double(DispatchTime.now().rawValue - tInc.rawValue) / 1_000_000
-        // Only doc bench010000 (near-duplicate of bench000000) can pass the
-        // 0.95 threshold — the other 9 are random 768-dim vectors (cos ≈ 0).
+        // Only the j==0 doc (near-duplicate of bench000000) can pass the
+        // 0.95 threshold — the other 9 are random vectors (cos ≈ 0).
         let newDocPairs = incPairs.count - fullPairs.count
         print(String(format: "incremental (+10 docs): %.1fms  total pairs now=%d (new=%d, expect 1)",
                      incMs, incPairs.count, newDocPairs))

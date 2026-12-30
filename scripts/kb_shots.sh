@@ -7,11 +7,33 @@
 # fail in this session; per-window ids work), then kills the app.
 #
 #   scripts/kb_shots.sh [outdir]     default /tmp/kbshots
+#
+# Run it from a terminal session WITH a desktop (the window-server capture
+# path needs one); headless sessions automatically fall back to the app's
+# offscreen ImageRenderer capture of the same view hierarchy.
+#
+# Shot → acceptance item map (PHASE2_TASK.md / spec §3):
+#   browse      2e 主窗口三栏:侧边栏计数 / 文档浏览列表 / 详情占位
+#   query-zh    2e 中文 FTS 搜索(苹果)+ 选中首条结果 → 详情渲染
+#   query-ja    2e 日文查询(京都)—— CJK 分词搜索路径
+#   rich        2f 富文本文档详情:SafeMarkdown 标题/加粗/链接/代码块
+#   ask         2f 提问分区:stub 回答 + 引用芯片(citation chips)
+#   refuse      2f 无证据拒答提示(量子纠缠——库外问题,0 次 chat 调用)
+#   review      2f 待整理分区:review 队列列表
+#   duplicates  2f 疑似重复分区(§2 后走均值缓存;种子库无向量 → 空态)
+#   storage     2f 存储分区:容量统计 + 标定入口状态行
 set -u
 cd "$(dirname "$0")/.."
 BIN=.build/debug/NotchDrop
 LIB=/tmp/notchdrop-kbshots-lib
 OUT=${1:-/tmp/kbshots}
+
+# The automation hooks are DEBUG-only (a release binary must not contain
+# them — test_all.sh asserts that), so the screenshots need a debug build.
+echo "== swift build (debug — hooks are DEBUG-only)"
+swift build >/dev/null 2>&1 || { echo "build failed"; exit 1; }
+[ -x "$BIN" ] || { echo "missing $BIN"; exit 1; }
+
 mkdir -p "$OUT"
 rm -rf "$LIB"
 "$BIN" kbshotseed --dir "$LIB" >/dev/null
