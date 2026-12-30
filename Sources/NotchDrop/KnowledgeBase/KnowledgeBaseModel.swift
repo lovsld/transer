@@ -79,6 +79,10 @@ final class KnowledgeBaseModel {
     /// prompt instead of content (the old silent `:memory:` fallback is
     /// gone; the user sees WHY the library looks empty).
     var indexError: String?
+    /// S1: set by the app wiring — retry/restore route through the index
+    /// scheduler so the re-enqueued job runs without waiting for the next
+    /// external trigger.
+    var onReindex: (() -> Void)?
     /// Written by selectDoc BEFORE the async load; consumed by applyDetail
     /// when the blocks land (queue dispatch orders the write first, so the
     /// test seam's synchronous dispatcher can't race it).
@@ -423,12 +427,23 @@ final class KnowledgeBaseModel {
         _ = index.retryFailedJob(id)
         reloadFailed()
         refreshCounts(force: true)
+        onReindex?()
     }
 
     func restoreTrashed(_ docId: String) {
         _ = trash.restore(docId: docId)
         reloadTrash()
         refreshCounts(force: true)
+        onReindex?()
+    }
+
+    /// S1: the indexer finished a pass — refresh the sidebar counts and
+    /// reload the open section (its list may have changed). Called on the
+    /// scheduler queue; refreshCounts/loadSection hop to bgQueue and back
+    /// to the main thread themselves.
+    func refreshAfterIndexing() {
+        refreshCounts(force: true)
+        loadSection(section)
     }
 
     /// Returns true when the trash was actually emptied (the view asks for

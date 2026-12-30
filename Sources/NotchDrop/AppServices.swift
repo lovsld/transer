@@ -38,6 +38,10 @@ final class AppServices {
     /// legacy Output folder and never auto-indexes, but the KB window still
     /// opens (it consumes everything above regardless).
     let indexer: IndexerService?
+    /// S1: the single indexing-trigger entry (startup, post-drop, retry,
+    /// restore, settings change, budget/day rollover, sleep wake). nil in
+    /// "file" mode together with the indexer.
+    let scheduler: IndexScheduler?
 
     /// The one directory resolution: NOTCH_LIBRARY_DIR env → settings
     /// .library_dir → ~/NotchDropLibrary.
@@ -96,10 +100,13 @@ final class AppServices {
         self.storage = StorageService(store: lib, index: index, embCache: embCache)
 
         if settings.output_mode != "file" {
-            self.indexer = IndexerService(store: lib, index: index, cache: embCache,
-                                          gateway: gateway, vectors: vectors)
+            let ix = IndexerService(store: lib, index: index, cache: embCache,
+                                    gateway: gateway, vectors: vectors)
+            self.indexer = ix
+            self.scheduler = IndexScheduler(index: index, indexer: ix, gateway: gateway)
         } else {
             self.indexer = nil
+            self.scheduler = nil
         }
     }
 }

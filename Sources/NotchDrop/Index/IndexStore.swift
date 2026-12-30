@@ -380,17 +380,21 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
 
     // MARK: jobs (persistent queue — crash-safe across convert/enrich/embed)
 
+    /// S1: injectable epoch clock for job scheduling — the scheduler's
+    /// fake-clock tests advance this instead of wall time.
+    var nowEpoch: () -> Int = { Int(Date().timeIntervalSince1970) }
+
     struct Job { var id: Int; var docId: String; var stage: String; var payload: String? }
 
     func enqueueJob(docId: String, stage: String, payload: String? = nil) {
         _ = try? db.stmt("INSERT INTO jobs(doc_id,stage,state,attempts,next_at,payload) VALUES(?,?,?,0,?,?)")
             .bind(1, docId).bind(2, stage).bind(3, "pending")
-            .bind(4, Int(Date().timeIntervalSince1970)).bind(5, payload).run()
+            .bind(4, nowEpoch()).bind(5, payload).run()
     }
 
     func claimJobs(stage: String, limit: Int) -> [Job] {
         var out: [Job] = []
-        let now = Int(Date().timeIntervalSince1970)
+        let now = nowEpoch()
         try? db.transaction { db in
             try db.stmt("""
             SELECT id,doc_id,stage,payload FROM jobs
@@ -412,6 +416,18 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
         _ = try? db.stmt("UPDATE jobs SET state='done' WHERE id=?").bind(1, id).run()
     }
 
+    /// S1: the earliest next_at among queued jobs for the stage — the
+    /// scheduler's wake time. nil when nothing is queued.
+    func earliestNextAt(stage: String) -> Int? {
+        var v: Int?
+        _ = try? db.stmt("""
+            SELECT MIN(next_at) FROM jobs WHERE stage=? AND state IN ('pending','running')
+            """).bind(1, stage).each { row in
+            v = row.optional(0) { _ in row.int(0) }
+        }
+        return v
+    }
+
     /// Single source of truth for the job attempt budget (fix 4 / step 0):
     /// IndexerService degrades on the same count retryOrFail fails on.
     static let defaultMaxAttempts = 5
@@ -428,7 +444,7 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
         } else {
             let delay = min(3600, 30 * (1 << min(attempts, 6)))
             _ = try? db.stmt("UPDATE jobs SET state='pending', next_at=?, last_error=? WHERE id=?")
-                .bind(1, Int(Date().timeIntervalSince1970) + delay).bind(2, reason).bind(3, id).run()
+                .bind(1, nowEpoch() + delay).bind(2, reason).bind(3, id).run()
         }
     }
 

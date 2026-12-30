@@ -1,0 +1,120 @@
+import Foundation
+import AppKit   // NSWorkspace sleep/wake notifications
+
+/// S1: the ONE entry for every indexing trigger — startup sweep, post-drop,
+/// the retry button, trash restore, settings changes, budget pause/resume,
+/// and wake from sleep. A serial queue guarantees one run at a time; a
+/// trigger arriving during a run coalesces into exactly one more pass.
+/// After a pass the scheduler keeps going while jobs are due, then sleeps
+/// until the earliest `next_at` — or, when the daily budget is exhausted,
+/// until the next day boundary (never spinning) — and re-checks on wake.
+/// The clock, the wake mechanism, and the day boundary are injectable so
+/// tests run on a fake clock.
+final class IndexScheduler {
+    private let index: IndexStore
+    private let indexer: IndexerService
+    private let gateway: ModelGateway
+    private let queue = DispatchQueue(label: "io.lovsld.notchdrop.indexscheduler", qos: .utility)
+
+    /// Injectable: current epoch seconds.
+    var now: () -> Int = { Int(Date().timeIntervalSince1970) }
+    /// Injectable: schedule a wake at `epoch`, calling `fire` when due.
+    var wakeScheduler: (_ epoch: Int, _ fire: @escaping () -> Void) -> Void = { epoch, fire in
+        let delay = max(0, Double(epoch - Int(Date().timeIntervalSince1970)))
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: fire)
+    }
+    /// Injectable: the next day boundary — where a budget-paused scheduler
+    /// wakes instead of spinning (usageToday resets per calendar day).
+    var dayBoundary: () -> Int = {
+        let cal = Calendar.current
+        let tomorrow = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: Date()))!
+        return Int(tomorrow.timeIntervalSince1970)
+    }
+    /// Called on the scheduler queue after each completed pass (the
+    /// aggregated result) — the app wiring refreshes the KB window here.
+    var onPass: ((IndexerService.Result) -> Void)?
+
+    private let lock = NSLock()
+    private var running = false
+    private var pendingTrigger = false
+    private var wakeScheduled = false
+    private var wakeObserver: NSObjectProtocol?
+
+    init(index: IndexStore, indexer: IndexerService, gateway: ModelGateway) {
+        self.index = index
+        self.indexer = indexer
+        self.gateway = gateway
+        // Sleep wake: re-check due jobs after the machine wakes up.
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.trigger()
+        }
+    }
+
+    deinit {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+    }
+
+    /// The single trigger entry — safe from any thread; coalesces.
+    func trigger() {
+        lock.lock()
+        if running {
+            pendingTrigger = true
+            lock.unlock()
+            return
+        }
+        running = true
+        lock.unlock()
+        queue.async { [weak self] in self?.pass() }
+    }
+
+    private func pass() {
+        var agg = IndexerService.Result()
+        repeat {
+            // sweepInbox picks up files that landed without a trigger (the
+            // crash window between writeNew and the next trigger).
+            indexer.sweepInbox()
+            let r = indexer.run()
+            agg.processed += r.processed
+            agg.skipped += r.skipped
+            agg.failed += r.failed
+            agg.canceled += r.canceled
+            if gateway.budgetExceeded() { break }   // pause — wake at day boundary
+        } while (index.earliestNextAt(stage: "process") ?? Int.max) <= now()
+
+        lock.lock()
+        running = false
+        let again = pendingTrigger
+        pendingTrigger = false
+        lock.unlock()
+        if again {
+            onPass?(agg)
+            trigger()
+            return
+        }
+        // Wake scheduling BEFORE the callback: onPass consumers (tests, the
+        // KB refresh) may inspect the scheduler's state right after it.
+        if gateway.budgetExceeded() {
+            scheduleWake(at: dayBoundary())
+        } else if let next = index.earliestNextAt(stage: "process"), next > now() {
+            scheduleWake(at: next)
+        }
+        onPass?(agg)
+    }
+
+    private func scheduleWake(at epoch: Int) {
+        lock.lock()
+        guard !wakeScheduled else { lock.unlock(); return }
+        wakeScheduled = true
+        lock.unlock()
+        wakeScheduler(epoch) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            self.wakeScheduled = false
+            self.lock.unlock()
+            self.trigger()
+        }
+    }
+}

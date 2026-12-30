@@ -220,6 +220,110 @@ final class ServicesTests: XCTestCase {
         XCTAssertEqual(services.vectors.stats().dim, 3)
     }
 
+    // MARK: D. index scheduler (fake clock)
+
+    /// Embed always fails → the job takes the .retry path (backoff).
+    private final class FailingEmbed: ModelProvider {
+        let capability = "embedding"
+        var baseURL = "stub"
+        var model = "stub-embed"
+        var isConfigured = true
+        func chat(messages: [[String: Any]], maxTokens: Int,
+                  completion: @escaping (Result<ChatReply, Error>) -> Void) {
+            completion(.failure(GatewayError.notConfigured("chat")))
+        }
+        func embed(texts: [String], completion: @escaping (Result<[[Float]], Error>) -> Void) {
+            completion(.failure(GatewayError.notConfigured("embedding")))
+        }
+        func testConnection(completion: @escaping (Result<String, Error>) -> Void) {
+            completion(.success("stub"))
+        }
+    }
+
+    /// Acceptance (fake clock): after the first failure, with NO new drop,
+    /// the scheduler wakes at the backoff expiry and retries by itself; a
+    /// posted sleep-wake notification re-checks too; the job's state/attempts/
+    /// next_at are asserted directly from the jobs table.
+    func testSchedulerAutoRetriesAtBackoffExpiry() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        let services = try AppServices(settings: s)
+        services.gateway.setProvider(FailingEmbed())
+        let sched = try XCTUnwrap(services.scheduler)
+        try services.lib.writeNew(id: "d1", title: "t", sourceType: "file",
+                                  source: "/src/d1", body: Data("内容".utf8))
+        var clock = 1000
+        sched.now = { clock }
+        services.index.nowEpoch = { clock }   // job timestamps follow the fake clock
+        var wakes: [(epoch: Int, fire: () -> Void)] = []
+        sched.wakeScheduler = { epoch, fire in wakes.append((epoch, fire)) }
+        let done = DispatchSemaphore(value: 0)
+        var passes = 0
+        sched.onPass = { _ in passes += 1; done.signal() }
+
+        sched.trigger()
+        XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(passes, 1)
+        // First failure: attempts=1 → delay 30·2¹=60 → next_at 1060, wake there.
+        var state = ""; var attempts = -1; var nextAt = -1
+        _ = try services.index.db.stmt("SELECT state,attempts,next_at FROM jobs WHERE doc_id='d1'")
+            .each { state = $0.string(0) ?? ""; attempts = $0.int(1); nextAt = $0.int(2) }
+        XCTAssertEqual(state, "pending")
+        XCTAssertEqual(attempts, 1)
+        XCTAssertEqual(nextAt, 1060)
+        XCTAssertEqual(wakes.last?.epoch, 1060)
+
+        // No new trigger: the wake fires at expiry → automatic retry.
+        clock = 1060
+        wakes.last?.fire()
+        XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(passes, 2)
+        // Second failure: attempts=2 → delay 30·2²=120 → next_at 1180.
+        _ = try services.index.db.stmt("SELECT attempts,next_at FROM jobs WHERE doc_id='d1'")
+            .each { attempts = $0.int(0); nextAt = $0.int(1) }
+        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(nextAt, 1180)
+        XCTAssertEqual(wakes.last?.epoch, 1180)
+
+        // Sleep wake: posting the notification re-checks without a trigger.
+        clock = 1180
+        NSWorkspace.shared.notificationCenter.post(
+            name: NSWorkspace.didWakeNotification, object: nil)
+        XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(passes, 3)
+    }
+
+    /// Budget exhausted → the pass does not spin; the wake is scheduled at
+    /// the day boundary and the job stays pending (not failed).
+    func testSchedulerBudgetPauseWakesAtDayBoundary() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        s.daily_call_limit = 2
+        let services = try AppServices(settings: s)
+        services.gateway.setProvider(StubEmbed())
+        let sched = try XCTUnwrap(services.scheduler)
+        try services.lib.writeNew(id: "d1", title: "t", sourceType: "file",
+                                  source: "/src/d1", body: Data("内容".utf8))
+        var clock = 1000
+        sched.now = { clock }
+        services.index.nowEpoch = { clock }
+        sched.dayBoundary = { clock + 86400 }
+        var wakes: [(epoch: Int, fire: () -> Void)] = []
+        sched.wakeScheduler = { epoch, fire in wakes.append((epoch, fire)) }
+        let done = DispatchSemaphore(value: 0)
+        sched.onPass = { _ in done.signal() }
+        // Exhaust the budget before the pass: run() pauses immediately.
+        services.gateway.recordUsage(capability: "embedding", calls: 5, tokens: 0)
+        sched.trigger()
+        XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(wakes.last?.epoch, clock + 86400)
+        var state = ""; var attempts = -1
+        _ = try services.index.db.stmt("SELECT state,attempts FROM jobs WHERE doc_id='d1'")
+            .each { state = $0.string(0) ?? ""; attempts = $0.int(1) }
+        XCTAssertEqual(state, "pending")
+        XCTAssertEqual(attempts, 0, "a budget-paused job must not burn attempts")
+    }
+
     // MARK: fixtures
 
     /// Deterministic 8-dim embedding stub (offline; distinct texts →

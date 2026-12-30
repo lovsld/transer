@@ -127,13 +127,8 @@ final class NotchController {
 
     /// output_mode = "library" (default): conversion results go into the
     /// Library inbox and the Indexer internalizes them; "file" keeps the
-    /// legacy Output folder (Queue default). The indexer runs on a utility
-    /// queue so the UI never blocks.
-    private lazy var indexerQueue = DispatchQueue(label: "io.lovsld.notchdrop.indexer",
-                                                  qos: .utility)
-    private var indexer: IndexerService?
-    private var gateway: ModelGateway?
-
+    /// legacy Output folder (Queue default). Indexing runs on the
+    /// scheduler's utility queue so the UI never blocks.
     private func wireLibrary() {
         // S1: the notch consumes the ONE assembly (AppServices.shared) — no
         // second IndexStore/gateway/matrix here, so db.critical serializes
@@ -144,17 +139,15 @@ final class NotchController {
         }
         // "file" mode: no auto-indexing, but everything else stays wired
         // (the KB window opens regardless — it never depended on this).
-        guard let svc = services.indexer else { return }
+        guard services.indexer != nil, let sched = services.scheduler else { return }
         let lib = services.lib
-        indexer = svc
-        gateway = services.gateway
         // Engine-reported converter usage lands in the same ledger.
         queue.onUsage = { [weak gw = services.gateway] capability, calls, tokens in
             gw?.recordUsage(capability: capability, calls: calls, tokens: tokens)
         }
 
         let idGen = { ULID.make() }
-        queue.resultWriter = { [weak lib, weak svc] target, text in
+        queue.resultWriter = { [weak lib, weak sched] target, text in
             guard let lib else { throw NSError(domain: "NotchDrop", code: 9) }
             let isURL = target.hasPrefix("http://") || target.hasPrefix("https://")
             let url = try lib.writeNew(
@@ -162,20 +155,14 @@ final class NotchController {
                 sourceType: isURL ? "url" : "file", source: target,
                 body: Data(text.utf8))
             debugLog("library: wrote inbox/\(url.lastPathComponent)")
-            // Trigger internalization right after each conversion lands.
-            self.indexerQueue.async { [weak svc] in
-                svc?.sweepInbox()
-                let r = svc?.run()
-                debugLog("indexer: post-drop processed=\(r?.processed ?? -1)")
-            }
+            // Trigger internalization right after each conversion lands —
+            // through the ONE scheduler entry (coalesces with any run in
+            // flight; the pass sweeps the inbox itself).
+            sched?.trigger()
             return url.path
         }
         // Startup sweep: pick up anything left in inbox/ from previous runs.
-        indexerQueue.async { [weak svc] in
-            svc?.sweepInbox()
-            let r = svc?.run()
-            debugLog("indexer: sweep done processed=\(r?.processed ?? -1)")
-        }
+        sched.trigger()
     }
 
     // MARK: queue → model

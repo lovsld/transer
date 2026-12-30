@@ -1766,6 +1766,10 @@ controller.run()
 // fix 4; the hook code itself is inside #if DEBUG in KnowledgeBaseWindow).
 let kbModel = AppServices.shared.map { makeKnowledgeBaseModel(services: $0) }
     ?? makeIndexFailureModel(indexFailureReason ?? "unknown error")
+// S1: indexing passes refresh the KB window; retry/restore route through
+// the ONE scheduler entry.
+AppServices.shared?.scheduler?.onPass = { _ in kbModel.refreshAfterIndexing() }
+kbModel.onReindex = { AppServices.shared?.scheduler?.trigger() }
 let kbWindow = KnowledgeBaseWindowController(model: kbModel)
 KnowledgeBaseWindowController.shared = kbWindow
 KnowledgeBaseMenu.install { kbWindow.show() }
