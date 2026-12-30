@@ -159,14 +159,19 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
 
     func deleteDocument(id: String) throws {
         try db.transaction { db in
-            try db.stmt("DELETE FROM documents WHERE id=?").bind(1, id).run()
-            try db.stmt("DELETE FROM chunks WHERE doc_id=?").bind(1, id).run()
-            try db.stmt("DELETE FROM chunks_fts WHERE doc_id=?").bind(1, id).run()
+            // S1: vectors FIRST — the old order deleted chunks first, so the
+            // vectors subquery (SELECT id FROM chunks WHERE doc_id=?) always
+            // came up empty and left orphan rows behind. Chunk ids are
+            // recycled by SQLite, so a residue could later attach to a
+            // DIFFERENT document's chunk and pollute its vector search.
             try db.stmt("""
             DELETE FROM vectors WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id=?)
             """).bind(1, id).run()
             // §2: the mean row goes with the document's vectors.
             try db.stmt("DELETE FROM doc_mean_vectors WHERE doc_id=?").bind(1, id).run()
+            try db.stmt("DELETE FROM documents WHERE id=?").bind(1, id).run()
+            try db.stmt("DELETE FROM chunks WHERE doc_id=?").bind(1, id).run()
+            try db.stmt("DELETE FROM chunks_fts WHERE doc_id=?").bind(1, id).run()
             try db.stmt("DELETE FROM tags WHERE doc_id=?").bind(1, id).run()
             try db.stmt("DELETE FROM links WHERE src=? OR dst=?").bind(1, id).bind(2, id).run()
         }
@@ -547,6 +552,20 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
     }
 
     // MARK: document mean-vector cache (step 2f fix §2)
+
+    /// S1: remove vector rows whose chunk no longer exists (residue the old
+    /// deleteDocument order left behind, plus never-referenced rows). Run at
+    /// startup BEFORE the resident matrix loads, so the matrix never sees
+    /// them. Returns the number removed.
+    func cleanupOrphanVectors() throws -> Int {
+        var removed = 0
+        try db.transaction { db in
+            removed = try db.stmt("""
+                DELETE FROM vectors WHERE chunk_id NOT IN (SELECT id FROM chunks)
+                """).run()
+        }
+        return removed
+    }
 
     /// Aggregate a document's chunk vectors for `model` into one mean row
     /// (upsert), or drop the row when the document has no vectors. One short
