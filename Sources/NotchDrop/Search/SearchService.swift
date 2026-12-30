@@ -79,8 +79,10 @@ final class SearchService {
     /// back to the conservative AppSettings defaults.
     private let calibrationStore: CalibrationStore
     /// Step 2d.6 B: broad-query planner settings — see Settings + ftsPlan.
-    private let maxTokenDF: Double
-    private let ftsHitBudget: Double
+    /// S1: user-settable (AppServices passes the saved settings; the
+    /// settings page's applySettings updates them live).
+    var maxTokenDF: Double
+    var ftsHitBudget: Double
 
     /// True when the filter carries no selection predicate (zone defaults
     /// included). The masked-scan safety net only matters for strict

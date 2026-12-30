@@ -92,4 +92,15 @@ enum Strings {
     static var engineRetry: String {
         pick("重试", "Retry")
     }
+
+    // MARK: index open failure (S1)
+
+    static var indexOpenFailedTitle: String {
+        pick("知识库索引打不开", "Knowledge base index could not be opened")
+    }
+    static func indexOpenFailed(_ reason: String) -> String {
+        lang == .en
+            ? "The index file could not be opened: \(reason). Your documents are still in the library folder — nothing was deleted."
+            : "索引文件打不开:\(reason)。文档仍在库目录里,没有被删除。"
+    }
 }

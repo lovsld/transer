@@ -1744,6 +1744,17 @@ if args.contains("settings") {
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+// S1: ONE assembly for the whole app path — the notch, the KB window and
+// the settings calibration entry all consume AppServices.shared. An
+// unopenable index is surfaced (debugLog + the KB window's prompt), never
+// silently replaced by :memory:.
+var indexFailureReason: String?
+do {
+    AppServices.shared = try AppServices(settings: SettingsStore.load())
+} catch {
+    indexFailureReason = error.localizedDescription
+    debugLog("AppServices: index open failed — \(error.localizedDescription)")
+}
 let controller = NotchController()
 controller.run()
 
@@ -1753,7 +1764,8 @@ controller.run()
 // NOTCH_KB_SECTION / NOTCH_KB_ASK / NOTCH_KB_POS / NOTCH_KB_SHOT) drive the
 // window for screenshots and Instruments runs — DEBUG builds only (step 2e
 // fix 4; the hook code itself is inside #if DEBUG in KnowledgeBaseWindow).
-let kbModel = makeKnowledgeBaseModel()
+let kbModel = AppServices.shared.map { makeKnowledgeBaseModel(services: $0) }
+    ?? makeIndexFailureModel(indexFailureReason ?? "unknown error")
 let kbWindow = KnowledgeBaseWindowController(model: kbModel)
 KnowledgeBaseWindowController.shared = kbWindow
 KnowledgeBaseMenu.install { kbWindow.show() }

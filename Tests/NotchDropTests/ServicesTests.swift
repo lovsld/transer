@@ -92,7 +92,167 @@ final class ServicesTests: XCTestCase {
         XCTAssertTrue(vs.contains(chunkId: 3))
     }
 
+    // MARK: C. AppServices production assembly
+
+    /// The acceptance flow, through the PRODUCTION assembly (AppServices —
+    /// no second wiring in the test): empty library → index a document →
+    /// vector search hits WITHOUT a restart (same matrix instance) → delete
+    /// → not found + no residue in the vectors table (direct chunk-id
+    /// query) and in the matrix → restore → re-index → searchable again.
+    func testAppServicesAssemblyFlow() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        s.output_mode = "library"
+        let services = try AppServices(settings: s)
+        services.gateway.setProvider(StubEmbed())
+        XCTAssertNotNil(services.indexer)
+
+        let url = try services.lib.writeNew(id: "d1", title: "苹果栽培",
+                                            sourceType: "file", source: "/src/d1",
+                                            body: Data("苹果 水果 清单".utf8))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        services.indexer!.sweepInbox()   // writeNew doesn't enqueue; the drop path sweeps
+        let r = services.indexer!.run()
+        XCTAssertEqual(r.processed, 1)
+
+        // Vector-only hit: "zzq" has no FTS tokens, so the hit can only
+        // come from the resident matrix — proving new documents enter
+        // vector search without a restart.
+        var hits = services.search.search(query: "zzq", limit: 50, offset: 0).hits
+        XCTAssertTrue(hits.contains { $0.docId == "d1" }, "vector side missed the new doc")
+        // FTS side works too.
+        hits = services.search.search(query: "苹果", limit: 50, offset: 0).hits
+        XCTAssertTrue(hits.contains { $0.docId == "d1" })
+
+        var chunkIds: [Int] = []
+        _ = try services.index.db.stmt("SELECT id FROM chunks WHERE doc_id='d1'")
+            .each { chunkIds.append($0.int(0)) }
+        XCTAssertEqual(chunkIds.count, 1)
+
+        XCTAssertTrue(services.trash.delete(docId: "d1"))
+        hits = services.search.search(query: "zzq", limit: 50, offset: 0).hits
+        XCTAssertFalse(hits.contains { $0.docId == "d1" }, "deleted doc still searchable")
+        var rows = -1
+        _ = try services.index.db.stmt("SELECT COUNT(*) FROM vectors WHERE chunk_id=?")
+            .bind(1, chunkIds[0]).each { rows = $0.int(0) }
+        XCTAssertEqual(rows, 0, "orphan vector after delete (direct chunk-id query)")
+        XCTAssertFalse(services.vectors.contains(chunkId: chunkIds[0]))
+        XCTAssertEqual(services.vectors.stats().loaded, 0)
+
+        XCTAssertTrue(services.trash.restore(docId: "d1"))
+        let r2 = services.indexer!.run()   // restore re-enqueued; the scheduler auto-triggers this in S1d
+        XCTAssertEqual(r2.processed, 1)
+        hits = services.search.search(query: "zzq", limit: 50, offset: 0).hits
+        XCTAssertTrue(hits.contains { $0.docId == "d1" }, "restored doc not vector-searchable")
+        hits = services.search.search(query: "苹果", limit: 50, offset: 0).hits
+        XCTAssertTrue(hits.contains { $0.docId == "d1" })
+    }
+
+    /// Task 10: the user's saved settings reach every service (the old
+    /// assemblies passed none — everything ran on AppSettings() defaults).
+    func testAppServicesPassesUserSettings() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        s.trash_retention_days = 7
+        s.duplicate_similarity_threshold = 0.8
+        s.archive_cold_days = 30
+        s.review_confidence_threshold = 0.4
+        s.search_max_token_df = 0.5
+        s.search_fts_hit_budget = 0.2
+        let services = try AppServices(settings: s)
+        XCTAssertEqual(services.trash.retentionDays, 7)
+        XCTAssertEqual(services.cleanup.duplicateThreshold, 0.8)
+        XCTAssertEqual(services.cleanup.coldDays, 30)
+        XCTAssertEqual(services.review.confidenceThreshold, 0.4)
+        XCTAssertEqual(services.search.maxTokenDF, 0.5)
+        XCTAssertEqual(services.search.ftsHitBudget, 0.2)
+    }
+
+    /// Task 2: "file" mode never auto-indexes (indexer nil) but the KB
+    /// window still assembles and opens.
+    func testAppServicesFileModeNoAutoIndexButKBOpens() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        s.output_mode = "file"
+        let services = try AppServices(settings: s)
+        XCTAssertNil(services.indexer)
+        let model = makeKnowledgeBaseModel(services: services)
+        XCTAssertNil(model.indexError)
+        XCTAssertEqual(model.counts.docs, 0)
+    }
+
+    /// Task 3: an unopenable index THROWS (no silent :memory:) and the
+    /// failure model carries the user-visible prompt.
+    func testAppServicesIndexOpenFailureThrows() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        let lib = LibraryStore(root: root)
+        try lib.ensureDirs()
+        let idxPath = lib.indexDir.appendingPathComponent("index.sqlite").path
+        try Data("this is not a sqlite database".utf8).write(to: URL(fileURLWithPath: idxPath))
+        XCTAssertThrowsError(try AppServices(settings: s))
+        let m = makeIndexFailureModel("boom")
+        XCTAssertNotNil(m.indexError)
+        XCTAssertTrue(m.indexError!.contains("boom"))
+    }
+
+    /// Task 4: the matrix holds ONLY the current embedding model's vectors.
+    func testAppServicesMatrixHoldsOnlyCurrentModel() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        s.embedding.model = "m2"
+        s.embedding.base_url = "http://example.test/v1"
+        let lib = LibraryStore(root: root)
+        try lib.ensureDirs()
+        let seedIdx = try IndexStore(path: lib.indexDir.appendingPathComponent("index.sqlite").path)
+        try seedIdx.db.transaction { db in
+            for (model, body) in [("m1", "a"), ("m2", "b"), ("m2", "c")] {
+                try db.stmt("INSERT INTO chunks(doc_id,ordinal,text,dim) VALUES(?,?,?,?)")
+                    .bind(1, "doc-\(body)").bind(2, 0).bind(3, "t").bind(4, 0).run()
+                let cid = db.lastInsertRowId
+                try db.stmt("INSERT INTO vectors(chunk_id,model,vec) VALUES(?,?,?)")
+                    .bind(1, cid).bind(2, model).bind(3, EmbeddingCache.encode([1, 0, 0])).run()
+            }
+        }
+        let services = try AppServices(settings: s)
+        XCTAssertEqual(services.vectors.model, "m2")
+        XCTAssertEqual(services.vectors.stats().loaded, 2, "m1 vectors must not enter the matrix")
+        XCTAssertEqual(services.vectors.stats().dim, 3)
+    }
+
     // MARK: fixtures
+
+    /// Deterministic 8-dim embedding stub (offline; distinct texts →
+    /// distinct vectors, unrelated pairs ≈ orthogonal).
+    private final class StubEmbed: ModelProvider {
+        let capability = "embedding"
+        var baseURL = "stub"
+        var model = "stub-embed"
+        var isConfigured = true
+        func chat(messages: [[String: Any]], maxTokens: Int,
+                  completion: @escaping (Result<ChatReply, Error>) -> Void) {
+            completion(.failure(GatewayError.notConfigured("chat")))
+        }
+        func embed(texts: [String], completion: @escaping (Result<[[Float]], Error>) -> Void) {
+            completion(.success(texts.map { t in
+                // Near-constant base + tiny per-text perturbation: every
+                // query sits at cos ≈ 1 against every document, so the
+                // calibration floor (searchMinCosine) never masks the
+                // vector side in this test.
+                var h: UInt64 = 1469598103934665603
+                for b in t.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }
+                var v = [Float](repeating: 0, count: 8)
+                for d in 0..<8 {
+                    h = h &* 6364136223846793005 &+ 1442695040888963407
+                    v[d] = 1.0 + Float(h & 7) * 0.001
+                }
+                return v
+            }))
+        }
+        func testConnection(completion: @escaping (Result<String, Error>) -> Void) {
+            completion(.success("stub"))
+        }
+    }
 
     /// One indexed document with one chunk (and vector row) per entry in
     /// `vectors`; returns (docId, chunk ids in insertion order).

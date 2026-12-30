@@ -135,29 +135,21 @@ final class NotchController {
     private var gateway: ModelGateway?
 
     private func wireLibrary() {
-        let settings = SettingsStore.load()
-        guard settings.output_mode != "file" else { return }
-        let libRoot: URL = {
-            if let env = ProcessInfo.processInfo.environment["NOTCH_LIBRARY_DIR"] {
-                return URL(fileURLWithPath: env)
-            }
-            if !settings.library_dir.isEmpty { return URL(fileURLWithPath: settings.library_dir) }
-            return FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("NotchDropLibrary")
-        }()
-        let lib = LibraryStore(root: libRoot)
-        try? lib.ensureDirs()
-        guard let idx = try? IndexStore(
-            path: lib.indexDir.appendingPathComponent("index.sqlite").path),
-            let cache = try? EmbeddingCache(
-                path: lib.indexDir.appendingPathComponent("embcache.sqlite").path) else { return }
-        let gw = ModelGateway(settings: settings, usageStore: idx)
-        let vs = ResidentVectorStore(model: idx.embeddingModel, dim: 0)
-        let svc = IndexerService(store: lib, index: idx, cache: cache, gateway: gw, vectors: vs)
+        // S1: the notch consumes the ONE assembly (AppServices.shared) — no
+        // second IndexStore/gateway/matrix here, so db.critical serializes
+        // against the KB window and the indexer shares the resident matrix.
+        guard let services = AppServices.shared else {
+            debugLog("wireLibrary: no AppServices (index open failed) — notch runs without library")
+            return
+        }
+        // "file" mode: no auto-indexing, but everything else stays wired
+        // (the KB window opens regardless — it never depended on this).
+        guard let svc = services.indexer else { return }
+        let lib = services.lib
         indexer = svc
-        gateway = gw
+        gateway = services.gateway
         // Engine-reported converter usage lands in the same ledger.
-        queue.onUsage = { [weak gw] capability, calls, tokens in
+        queue.onUsage = { [weak gw = services.gateway] capability, calls, tokens in
             gw?.recordUsage(capability: capability, calls: calls, tokens: tokens)
         }
 

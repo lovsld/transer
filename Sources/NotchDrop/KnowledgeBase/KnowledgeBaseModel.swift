@@ -75,6 +75,10 @@ final class KnowledgeBaseModel {
     /// §3 fallback: the cited chunk couldn't be located in the body — the
     /// document is still opened, with this prompt instead of a scroll.
     var citationNotFound = false
+    /// S1: set when the index could not be opened — the window shows this
+    /// prompt instead of content (the old silent `:memory:` fallback is
+    /// gone; the user sees WHY the library looks empty).
+    var indexError: String?
     /// Written by selectDoc BEFORE the async load; consumed by applyDetail
     /// when the blocks land (queue dispatch orders the write first, so the
     /// test seam's synchronous dispatcher can't race it).
