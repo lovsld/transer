@@ -9,7 +9,10 @@ protocol VectorStore: AnyObject {
     var model: String { get }
     var dim: Int { get }
     /// Add or update one chunk's vector (resident matrix updates incrementally).
-    func set(chunkId: Int, vector: [Float])
+    /// Returns false when the vector's dim disagrees with the matrix (the
+    /// first vector defines dim; mismatches are rejected, never truncated).
+    @discardableResult
+    func set(chunkId: Int, vector: [Float]) -> Bool
     func remove(chunkId: Int)
     /// Top-k by cosine similarity. Returns (chunkId, similarity −1...1).
     func topK(query: [Float], k: Int) -> [(chunkId: Int, score: Float)]
@@ -70,31 +73,51 @@ final class ResidentVectorStore: VectorStore {
         return body()
     }
 
-    /// Bulk load (rebuild path). `vectors` order is preserved.
+    /// Bulk load (rebuild path). `vectors` order is preserved. S1: the
+    /// first vector defines dim (empty-library start); mismatched rows are
+    /// skipped with an error — never truncated or zero-padded.
     func loadAll(vectors: [(id: Int, vec: [Float])]) {
         write {
-            self.ids = vectors.map(\.id)
-            self.rows.reserveCapacity(self.ids.count * self.dim)
+            self.ids = []
             self.rows.removeAll(keepingCapacity: true)
+            self.indexById = [:]
             for v in vectors {
+                if self.dim == 0 { self.dim = v.vec.count }
+                guard v.vec.count == self.dim else {
+                    debugLog("VectorStore: loadAll skipped chunk \(v.id) "
+                        + "(dim \(v.vec.count) != \(self.dim))")
+                    continue
+                }
+                self.indexById[v.id] = self.ids.count
+                self.ids.append(v.id)
                 self.rows.append(contentsOf: Self.quantizeNormalized(v.vec, dim: self.dim))
             }
-            self.indexById = Dictionary(uniqueKeysWithValues:
-                self.ids.enumerated().map { ($1, $0) })
+            self.rows.reserveCapacity(self.ids.count * self.dim)
         }
     }
 
-    func set(chunkId: Int, vector: [Float]) {
-        let q = Self.quantizeNormalized(vector, dim: dim)   // pure compute, outside the lock
+    @discardableResult
+    func set(chunkId: Int, vector: [Float]) -> Bool {
         write {
+            // S1: the first vector defines dim; a later mismatch is an error
+            // (rejected + logged) — a silently resized row would corrupt
+            // every subsequent dot product.
+            guard vector.count == self.dim || (self.dim == 0 && !vector.isEmpty) else {
+                debugLog("VectorStore: dim \(vector.count) != \(self.dim) "
+                    + "— chunk \(chunkId) rejected")
+                return false
+            }
+            if self.dim == 0 { self.dim = vector.count }
+            let q = Self.quantizeNormalized(vector, dim: self.dim)
             if let i = self.indexById[chunkId] {
                 let base = i * self.dim
                 for c in 0..<self.dim { self.rows[base + c] = q[c] }
-                return
+            } else {
+                self.indexById[chunkId] = self.ids.count
+                self.ids.append(chunkId)
+                self.rows.append(contentsOf: q)
             }
-            self.indexById[chunkId] = self.ids.count
-            self.ids.append(chunkId)
-            self.rows.append(contentsOf: q)
+            return true
         }
     }
 
@@ -224,11 +247,13 @@ final class ResidentVectorStore: VectorStore {
     // MARK: internals
 
     /// L2-normalize, then fixed scale ×32767 → int16. Zero vector → zeros.
+    /// S1: callers guarantee `v.count == dim` (set/loadAll reject mismatched
+    /// dims) — no silent truncation or zero-padding here.
     static func quantizeNormalized(_ v: [Float], dim: Int) -> [Int16] {
         let n = sqrt(v.reduce(0) { $0 + $1 * $1 })
         guard n > 0 else { return [Int16](repeating: 0, count: dim) }
         var out = [Int16](repeating: 0, count: dim)
-        for c in 0..<min(dim, v.count) {
+        for c in 0..<dim {
             out[c] = Int16(max(-32767, min(32767, Int((v[c] / n * 32767).rounded()))))
         }
         return out

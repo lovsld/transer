@@ -60,6 +60,38 @@ final class ServicesTests: XCTestCase {
         XCTAssertEqual(ghost, 0)
     }
 
+    // MARK: B. resident matrix dimension semantics
+
+    /// Empty start: dim is unknown until the FIRST vector defines it; a
+    /// later mismatched vector is rejected with an error (never truncated
+    /// or zero-padded), and queries of the wrong dim are ignored.
+    func testMatrixDimFromFirstVectorMismatchRejected() throws {
+        let vs = ResidentVectorStore(model: "m", dim: 0)
+        XCTAssertEqual(vs.stats().dim, 0)
+        XCTAssertEqual(vs.stats().loaded, 0)
+        XCTAssertTrue(vs.set(chunkId: 1, vector: [1, 0, 0]))       // defines dim 3
+        XCTAssertEqual(vs.stats().dim, 3)
+        XCTAssertEqual(vs.stats().loaded, 1)
+        XCTAssertFalse(vs.set(chunkId: 2, vector: [1, 0, 0, 0]))   // mismatch → rejected
+        XCTAssertEqual(vs.stats().loaded, 1)
+        XCTAssertFalse(vs.contains(chunkId: 2))
+        let hits = vs.topK(query: [1, 0, 0], k: 1)
+        XCTAssertEqual(hits.first?.chunkId, 1)
+        XCTAssertTrue(vs.topK(query: [1, 0, 0, 0], k: 1).isEmpty)  // wrong-dim query ignored
+    }
+
+    /// loadAll keeps the same rule: first vector defines dim, mismatched
+    /// rows are skipped (not truncated).
+    func testLoadAllDimMismatchSkipped() throws {
+        let vs = ResidentVectorStore(model: "m", dim: 0)
+        vs.loadAll(vectors: [(1, [1, 0, 0]), (2, [1, 0]), (3, [0, 1, 0])])
+        XCTAssertEqual(vs.stats().dim, 3)
+        XCTAssertEqual(vs.stats().loaded, 2)
+        XCTAssertTrue(vs.contains(chunkId: 1))
+        XCTAssertFalse(vs.contains(chunkId: 2))
+        XCTAssertTrue(vs.contains(chunkId: 3))
+    }
+
     // MARK: fixtures
 
     /// One indexed document with one chunk (and vector row) per entry in
