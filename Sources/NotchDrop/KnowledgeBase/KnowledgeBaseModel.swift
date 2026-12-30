@@ -508,6 +508,13 @@ final class KnowledgeBaseModel {
 
     // MARK: sidebar counts (background, throttled, in-flight guarded)
 
+    /// Step 2f fix §2: the duplicates count no longer recomputes an O(n²)
+    /// scan per refresh — CleanupService keeps the mean-vector matrix + pair
+    /// cache and only rebuilds INCREMENTALLY when the index watermark moved
+    /// (docs changed) or the active-row count drifted (archive/trash/merge).
+    /// The staleness probe is two cheap SQL aggregates on this background
+    /// queue; the heavy blocked-sgemm build happens once (first open /
+    /// invalidation), also off the main thread.
     func refreshCounts(force: Bool = false) {
         guard !countsInFlight else { return }
         guard force || Date().timeIntervalSince(lastCountsAt) > 60 else { return }

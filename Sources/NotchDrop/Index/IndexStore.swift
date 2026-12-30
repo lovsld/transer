@@ -77,6 +77,18 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
         try db.exec("""
         CREATE TABLE IF NOT EXISTS dismissed_pairs(a TEXT, b TEXT, PRIMARY KEY(a, b));
         """)
+        // Step 2f fix §2: per-doc mean-vector cache. IndexerService maintains
+        // one row per (doc, model) right after its vector-write section;
+        // CleanupService loads the rows in batches and computes duplicate
+        // similarities with blocked cblas_sgemm — instead of re-aggregating
+        // every document (one DB round-trip each) plus a scalar O(n²)·dim
+        // loop. updated_at drives incremental recomputation.
+        try db.exec("""
+        CREATE TABLE IF NOT EXISTS doc_mean_vectors(
+            doc_id TEXT, model TEXT, dim INT, vec BLOB, updated_at INT,
+            PRIMARY KEY(doc_id, model));
+        CREATE INDEX IF NOT EXISTS idx_mean_model_updated ON doc_mean_vectors(model, updated_at);
+        """)
     }
 
     /// ALTER TABLE … ADD COLUMN guarded by PRAGMA table_info (idempotent).
@@ -153,6 +165,8 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
             try db.stmt("""
             DELETE FROM vectors WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id=?)
             """).bind(1, id).run()
+            // §2: the mean row goes with the document's vectors.
+            try db.stmt("DELETE FROM doc_mean_vectors WHERE doc_id=?").bind(1, id).run()
             try db.stmt("DELETE FROM tags WHERE doc_id=?").bind(1, id).run()
             try db.stmt("DELETE FROM links WHERE src=? OR dst=?").bind(1, id).bind(2, id).run()
         }
@@ -310,6 +324,9 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
             for cid in oldIds {
                 try db.stmt("DELETE FROM vectors WHERE chunk_id=?").bind(1, cid).run()
             }
+            // §2: a re-index wipes the vectors — the mean row is stale until
+            // IndexerService refreshes it after the embed section.
+            try db.stmt("DELETE FROM doc_mean_vectors WHERE doc_id=?").bind(1, docId).run()
             for (i, text) in texts.enumerated() {
                 try db.stmt("INSERT INTO chunks(doc_id,ordinal,text,dim) VALUES(?,?,?,?)")
                     .bind(1, docId).bind(2, i).bind(3, text).bind(4, 0).run()
@@ -523,9 +540,117 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
     func clearForRebuild() throws {
         try db.transaction { db in
             for t in ["documents", "chunks", "chunks_fts", "vectors", "tags",
-                      "categories", "links", "corrections"] {
+                      "categories", "links", "corrections", "doc_mean_vectors"] {
                 try db.exec("DELETE FROM \(t)")
             }
         }
+    }
+
+    // MARK: document mean-vector cache (step 2f fix §2)
+
+    /// Aggregate a document's chunk vectors for `model` into one mean row
+    /// (upsert), or drop the row when the document has no vectors. One short
+    /// critical section per document — IndexerService calls this right after
+    /// its vector-write section; the legacy backfill calls it per missing doc.
+    func refreshMeanVector(docId: String, model: String) throws {
+        try db.critical {
+            var sums: [Float]?
+            var n = 0
+            try db.stmt("""
+                SELECT v.vec FROM vectors v JOIN chunks c ON c.id = v.chunk_id
+                WHERE c.doc_id=? AND v.model=?
+                """).bind(1, docId).bind(2, model).each { row in
+                    guard let blob = row.data(0) else { return }
+                    let vec = EmbeddingCache.decode(blob, dim: blob.count / 4)
+                    if sums == nil { sums = [Float](repeating: 0, count: vec.count) }
+                    for (i, x) in vec.enumerated() where i < sums!.count { sums![i] += x }
+                    n += 1
+                }
+            guard let s = sums, n > 0 else {
+                try db.stmt("DELETE FROM doc_mean_vectors WHERE doc_id=? AND model=?")
+                    .bind(1, docId).bind(2, model).run()
+                return
+            }
+            let mean = s.map { $0 / Float(n) }
+            try db.stmt("""
+                INSERT OR REPLACE INTO doc_mean_vectors(doc_id,model,dim,vec,updated_at)
+                VALUES(?,?,?,?,?)
+                """).bind(1, docId).bind(2, model).bind(3, mean.count)
+                .bind(4, EmbeddingCache.encode(mean))
+                .bind(5, Int(Date().timeIntervalSince1970)).run()
+        }
+    }
+
+    /// Mean rows for `model`, paginated by doc_id — batched short critical
+    /// sections, so a 10k-row load never holds the DB lock for seconds.
+    func meanRowsPage(model: String, afterId: String, limit: Int)
+        -> [(docId: String, vec: Data, updatedAt: Int)] {
+        var out: [(docId: String, vec: Data, updatedAt: Int)] = []
+        _ = try? db.stmt("""
+            SELECT doc_id, vec, updated_at FROM doc_mean_vectors
+            WHERE model=? AND doc_id > ? ORDER BY doc_id LIMIT ?
+            """).bind(1, model).bind(2, afterId).bind(3, limit).each { row in
+                guard let blob = row.data(1) else { return }
+                out.append((row.string(0) ?? "", blob, row.int(2)))
+            }
+        return out
+    }
+
+    /// doc_ids whose mean row for `model` changed since `since` (updated_at
+    /// watermark) — the incremental duplicate rebuild input.
+    func changedMeanRowIds(model: String, since: Int) -> [String] {
+        var out: [String] = []
+        _ = try? db.stmt("""
+            SELECT doc_id FROM doc_mean_vectors
+            WHERE model=? AND updated_at > ? ORDER BY doc_id
+            """).bind(1, model).bind(2, since).each { out.append($0.string(0) ?? "") }
+        return out
+    }
+
+    /// Highest updated_at across the model's mean rows — the cheap staleness
+    /// probe behind the sidebar duplicates count.
+    func meanWatermark(model: String) -> Int {
+        var w = 0
+        _ = try? db.stmt("SELECT COALESCE(MAX(updated_at),0) FROM doc_mean_vectors WHERE model=?")
+            .bind(1, model).each { w = $0.int(0) }
+        return w
+    }
+
+    /// Active documents that HAVE a mean row for `model` (zone-excluded like
+    /// CleanupService.activeDocs). Paired with meanWatermark as the second
+    /// staleness probe: archive / trash / merge / restore change this count
+    /// without necessarily bumping any updated_at.
+    func activeMeanRowCount(model: String, root: URL?) -> Int {
+        let (zoneSQL, zoneVals) = IndexStore.zoneExclusion(column: "path", root: root)
+        var n = 0
+        _ = try? db.stmt("""
+            SELECT COUNT(*) FROM documents d
+            JOIN doc_mean_vectors m ON m.doc_id = d.id AND m.model = ?
+            WHERE d.status='indexed' AND \(zoneSQL)
+            """).bind(1, model).bindAll(zoneVals, from: 2).each { n = $0.int(0) }
+        return n
+    }
+
+    /// Documents that have vectors for `model` but no mean row — the legacy
+    /// backfill list (libraries indexed before §2).
+    func meanRowsMissingFor(model: String) -> [String] {
+        var out: [String] = []
+        _ = try? db.stmt("""
+            SELECT DISTINCT c.doc_id FROM chunks c JOIN vectors v ON v.chunk_id = c.id
+            WHERE v.model=? AND c.doc_id NOT IN
+                (SELECT doc_id FROM doc_mean_vectors WHERE model=?)
+            """).bind(1, model).bind(2, model).each { out.append($0.string(0) ?? "") }
+        return out
+    }
+
+    /// Dismissed pairs as normalized "a\0b" keys (dismissPair stores the
+    /// (min,max) order) — the batch filter for suggestDuplicates output.
+    func dismissedSet() -> Set<String> {
+        var out = Set<String>()
+        _ = try? db.stmt("SELECT a, b FROM dismissed_pairs").each { row in
+            guard let a = row.string(0), let b = row.string(1) else { return }
+            out.insert(a < b ? a + "\u{0}" + b : b + "\u{0}" + a)
+        }
+        return out
     }
 }

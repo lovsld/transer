@@ -1115,6 +1115,13 @@ if args.contains("kbprof") {
     exit(0)
 }
 
+if args.contains("dupbench") {
+    // Step 2f fix §2 acceptance bench (10k×768 duplicates: full build < 5s,
+    // incremental < 200ms, concurrent-search p95) — run against the RELEASE
+    // build; lives in Sources/NotchDrop/Cleanup/DupBench.swift.
+    exit(DupBench.run(args: args))
+}
+
 if args.contains("calibrate") {
     // Step 2d.6 C: the calibration CLI — Sources/NotchDrop/Gateway/CalibrateCLI.swift.
     exit(CalibrateCLI.run(args: args))

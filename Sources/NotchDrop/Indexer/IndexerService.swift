@@ -263,6 +263,14 @@ final class IndexerService {
                 }
             } catch is CancelledError { return .canceled }
             catch { return .retry("vector write: \(error.localizedDescription)") }
+            // Step 2f fix §2: maintain this doc's mean-vector cache row right
+            // after its vectors land — duplicate detection reads
+            // doc_mean_vectors instead of re-aggregating per document, and
+            // the updated_at watermark drives its incremental recomputes.
+            // A failure here is not fatal: the next full build backfills
+            // missing rows (meanRowsMissingFor).
+            do { try index.refreshMeanVector(docId: docId, model: model) }
+            catch { debugLog("indexer: mean vector refresh failed for \(docId): \(error)") }
             index.embeddingModel = model
         }
 

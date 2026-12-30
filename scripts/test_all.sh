@@ -33,6 +33,10 @@ swift build -c release 2>&1 | grep -E "error|warning" | grep -v "ld: warning" &&
 swift build -c release >/dev/null 2>&1 || FAILS=1
 run .build/release/NotchDrop searchbench
 
+# Step 2f fix §2 acceptance: duplicates at library scale (full build < 5s,
+# incremental +10 docs < 200ms, concurrent-search p95 reported).
+run .build/release/NotchDrop dupbench --dir /tmp/notchdrop-dupbench-lib
+
 # Step 2e fix 4: the KB automation hooks (NOTCH_KB_* / NOTCH_OPEN_KB) are
 # DEBUG-only — a release binary must not contain them.
 echo "== release build: no NOTCH_KB_ hooks"

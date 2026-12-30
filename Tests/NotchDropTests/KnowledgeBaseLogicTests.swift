@@ -333,6 +333,74 @@ final class KnowledgeBaseLogicTests: XCTestCase {
         waitUntil({ model.askResult?.status == .ok }, "second ask lands")
         XCTAssertEqual(chat.started, 2)
     }
+
+    // MARK: step 2f fix §2 — mean-vector cache: full build, keep-both
+    // read-time filter, active-count probe catching same-second additions,
+    // and pair removal when a document is trashed
+
+    func testDuplicateMeanVectorCache() throws {
+        let (model, _, idx) = makeModel("dupcache")
+        let cleanup = model.cleanup
+        idx.embeddingModel = "m1"
+        try idx.db.transaction { db in
+            // a and b: identical 8-dim vectors → cosine 1.0 ≥ 0.95.
+            try seedDocWithVector(db, id: "dupa", vec: [1, 0, 0, 0, 0, 0, 0, 0])
+            try seedDocWithVector(db, id: "dupb", vec: [1, 0, 0, 0, 0, 0, 0, 0])
+        }
+        try idx.refreshMeanVector(docId: "dupa", model: "m1")
+        try idx.refreshMeanVector(docId: "dupb", model: "m1")
+
+        let pairs1 = cleanup.suggestDuplicates(limit: 50)
+        XCTAssertEqual(pairs1.count, 1)
+        XCTAssertEqual([pairs1[0].docIdA, pairs1[0].docIdB].sorted(), ["dupa", "dupb"])
+
+        // keep-both: the dismissed pair never reappears (read-time filter).
+        cleanup.keepBoth("dupa", "dupb")
+        XCTAssertTrue(cleanup.suggestDuplicates(limit: 50).isEmpty)
+
+        // c: near-duplicate of a (cos ≈ 0.9996); d: orthogonal (never pairs).
+        // Both land AFTER the first build within the same epoch second, so
+        // the watermark alone cannot see them — the active-count probe must.
+        try idx.db.transaction { db in
+            try seedDocWithVector(db, id: "dupc", vec: [1, 0.03, 0, 0, 0, 0, 0, 0])
+            try seedDocWithVector(db, id: "dupd", vec: [0, 1, 0, 0, 0, 0, 0, 0])
+        }
+        try idx.refreshMeanVector(docId: "dupc", model: "m1")
+        try idx.refreshMeanVector(docId: "dupd", model: "m1")
+
+        let pairs2 = cleanup.suggestDuplicates(limit: 50)
+        // dupb carries the SAME vector as dupa — c pairs with both; d stays
+        // orthogonal (no pair), and the dismissed a–b pair stays filtered.
+        XCTAssertEqual(pairs2.count, 2)
+        XCTAssertEqual(Set(pairs2.map { Set([$0.docIdA, $0.docIdB]) }),
+                       [Set(["dupa", "dupc"]), Set(["dupb", "dupc"])])
+
+        // Trash c → its pair disappears on the next incremental pass.
+        try idx.deleteDocument(id: "dupc")
+        XCTAssertTrue(cleanup.suggestDuplicates(limit: 50).isEmpty)
+    }
+
+    /// One indexed document + chunk + FTS row + a single 8-dim vector, for
+    /// the mean-cache tests (refreshMeanVector aggregates from `vectors`).
+    private func seedDocWithVector(_ db: DB, id: String, vec: [Float]) throws {
+        let now = Int(Date().timeIntervalSince1970)
+        try db.stmt("""
+            INSERT INTO documents(id,path,title,source_type,source,created,content_hash,
+                language,category,status,generated,kind,enriched_by,embedding_model,indexed_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """)
+            .bind(1, id).bind(2, "/tmp/\(id).md").bind(3, id.uppercased()).bind(4, "file")
+            .bind(5, "/src/\(id)").bind(6, now).bind(7, "h\(id)").bind(8, "zh").bind(9, "misc")
+            .bind(10, "indexed").bind(11, 0).bind(12, "original")
+            .bind(13, "").bind(14, "m1").bind(15, now).run()
+        try db.stmt("INSERT INTO chunks(doc_id,ordinal,text,dim) VALUES(?,?,?,?)")
+            .bind(1, id).bind(2, 0).bind(3, "内容 \(id)").bind(4, 0).run()
+        let cid = db.lastInsertRowId
+        try db.stmt("INSERT INTO chunks_fts(tokens,doc_id,chunk_id) VALUES(?,?,?)")
+            .bind(1, Tokenizer.ftsValue("内容")).bind(2, id).bind(3, cid).run()
+        try db.stmt("INSERT INTO vectors(chunk_id,model,vec) VALUES(?,?,?)")
+            .bind(1, cid).bind(2, "m1").bind(3, EmbeddingCache.encode(vec)).run()
+    }
 }
 
 /// §1 test stub: chat provider with a configurable delay. Its cancellation
