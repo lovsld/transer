@@ -123,6 +123,13 @@ final class KnowledgeBaseModel {
     private var askGen = 0
     private let searchQueue = DispatchQueue(label: "io.lovsld.notchdrop.kb.search",
                                             qos: .userInitiated)
+    /// Step 2f fix §1: questions get their OWN queue — ask() used to share
+    /// the serial searchQueue, so one in-flight chat call (up to chatTimeout)
+    /// blocked every search behind it. Serial here: a new ask cancels the
+    /// previous request first (AskService.cancelInFlight + beginAsk seq), so
+    /// the queue never waits out a superseded 130s call.
+    private let askQueue = DispatchQueue(label: "io.lovsld.notchdrop.kb.ask",
+                                         qos: .userInitiated)
     private let bgQueue = DispatchQueue(label: "io.lovsld.notchdrop.kb.bg", qos: .utility)
     private let debouncer: QueryDebouncer
     private var countsInFlight = false
@@ -461,10 +468,16 @@ final class KnowledgeBaseModel {
         askQuestion = question
         askGen &+= 1
         let gen = askGen
+        // Step 2f fix §1: register the new ask FIRST (a queued older ask sees
+        // it was superseded even before issuing its request), then cancel any
+        // in-flight network request — stop the spend, don't just drop the
+        // callback.
+        let seq = askService.beginAsk()
+        askService.cancelInFlight()
         asking = true
-        searchQueue.async { [weak self] in
+        askQueue.async { [weak self] in
             guard let self else { return }
-            let r = self.askService.ask(question)
+            let r = self.askService.ask(question, seq: seq)
             dispatchMain {
                 guard gen == self.askGen else { return }
                 self.asking = false

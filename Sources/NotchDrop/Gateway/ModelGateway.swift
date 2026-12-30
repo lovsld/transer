@@ -12,10 +12,71 @@ protocol ModelProvider: AnyObject {
     /// Chat completion; `messages` are [role: String, content: Any] dicts.
     func chat(messages: [[String: Any]], maxTokens: Int,
               completion: @escaping (Result<ChatReply, Error>) -> Void)
+    /// Step 2f fix §1: chat that hands back a cancellation token for the
+    /// in-flight request — AskService uses this so a new question CANCELS
+    /// the previous network request (stop the spend) instead of merely
+    /// dropping its callback. This must be a PROTOCOL REQUIREMENT (not just
+    /// an extension method): calls through the `ModelProvider` existential
+    /// dispatch statically to extension defaults, which would silently
+    /// discard every provider's override. The extension below keeps the
+    /// fire-and-forget default for providers that don't override it.
+    func chatCancellable(messages: [[String: Any]], maxTokens: Int,
+                         completion: @escaping (Result<ChatReply, Error>) -> Void) -> CancelToken?
     /// Embeddings for a batch of texts.
     func embed(texts: [String], completion: @escaping (Result<[[Float]], Error>) -> Void)
     /// Cheap liveness check for the settings "测试连接" button.
     func testConnection(completion: @escaping (Result<String, Error>) -> Void)
+}
+
+/// Minimal cancellation token for in-flight provider requests. Foundation
+/// on this deployment target (macOS 14) does not expose `Cancellable`, so
+/// the codebase owns the one-method protocol; URLSessionTask conforms
+/// retroactively (it already has `cancel()`).
+protocol CancelToken: AnyObject {
+    func cancel()
+}
+
+extension URLSessionTask: CancelToken {}
+
+extension ModelProvider {
+    /// Default: fire-and-forget — routes through chat() and hands back no
+    /// token, so existing stubs and simple providers keep their current
+    /// shape. Providers that can cancel (OpenAICompatibleProvider, test
+    /// stubs asserting cancellation) override the protocol requirement.
+    func chatCancellable(messages: [[String: Any]], maxTokens: Int,
+                         completion: @escaping (Result<ChatReply, Error>) -> Void) -> CancelToken? {
+        chat(messages: messages, maxTokens: maxTokens, completion: completion)
+        return nil
+    }
+}
+
+/// Cancellable handle for one request chain. `update` swaps in the task a
+/// 429 retry created, so cancel() always hits the LATEST network request;
+/// once cancelled, later retries are cancelled on arrival instead of
+/// spending again.
+final class RequestHandle: CancelToken {
+    private let lock = NSLock()
+    private var task: URLSessionTask?
+    private var cancelled = false
+
+    init(_ task: URLSessionTask? = nil) { self.task = task }
+
+    func update(_ new: URLSessionTask?) {
+        lock.lock()
+        let wasCancelled = cancelled
+        if !wasCancelled { task = new }
+        lock.unlock()
+        if wasCancelled { new?.cancel() }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let t = task
+        task = nil
+        lock.unlock()
+        t?.cancel()
+    }
 }
 
 struct ChatReply {
@@ -66,6 +127,7 @@ final class OpenAICompatibleProvider: ModelProvider {
     private var key: String { Keychain.get("\(capability)-key") ?? "" }
 
     private func request(_ path: String, body: [String: Any], retriesLeft: Int = 2,
+                         handle: RequestHandle? = nil,
                          completion: @escaping (Result<Data, Error>) -> Void) {
         guard let url = URL(string: baseURL + path) else {
             completion(.failure(GatewayError.badJSON(baseURL))); return
@@ -75,7 +137,7 @@ final class OpenAICompatibleProvider: ModelProvider {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !key.isEmpty { req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        URLSession.shared.dataTask(with: req) { data, resp, err in
+        let task = URLSession.shared.dataTask(with: req) { data, resp, err in
             if let err { completion(.failure(GatewayError.http(-1, err.localizedDescription))); return }
             let http = resp as? HTTPURLResponse
             let code = http?.statusCode ?? -1
@@ -84,7 +146,8 @@ final class OpenAICompatibleProvider: ModelProvider {
                 if code == 429, retriesLeft > 0 {
                     let wait = min(5, Double(http?.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 1)
                     Thread.sleep(forTimeInterval: max(0.1, wait))
-                    self.request(path, body: body, retriesLeft: retriesLeft - 1, completion: completion)
+                    self.request(path, body: body, retriesLeft: retriesLeft - 1,
+                                 handle: handle, completion: completion)
                     return
                 }
                 completion(.failure(GatewayError.http(
@@ -92,13 +155,22 @@ final class OpenAICompatibleProvider: ModelProvider {
                 return
             }
             completion(.success(data))
-        }.resume()
+        }
+        handle?.update(task)
+        task.resume()
     }
 
     func chat(messages: [[String: Any]], maxTokens: Int,
               completion: @escaping (Result<ChatReply, Error>) -> Void) {
+        _ = chatCancellable(messages: messages, maxTokens: maxTokens, completion: completion)
+    }
+
+    func chatCancellable(messages: [[String: Any]], maxTokens: Int,
+                         completion: @escaping (Result<ChatReply, Error>) -> Void) -> CancelToken? {
+        let handle = RequestHandle()
         request("/chat/completions",
-                body: ["model": model, "messages": messages, "max_tokens": maxTokens]) { r in
+                body: ["model": model, "messages": messages, "max_tokens": maxTokens],
+                handle: handle) { r in
             switch r {
             case .failure(let e): completion(.failure(e))
             case .success(let data):
@@ -115,6 +187,7 @@ final class OpenAICompatibleProvider: ModelProvider {
                 completion(.success(ChatReply(content: content, calls: 1, tokens: tokens)))
             }
         }
+        return handle
     }
 
     func embed(texts: [String], completion: @escaping (Result<[[Float]], Error>) -> Void) {

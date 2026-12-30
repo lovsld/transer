@@ -288,4 +288,134 @@ final class KnowledgeBaseLogicTests: XCTestCase {
         XCTAssertEqual(model.trashItems.first?.docId, "trashed9")
         XCTAssertEqual(model.section, .trash)
     }
+
+    // MARK: step 2f fix §1 — ask never blocks search; a new ask cancels the
+    // previous network request (stop the spend), not just its callback
+
+    func testAskDoesNotBlockSearch() throws {
+        let (model, _, idx) = makeModel("askblock", syncDebouncer: true)
+        try seedDocs(idx, bodies: ["苹果 水果 清单 颜色 知识", "香蕉 颜色 笔记",
+                                   "日语 文法 学习", "旅行 计划 京都", "语法 文档 重点"])
+        let chat = DelayedChatStub(delay: 2.0)
+        model.gateway.setProvider(chat)
+        model.gateway.setProvider(NoEmbedStub())
+        model.ask("苹果 水果 有哪些")
+        waitUntil({ chat.started == 1 }, "chat call started")
+        XCTAssertTrue(model.asking)
+        // Five searches while the ask is in flight: each must land < 300ms —
+        // the search queue is no longer shared with ask.
+        for q in ["苹果", "香蕉", "日语", "旅行", "京都"] {
+            model.results = []
+            model.total = 0
+            let t0 = Date()
+            model.queryChanged(q)
+            waitUntil({ !model.results.isEmpty }, "search \"\(q)\" lands")
+            let ms = Date().timeIntervalSince(t0)
+            XCTAssertLessThan(ms, 0.3,
+                              "search \"\(q)\" took \(Int(ms * 1000))ms while ask in flight")
+            XCTAssertEqual(chat.started, 1, "the ask is still the only chat call")
+        }
+        XCTAssertTrue(model.asking, "ask still in flight (stub delay 2s)")
+    }
+
+    func testNewAskCancelsInFlightChatRequest() throws {
+        let (model, _, idx) = makeModel("askcancel", syncDebouncer: true)
+        try seedDocs(idx, bodies: ["苹果 水果 清单 颜色 知识", "香蕉 颜色 笔记",
+                                   "日语 文法 学习", "旅行 计划 京都"])
+        let chat = DelayedChatStub(delay: 30)
+        model.gateway.setProvider(chat)
+        model.gateway.setProvider(NoEmbedStub())
+        model.ask("苹果 水果")
+        waitUntil({ chat.started == 1 }, "first chat call started")
+        chat.delay = 0.2                        // the second ask completes fast
+        model.ask("水果 清单")                   // supersedes → cancels request #1
+        waitUntil({ chat.cancelled == 1 }, "first request CANCELLED, not just dropped")
+        waitUntil({ model.askResult?.status == .ok }, "second ask lands")
+        XCTAssertEqual(chat.started, 2)
+    }
+}
+
+/// §1 test stub: chat provider with a configurable delay. Its cancellation
+/// token fires the completion with a cancellation error immediately (like
+/// URLSession does) and the delayed success becomes a no-op — so a test can
+/// assert the request was really cancelled, not merely unreferenced.
+private final class DelayedChatStub: ModelProvider {
+    let capability = "chat"
+    var baseURL = "stub"
+    var model = "stub-chat"
+    var isConfigured = true
+    var delay: TimeInterval
+
+    init(delay: TimeInterval = 2.0) { self.delay = delay }
+
+    private let lock = NSLock()
+    private var _started = 0
+    private var _cancelled = 0
+    var started: Int { lock.lock(); defer { lock.unlock() }; return _started }
+    var cancelled: Int { lock.lock(); defer { lock.unlock() }; return _cancelled }
+
+    /// Fires at most once: the delayed success or the cancel, never both.
+    private final class OnceFlag {
+        private let lock = NSLock()
+        private var fired = false
+        func testAndSet() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            let old = fired; fired = true; return old
+        }
+    }
+
+    func chat(messages: [[String: Any]], maxTokens: Int,
+              completion: @escaping (Result<ChatReply, Error>) -> Void) {
+        _ = chatCancellable(messages: messages, maxTokens: maxTokens, completion: completion)
+    }
+
+    func chatCancellable(messages: [[String: Any]], maxTokens: Int,
+                         completion: @escaping (Result<ChatReply, Error>) -> Void) -> CancelToken? {
+        lock.lock(); _started += 1; lock.unlock()
+        let d = delay
+        let once = OnceFlag()
+        DispatchQueue.global().asyncAfter(deadline: .now() + d) {
+            guard !once.testAndSet() else { return }
+            completion(.success(ChatReply(
+                content: "{\"answer\":\"苹果是水果。\",\"citations\":[\"S1\"],\"insufficient\":false}",
+                calls: 1, tokens: 10)))
+        }
+        return ClosureCancelToken {
+            guard !once.testAndSet() else { return }
+            self.lock.lock(); self._cancelled += 1; self.lock.unlock()
+            completion(.failure(URLError(.cancelled)))
+        }
+    }
+
+    func embed(texts: [String], completion: @escaping (Result<[[Float]], Error>) -> Void) {
+        completion(.failure(GatewayError.notConfigured("embedding")))
+    }
+    func testConnection(completion: @escaping (Result<String, Error>) -> Void) {
+        completion(.success("stub"))
+    }
+
+    private final class ClosureCancelToken: CancelToken {
+        let onCancel: () -> Void
+        init(_ onCancel: @escaping () -> Void) { self.onCancel = onCancel }
+        func cancel() { onCancel() }
+    }
+}
+
+/// Deterministic "no embeddings" stub — keeps ask tests FTS-only and
+/// offline regardless of the machine's real settings.
+private final class NoEmbedStub: ModelProvider {
+    let capability = "embedding"
+    var baseURL = "stub"
+    var model = "stub-embed"
+    var isConfigured = false
+    func chat(messages: [[String: Any]], maxTokens: Int,
+              completion: @escaping (Result<ChatReply, Error>) -> Void) {
+        completion(.failure(GatewayError.notConfigured("chat")))
+    }
+    func embed(texts: [String], completion: @escaping (Result<[[Float]], Error>) -> Void) {
+        completion(.failure(GatewayError.notConfigured("embedding")))
+    }
+    func testConnection(completion: @escaping (Result<String, Error>) -> Void) {
+        completion(.success("stub"))
+    }
 }

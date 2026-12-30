@@ -70,9 +70,44 @@ final class AskService {
         self.calibrationStore = calibrationStore
     }
 
+    // MARK: in-flight request tracking (step 2f fix §1)
+    //
+    // A new question must CANCEL the previous chat's network request
+    // (stop the spend), not merely drop its callback. The model calls
+    // beginAsk() before enqueueing, so an ask that is still in retrieval
+    // when a newer one arrives can see it was superseded even though it
+    // never issued a request; cancelInFlight() covers the ask that is
+    // already blocked on its response.
+
+    private let taskLock = NSLock()
+    private var currentTask: CancelToken?
+    private var latestAskSeq = 0
+
+    /// Register a new ask and return its sequence number. Pass it back to
+    /// `ask(_:seq:)`; an ask whose seq is older than the latest at
+    /// assignment time was superseded and cancels its own request.
+    func beginAsk() -> Int {
+        taskLock.lock()
+        latestAskSeq &+= 1
+        let seq = latestAskSeq
+        taskLock.unlock()
+        return seq
+    }
+
+    /// Cancel the in-flight chat request, if one is assigned.
+    func cancelInFlight() {
+        taskLock.lock()
+        let t = currentTask
+        currentTask = nil
+        taskLock.unlock()
+        t?.cancel()
+    }
+
     // MARK: ask
 
-    func ask(_ question: String) -> AskResult {
+    /// `seq` — from `beginAsk()`; nil (direct CLI/test callers) skips the
+    /// supersede check but still registers the request for cancelInFlight().
+    func ask(_ question: String, seq: Int? = nil) -> AskResult {
         let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
         func fail(_ status: Status, _ detail: String, _ extraSnippets: Int = 0) -> AskResult {
             AskResult(status: status, answer: "", citations: [], snippetsUsed: extraSnippets,
@@ -110,16 +145,25 @@ final class AskService {
                                                tokenBudget: Self.tokenBudget,
                                                answerCharCap: Self.answerCharCap)
 
-        // ONE chat call (Box + semaphore, same pattern as IndexerService.enrich).
+        // ONE chat call (Box + semaphore, same pattern as IndexerService.enrich),
+        // issued through chatCancellable so a newer question can cancel it.
         final class Box { var reply: Swift.Result<ChatReply, Error>? }
         let box = Box()
         let sem = DispatchSemaphore(value: 0)
-        gateway.provider("chat").chat(messages: [
+        let task = gateway.provider("chat").chatCancellable(messages: [
             ["role": "system", "content": Self.systemPrompt(answerCharCap: Self.answerCharCap)],
             ["role": "user", "content": prompt],
         ], maxTokens: Self.chatMaxTokens) { r in
             box.reply = r
             sem.signal()
+        }
+        taskLock.lock()
+        let superseded = seq.map { $0 < latestAskSeq } ?? false
+        if !superseded { currentTask = task }
+        taskLock.unlock()
+        if superseded {
+            task?.cancel()
+            return fail(.networkFailure, "已取消——更新的问题取代了本次请求")
         }
         if sem.wait(timeout: .now() + Self.chatTimeout) == .timedOut {
             return fail(.networkFailure, Strings.askNetwork("timeout after \(Int(Self.chatTimeout))s"))
