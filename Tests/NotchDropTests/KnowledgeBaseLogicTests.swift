@@ -1,94 +1,65 @@
 import XCTest
 @testable import NotchDrop
 
-/// Step 2e: UI-logic tests via `swift test` (the spec's new home for
-/// interface-logic tests; the CLI suites stay in test_all.sh and migrate
-/// piece by piece). Covers the testable core of the knowledge-base window:
-/// debounce + stale cancellation, sidebar count aggregation, document
-/// browsing, FTS search, and SafeMarkdown detail rendering.
+/// Step 2f fix (§0): UI-logic tests migrated back from the `kbtest` CLI
+/// subcommand to a real SwiftPM test target — Xcode 27.3 is installed, so
+/// the toolchain ships XCTest and `swift test` works. Cases migrate
+/// incrementally; `kbtest` stays in test_all.sh (running both suites) until
+/// the migration finishes.
+///
+/// The model's main-thread dispatcher is injected synchronously
+/// (KnowledgeBaseModel.dispatchMain) so every assertion runs without a
+/// runloop; background-queue results are polled with `waitUntil`.
 final class KnowledgeBaseLogicTests: XCTestCase {
 
-    // MARK: QueryDebouncer — latest wins, cancelled never fires
+    // MARK: fixtures
 
-    final class FakeClock {
-        var pending: [(() -> Void)] = []
-        func runAll() {
-            let items = pending
-            pending = []
-            items.forEach { $0() }
-        }
-    }
-
-    func testDebouncerLatestWins() {
-        let clock = FakeClock()
-        let d = QueryDebouncer(delay: 0.25) { _, body in clock.pending.append(body) }
-        var fired: [String] = []
-        d.schedule { fired.append("first") }
-        d.schedule { fired.append("second") }
-        XCTAssertEqual(clock.pending.count, 2)
-        clock.runAll()
-        // The first schedule was cancelled by the second → only "second" ran.
-        XCTAssertEqual(fired, ["second"])
-    }
-
-    func testDebouncerCancelPending() {
-        let clock = FakeClock()
-        let d = QueryDebouncer(delay: 0.25) { _, body in clock.pending.append(body) }
-        var fired = 0
-        d.schedule { fired += 1 }
-        d.cancelPending()
-        clock.runAll()
-        XCTAssertEqual(fired, 0)
-    }
-
-    func testDebouncerFiresAfterDelayAlone() {
-        let clock = FakeClock()
-        let d = QueryDebouncer(delay: 0.25) { _, body in clock.pending.append(body) }
-        var fired = 0
-        d.schedule { fired += 1 }
-        XCTAssertEqual(fired, 0)          // not fired synchronously
-        clock.runAll()
-        XCTAssertEqual(fired, 1)          // fired when the window elapsed
-    }
-
-    // MARK: model against a small seeded library
-
-    private func makeModel() -> (KnowledgeBaseModel, LibraryStore, IndexStore) {
-        let root = URL(fileURLWithPath: "/tmp/notchdrop-kbtests-lib")
+    private func makeModel(_ name: String, root: URL? = nil,
+                           syncDebouncer: Bool = false)
+        -> (KnowledgeBaseModel, LibraryStore, IndexStore) {
+        let root = root ?? URL(fileURLWithPath: "/tmp/notchdrop-xctests-\(name)")
         try? FileManager.default.removeItem(at: root)
         let lib = LibraryStore(root: root)
         try! lib.ensureDirs()
         let idx = try! IndexStore(path: lib.indexDir.appendingPathComponent("index.sqlite").path)
+        idx.libraryRoot = lib.root
         let cache = try! EmbeddingCache(
             path: lib.indexDir.appendingPathComponent("embcache.sqlite").path)
         let gw = ModelGateway(usageStore: idx)      // no providers → FTS-only
         let vs = ResidentVectorStore(model: "none", dim: 1)
-        let search = SearchService(index: idx, vectors: vs, gateway: gw)
+        let search = SearchService(index: idx, vectors: vs, gateway: gw, libraryRoot: lib.root)
         let review = ReviewService(store: lib, index: idx)
         let trash = TrashService(store: lib, index: idx)
         let cleanup = CleanupService(store: lib, index: idx, trash: trash)
         let storage = StorageService(store: lib, index: idx, embCache: cache)
+        let debouncer = syncDebouncer
+            ? QueryDebouncer(delay: 0) { _, body in body() }
+            : QueryDebouncer(delay: 0)
         let model = KnowledgeBaseModel(lib: lib, index: idx, search: search, review: review,
                                        cleanup: cleanup, trash: trash, storage: storage,
-                                       debouncer: QueryDebouncer(delay: 0))
+                                       gateway: gw, debouncer: debouncer)
+        model.dispatchMain = { $0() }   // synchronous — no runloop in tests
         return (model, lib, idx)
     }
 
-    private func seedDocs(_ idx: IndexStore, bodies: [String]) throws {
-        let now = Int(Date().timeIntervalSince1970)
+    private func seedDocs(_ idx: IndexStore, bodies: [String],
+                          pathPrefix: String = "/tmp/seedtest",
+                          baseIndexedAt: Int? = nil) throws {
+        let now = baseIndexedAt ?? Int(Date().timeIntervalSince1970)
         try idx.db.transaction { db in
             for (i, body) in bodies.enumerated() {
                 let id = "seedtest\(i)"
+                let at = baseIndexedAt.map { $0 - i } ?? now
                 try db.stmt("""
                     INSERT INTO documents(id,path,title,source_type,source,created,content_hash,
                         language,category,status,generated,kind,enriched_by,embedding_model,indexed_at)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """)
-                    .bind(1, id).bind(2, "/tmp/seedtest\(i).md").bind(3, "Seed\(i)")
+                    .bind(1, id).bind(2, "\(pathPrefix)\(i).md").bind(3, "Seed\(i)")
                     .bind(4, "file").bind(5, "/src/\(i)")
                     .bind(6, now).bind(7, "h\(i)").bind(8, "zh").bind(9, "misc")
                     .bind(10, "indexed").bind(11, 0).bind(12, "original")
-                    .bind(13, "").bind(14, "").bind(15, now).run()
+                    .bind(13, "").bind(14, "").bind(15, at).run()
                 try db.stmt("INSERT INTO chunks(doc_id,ordinal,text,dim) VALUES(?,?,?,?)")
                     .bind(1, id).bind(2, 0).bind(3, body).bind(4, 0).run()
                 let cid = db.lastInsertRowId
@@ -98,20 +69,53 @@ final class KnowledgeBaseLogicTests: XCTestCase {
         }
     }
 
-    /// Polls a condition on the main run loop (model callbacks land on main).
-    private func waitMain(_ cond: @escaping () -> Bool, timeout: TimeInterval = 15) {
-        let exp = expectation(description: "cond")
+    /// Polls a condition (model callbacks land via the injected synchronous
+    /// dispatcher on background queues).
+    private func waitUntil(_ cond: () -> Bool, timeout: TimeInterval = 15,
+                           _ message: String = "") {
         let deadline = Date().addingTimeInterval(timeout)
-        func tick() {
-            if cond() || Date() > deadline { exp.fulfill(); return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { tick() }
-        }
-        tick()
-        wait(for: [exp], timeout: timeout + 5)
+        while !cond() && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+        XCTAssertTrue(cond(), message.isEmpty ? "condition not met within \(timeout)s" : message)
     }
 
+    // MARK: QueryDebouncer — latest wins, cancelled never fires
+
+    func testDebouncerLatestWins() {
+        var pending: [(() -> Void)] = []
+        let d = QueryDebouncer(delay: 0.25) { _, body in pending.append(body) }
+        var fired: [String] = []
+        d.schedule { fired.append("first") }
+        d.schedule { fired.append("second") }
+        XCTAssertEqual(pending.count, 2)
+        pending.forEach { $0() }; pending = []
+        // The first schedule was cancelled by the second → only "second" ran.
+        XCTAssertEqual(fired, ["second"])
+    }
+
+    func testDebouncerCancelPending() {
+        var pending: [(() -> Void)] = []
+        let d = QueryDebouncer(delay: 0.25) { _, body in pending.append(body) }
+        var fired = 0
+        d.schedule { fired += 1 }
+        d.cancelPending()
+        pending.forEach { $0() }
+        XCTAssertEqual(fired, 0)
+    }
+
+    func testDebouncerFiresAfterDelayAlone() {
+        var pending: [(() -> Void)] = []
+        let d = QueryDebouncer(delay: 0.25) { _, body in pending.append(body) }
+        var fired = 0
+        d.schedule { fired += 1 }
+        XCTAssertEqual(fired, 0)          // not fired synchronously
+        pending.forEach { $0() }
+        XCTAssertEqual(fired, 1)          // fired when the window elapsed
+    }
+
+    // MARK: sidebar counts
+
     func testSidebarCounts() throws {
-        let (model, lib, idx) = makeModel()
+        let (model, lib, idx) = makeModel("counts")
         try seedDocs(idx, bodies: ["苹果 香蕉 水果", "日语 文法 学习", "旅行 计划 京都"])
         // One failed job + one trashed file.
         try idx.db.stmt("""
@@ -126,40 +130,88 @@ final class KnowledgeBaseLogicTests: XCTestCase {
                                  options: [.atomic])
 
         model.refreshCounts(force: true)
-        waitMain({ model.counts.docs == 3 && model.counts.failedJobs == 1
-                   && model.counts.trash == 1 })
+        waitUntil({ model.counts.docs == 3 && model.counts.failedJobs == 1
+                    && model.counts.trash == 1 },
+                  "docs=3 failedJobs=1 trash=1")
         XCTAssertEqual(model.counts.docs, 3)
         XCTAssertEqual(model.counts.failedJobs, 1)
         XCTAssertEqual(model.counts.trash, 1)
         XCTAssertEqual(model.counts.duplicates, 0)   // no vectors → no duplicate pairs
     }
 
+    // MARK: browse
+
     func testBrowseListsAllDocs() throws {
-        let (model, _, idx) = makeModel()
+        let (model, _, idx) = makeModel("browse")
         try seedDocs(idx, bodies: ["苹果 香蕉 水果", "日语 文法 学习", "旅行 计划 京都"])
         model.queryChanged("")
-        waitMain({ model.browseDocs.count == 3 })
+        waitUntil({ model.browseDocs.count == 3 }, "3 docs listed")
         XCTAssertEqual(model.browseTotal, 3)
         XCTAssertEqual(Set(model.browseDocs.map(\.id)),
                        ["seedtest0", "seedtest1", "seedtest2"])
     }
 
+    /// Step 2e fix 1 — browse pagination appends, no duplicates, stable order.
+    func testBrowsePaginationAppends() throws {
+        let (model, _, idx) = makeModel("page120")
+        try seedDocs(idx, bodies: Array(repeating: "苹果 香蕉 水果", count: 120),
+                     baseIndexedAt: 2_000_000_000)
+        model.queryChanged("")
+        waitUntil({ model.browseDocs.count == 50 }, "first page 50")
+        XCTAssertEqual(model.browseTotal, 120)
+        let firstPage = model.browseDocs.map(\.id)
+        model.loadBrowseMore()
+        waitUntil({ model.browseDocs.count == 100 }, "page 2 appends to 100")
+        XCTAssertEqual(model.browseDocs.count, 100)
+        model.loadBrowseMore()
+        waitUntil({ model.browseDocs.count == 120 }, "page 3 completes")
+        XCTAssertEqual(Set(model.browseDocs.map(\.id)).count, 120)
+        XCTAssertEqual(Array(model.browseDocs.prefix(50).map(\.id)), firstPage)
+        XCTAssertFalse(model.hasMoreBrowse)
+    }
+
+    // MARK: search
+
     func testSearchFTS() throws {
-        let (model, _, idx) = makeModel()
+        let (model, _, idx) = makeModel("search", syncDebouncer: true)
         try seedDocs(idx, bodies: ["苹果 香蕉 水果", "日语 文法 学习", "旅行 计划 京都"])
         model.queryChanged("苹果")
-        waitMain({ !model.results.isEmpty })
+        waitUntil({ !model.results.isEmpty }, "FTS hit lands")
         XCTAssertEqual(model.results.first?.docId, "seedtest0")
         XCTAssertEqual(model.total, 1)
         XCTAssertFalse(model.hasMore)
     }
 
+    /// Step 2e fix 3 — searching resets on clear; last input wins.
+    func testSearchingResetOnClear() throws {
+        let (model, _, idx) = makeModel("searching", syncDebouncer: true)
+        try seedDocs(idx, bodies: ["苹果 香蕉 水果"])
+        model.queryChanged("苹果")
+        XCTAssertTrue(model.searching, "searching true while in flight")
+        model.queryChanged("")
+        XCTAssertFalse(model.searching, "cleared branch resets searching")
+        waitUntil({ model.browseDocs.count == 1 }, "browse list shown after clear")
+        XCTAssertTrue(model.results.isEmpty)
+    }
+
+    func testRapidInputLastGenerationWins() throws {
+        let (model, _, idx) = makeModel("rapid", syncDebouncer: true)
+        try seedDocs(idx, bodies: ["苹果 香蕉 水果", "日语 文法 学习", "旅行 计划 京都"])
+        for q in ["一", "二", "三", "四", "五", "六", "七", "八", "九", "京都"] {
+            model.queryChanged(q)
+        }
+        waitUntil({ !model.results.isEmpty }, "last query lands")
+        XCTAssertEqual(model.results.map(\.docId), ["seedtest2"])
+        XCTAssertEqual(model.total, 1)
+    }
+
+    // MARK: detail
+
     func testDetailRendersMarkdown() throws {
-        let (model, _, idx) = makeModel()
-        // seedtest0 with a real file + markdown body (heading/list/paragraph).
+        let (model, _, idx) = makeModel("detail")
         let body = "# 标题\n\n正文内容 苹果 香蕉\n\n- 项目一\n- 项目二\n"
         try seedDocs(idx, bodies: [body])
-        let file = URL(fileURLWithPath: "/tmp/seedtest0.md")
+        let file = URL(fileURLWithPath: "/tmp/notchdrop-xctests-detail-seedtest0.md")
         var fm = Frontmatter()
         fm.set("id", "seedtest0"); fm.set("title", "Seed0")
         fm.body = Data(body.utf8)
@@ -168,7 +220,7 @@ final class KnowledgeBaseLogicTests: XCTestCase {
             .bind(1, file.path).run()
 
         model.selectDoc("seedtest0")
-        waitMain({ !model.detailBlocks.isEmpty })
+        waitUntil({ !model.detailBlocks.isEmpty }, "detail blocks render")
         XCTAssertEqual(model.detailTitle, "Seed0")
         let kinds = model.detailBlocks.map { block -> String in
             switch block.kind {
@@ -181,5 +233,59 @@ final class KnowledgeBaseLogicTests: XCTestCase {
             }
         }
         XCTAssertEqual(kinds, ["h1", "p", "li", "li"])
+    }
+
+    /// Step 2e fix 2 — selectDoc race: a slow older selection never wins.
+    func testSelectDocRace() throws {
+        let (model, _, _) = makeModel("race")
+        model.docLoader = { id in
+            if id == "slow" {
+                Thread.sleep(forTimeInterval: 0.4)
+                return ("", "SlowTitle", "slow body")
+            }
+            return ("", "FastTitle", "fast body")
+        }
+        model.selectDoc("slow")
+        model.selectDoc("fast")
+        waitUntil({ model.detailTitle == "FastTitle" }, "fast wins")
+        Thread.sleep(forTimeInterval: 0.6)   // let the slow read land
+        XCTAssertEqual(model.detailTitle, "FastTitle")
+        XCTAssertEqual(model.detailBlocks.map(\.text), ["fast body"])
+    }
+
+    // MARK: library root edge cases
+
+    /// Step 2e fix 6 — library root itself under archive/ still works.
+    func testArchiveNamedRoot() throws {
+        let root = URL(fileURLWithPath: "/tmp/notchdrop-xctests-archroot/archive/Library")
+        let (model, _, idx) = makeModel("archroot", root: root, syncDebouncer: true)
+        try seedDocs(idx, bodies: ["苹果 香蕉 水果", "日语 文法 学习"],
+                     pathPrefix: root.appendingPathComponent("library/2026/12").path)
+        model.queryChanged("")
+        waitUntil({ model.browseDocs.count == 2 }, "browse sees docs")
+        XCTAssertEqual(model.browseTotal, 2)
+        model.queryChanged("苹果")
+        waitUntil({ !model.results.isEmpty }, "search sees docs")
+        XCTAssertEqual(model.results.first?.docId, "seedtest0")
+    }
+
+    // MARK: step 2f — section loads go through services
+
+    func testSectionLoads() throws {
+        let (model, lib, idx) = makeModel("sections")
+        try seedDocs(idx, bodies: ["苹果 香蕉 水果"])
+        try FileManager.default.createDirectory(at: lib.trash, withIntermediateDirectories: true)
+        var fm = Frontmatter()
+        fm.set("id", "trashed9"); fm.set("title", "T9")
+        fm.body = Data("x".utf8)
+        try fm.serialize().write(to: lib.trash.appendingPathComponent("t9.md"),
+                                 options: [.atomic])
+        model.loadSection(.review)
+        waitUntil({ !model.reviewItems.isEmpty }, "review queue loads")
+        XCTAssertEqual(model.reviewItems.first?.docId, "seedtest0")
+        model.loadSection(.trash)
+        waitUntil({ model.trashItems.count == 1 }, "trash list loads")
+        XCTAssertEqual(model.trashItems.first?.docId, "trashed9")
+        XCTAssertEqual(model.section, .trash)
     }
 }

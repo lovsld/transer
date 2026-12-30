@@ -1,20 +1,22 @@
 #!/bin/bash
 # One command for the whole test suite: engine (Python unittest) + Swift
-# side (CLI test subcommands) + frontmatter cross-check (PyYAML).
-# Any failure → non-zero exit. (swift test has no test target yet; the
-# CLI subcommands are the test suite until they migrate.)
+# side (swift test + CLI test subcommands) + frontmatter cross-check (PyYAML).
+# Any failure → non-zero exit. (UI-logic cases are migrating from the kbtest
+# CLI subcommand back to Tests/NotchDropTests; both run until that's done.)
 set -u
 cd "$(dirname "$0")/.."
 FAILS=0
-
-echo "== swift build"
-swift build 2>&1 | grep -E "error|warning" | grep -v "ld: warning" && FAILS=1
-swift build >/dev/null 2>&1 || FAILS=1
 
 run() {
   echo "== $*"
   "$@" || { echo "   ^^ FAILED"; FAILS=1; }
 }
+
+echo "== swift build"
+swift build 2>&1 | grep -E "error|warning" | grep -v "ld: warning" && FAILS=1
+swift build >/dev/null 2>&1 || FAILS=1
+
+run swift test
 
 run ./scripts/test_engine.sh
 for t in libtest indextest vectortest pipelinetest rebuildtest fix4test searchtest asktest reviewtest cleanuptest concurrencytest calibrationtest supervisortest kbtest; do
