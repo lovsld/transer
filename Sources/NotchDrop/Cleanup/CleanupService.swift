@@ -117,16 +117,18 @@ final class CleanupService {
         let cutoff = Int(now().addingTimeInterval(-Double(coldDays) * 86400)
             .timeIntervalSince1970)
         var out: [ColdDoc] = []
+        let (zoneSQL, zoneVals) = IndexStore.zoneExclusion(column: "path", root: store.root)
         _ = try? index.db.stmt("""
         SELECT id, title, COALESCE(last_opened, indexed_at), COALESCE(hit_count, 0)
         FROM documents
         WHERE status='indexed'
-          AND path NOT LIKE '%/trash/%' AND path NOT LIKE '%/archive/%'
+          AND \(zoneSQL)
           AND COALESCE(hit_count, 0) = 0
           AND COALESCE(last_opened, indexed_at) < ?
         ORDER BY COALESCE(last_opened, indexed_at) ASC
         LIMIT ?
-        """).bind(1, cutoff).bind(2, limit).each { row in
+        """).bindAll(zoneVals).bind(1 + zoneVals.count, cutoff)
+            .bind(2 + zoneVals.count, limit).each { row in
             let epoch = row.int(2)
             out.append(ColdDoc(docId: row.string(0) ?? "", title: row.string(1) ?? "",
                                lastActivity: epoch > 0 ? Date(timeIntervalSince1970: Double(epoch)) : nil,
@@ -143,7 +145,7 @@ final class CleanupService {
     @discardableResult
     func archive(docId: String) -> Bool {
         guard let path = dbPath(docId),
-              !path.contains("/archive/"),
+              !IndexStore.pathInZone(path, root: store.root, zone: "archive"),
               FileManager.default.fileExists(atPath: path) else { return false }
         let url = URL(fileURLWithPath: path)
         let dest = store.archiveDir.appendingPathComponent(url.lastPathComponent)
@@ -166,12 +168,12 @@ final class CleanupService {
     /// Active documents (indexed, outside trash/ and archive/).
     private func activeDocs() -> [(String, String)] {
         var out: [(String, String)] = []
+        let (zoneSQL, zoneVals) = IndexStore.zoneExclusion(column: "path", root: store.root)
         _ = try? index.db.stmt("""
         SELECT id, title FROM documents
-        WHERE status='indexed'
-          AND path NOT LIKE '%/trash/%' AND path NOT LIKE '%/archive/%'
+        WHERE status='indexed' AND \(zoneSQL)
         ORDER BY id
-        """).each { out.append(($0.string(0) ?? "", $0.string(1) ?? "")) }
+        """).bindAll(zoneVals).each { out.append(($0.string(0) ?? "", $0.string(1) ?? "")) }
         return out
     }
 

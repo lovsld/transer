@@ -5,12 +5,13 @@ let package = Package(
     name: "NotchDrop",
     platforms: [.macOS(.v14)],
     targets: [
-        .executableTarget(name: "NotchDrop", path: "Sources/NotchDrop"),
-        // Step 2e: UI-logic tests via `swift test` (XCTest). The executable
-        // module is importable (SwiftPM ≥5.5); main.swift's top-level code
-        // does not run under tests. Existing CLI subcommand suites stay in
-        // test_all.sh and migrate to here piece by piece (spec: 不要一次性迁移).
-        .testTarget(name: "NotchDropTests", dependencies: ["NotchDrop"],
-                    path: "Tests/NotchDropTests")
+        .executableTarget(name: "NotchDrop", path: "Sources/NotchDrop")
+        // Step 2e: UI-logic tests live as the `kbtest` CLI subcommand
+        // (Sources/NotchDrop/KnowledgeBase/KnowledgeBaseTests.swift) and run
+        // from scripts/test_all.sh — this toolchain (CommandLineTools, no
+        // Xcode) ships no XCTest.framework and never passes the
+        // swift-testing macro plugin to test-target jobs, so `swift test`
+        // cannot compile a test target here. The CLI-suite tradition
+        // (searchtest/asktest/…) continues until a toolchain fix lands.
     ]
 )

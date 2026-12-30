@@ -8,8 +8,27 @@ import Observation
 /// (QueryDebouncer), stale queries cancelled at TWO layers — pending
 /// schedules are replaced, and in-flight results carry a generation token
 /// that is dropped on arrival if a newer query has started.
+///
+/// Step 2e fixes: browse pagination APPENDS (page > 0) with its own
+/// generation check; `selectDoc` re-checks selection identity before
+/// assigning (a slow read of an older selection can never overwrite a
+/// newer one); `searching` is reset by the clear-query branch and by the
+/// newest generation's callback — a dropped stale callback never leaves it
+/// true; detail bodies over `detailBodyCap` render truncated with an
+/// explicit "显示全部"; all SQL lives in IndexStore/services, never here.
+///
+/// Step 2f: sections (提问/待整理/疑似重复/处理失败/回收站/存储) load through
+/// services with generation checks; destructive actions confirm in the view
+/// and go through the services (trash/restore/merge — undoable).
 @Observable
 final class KnowledgeBaseModel {
+    // MARK: sections (step 2f)
+
+    enum Section: String, CaseIterable {
+        case browse, ask, review, duplicates, failed, trash, storage
+    }
+    var section: Section = .browse
+
     // MARK: services
 
     let lib: LibraryStore
@@ -19,6 +38,7 @@ final class KnowledgeBaseModel {
     let cleanup: CleanupService
     let trash: TrashService
     let storage: StorageService
+    let gateway: ModelGateway
 
     // MARK: search state
 
@@ -41,6 +61,44 @@ final class KnowledgeBaseModel {
     var detailTitle = ""
     var detailBlocks: [SafeMarkdown.Block] = []
     var detailPath = ""
+    /// True when the body exceeded `detailBodyCap` and only a prefix is
+    /// rendered — "显示全部" clears it (step 2e fix 7).
+    var detailTruncated = false
+    /// Snippet text a citation chip asked to scroll to (step 2f: 引用芯片).
+    var detailScrollTarget: String?
+    /// Bodies over this byte count render truncated first (step 2e fix 7).
+    static let detailBodyCap = 200_000
+
+    /// Injectable document loader (step 2e test: controlled read delays for
+    /// the selection-race test). nil → the real path/index/file read.
+    var docLoader: ((String) -> (path: String, title: String, body: String)?)?
+
+    /// Injectable main-thread dispatcher (test seam: swift-testing has no
+    /// XCTest expectations/runloop here, so tests install a synchronous
+    /// dispatcher and poll instead). Production: DispatchQueue.main.async.
+    var dispatchMain: (@escaping () -> Void) -> Void = { body in
+        DispatchQueue.main.async(execute: body)
+    }
+
+    // MARK: step 2f section state
+
+    // 提问
+    var askQuestion = ""
+    var askResult: AskService.AskResult?
+    var asking = false
+    // 待整理
+    var reviewItems: [ReviewService.QueueItem] = []
+    // 疑似重复
+    var dupPairs: [CleanupService.DuplicatePair] = []
+    // 处理失败
+    var failedJobs: [IndexStore.FailedJob] = []
+    // 回收站
+    var trashItems: [TrashService.TrashedItem] = []
+    // 存储
+    var storageStats: StorageStats?
+    /// Status line for the settings calibration entry (未标定 / 已标定 …).
+    var calibrationCalibrated = false
+    var calibrationAt: String?
 
     // MARK: sidebar counts
 
@@ -59,6 +117,10 @@ final class KnowledgeBaseModel {
     // MARK: internals
 
     private var generation = 0
+    /// Generation for section-list loads (step 2f): every loadSection bumps
+    /// it; a callback whose generation is stale is dropped.
+    private var listGen = 0
+    private var askGen = 0
     private let searchQueue = DispatchQueue(label: "io.lovsld.notchdrop.kb.search",
                                             qos: .userInitiated)
     private let bgQueue = DispatchQueue(label: "io.lovsld.notchdrop.kb.bg", qos: .utility)
@@ -68,7 +130,8 @@ final class KnowledgeBaseModel {
 
     init(lib: LibraryStore, index: IndexStore, search: SearchService,
          review: ReviewService, cleanup: CleanupService, trash: TrashService,
-         storage: StorageService, debouncer: QueryDebouncer = QueryDebouncer()) {
+         storage: StorageService, gateway: ModelGateway,
+         debouncer: QueryDebouncer = QueryDebouncer()) {
         self.lib = lib
         self.index = index
         self.search = search
@@ -76,7 +139,9 @@ final class KnowledgeBaseModel {
         self.cleanup = cleanup
         self.trash = trash
         self.storage = storage
+        self.gateway = gateway
         self.debouncer = debouncer
+        self.askService = AskService(index: index, search: search, gateway: gateway)
     }
 
     // MARK: search (debounce + generation cancellation)
@@ -90,6 +155,10 @@ final class KnowledgeBaseModel {
             results = []
             total = 0
             loadedPages = 0
+            // Step 2e fix 3: an in-flight search whose generation this
+            // replaces is dropped on arrival — it must not leave `searching`
+            // stuck true. The newest request owns the flag from here.
+            searching = false
             loadBrowsePage(0)
             return
         }
@@ -103,7 +172,7 @@ final class KnowledgeBaseModel {
         searchQueue.async { [weak self] in
             guard let self else { return }
             let r = self.search.search(query: q, limit: KnowledgeBaseModel.pageSize, offset: 0)
-            DispatchQueue.main.async {
+            dispatchMain {
                 guard gen == self.generation else { return }   // stale → drop
                 self.searching = false
                 self.results = r.hits
@@ -122,7 +191,7 @@ final class KnowledgeBaseModel {
         searchQueue.async { [weak self] in
             guard let self else { return }
             let r = self.search.search(query: q, limit: KnowledgeBaseModel.pageSize, offset: offset)
-            DispatchQueue.main.async {
+            dispatchMain {
                 guard gen == self.generation else { return }
                 self.results.append(contentsOf: r.hits)
                 self.loadedPages += 1
@@ -134,24 +203,24 @@ final class KnowledgeBaseModel {
 
     // MARK: browse (empty query)
 
+    /// Loads one browse page. page 0 replaces; page > 0 APPENDS (step 2e
+    /// fix 1). The generation is the search generation — a new query (or a
+    /// cleared query) invalidates in-flight browse loads.
     func loadBrowsePage(_ page: Int) {
         let off = page * KnowledgeBaseModel.pageSize
+        let gen = generation
         bgQueue.async { [weak self] in
             guard let self else { return }
-            var docs: [(String, String)] = []
-            var tot = 0
-            let zone = "d.path NOT LIKE '%/trash/%' AND d.path NOT LIKE '%/archive/%'"
-            _ = try? self.index.db.stmt("""
-            SELECT COUNT(*) FROM documents d WHERE \(zone)
-            """).each { tot = $0.int(0) }
-            _ = try? self.index.db.stmt("""
-            SELECT d.id, d.title FROM documents d WHERE \(zone)
-            ORDER BY d.indexed_at DESC LIMIT ? OFFSET ?
-            """).bind(1, KnowledgeBaseModel.pageSize).bind(2, off)
-                .each { docs.append(($0.string(0) ?? "", $0.string(1) ?? "")) }
-            DispatchQueue.main.async {
-                self.browseDocs = docs
-                self.browseTotal = tot
+            let docs = self.index.browseDocuments(offset: off, limit: KnowledgeBaseModel.pageSize)
+            let tot = page == 0 ? self.index.browseCount() : -1
+            dispatchMain {
+                guard gen == self.generation else { return }   // stale → drop
+                if page == 0 {
+                    self.browseDocs = docs
+                    self.browseTotal = tot
+                } else {
+                    self.browseDocs.append(contentsOf: docs)
+                }
                 self.browseLoaded = page + 1
             }
         }
@@ -170,30 +239,258 @@ final class KnowledgeBaseModel {
 
     func selectDoc(_ id: String) {
         selectedDocId = id
+        detailScrollTarget = nil
+        let loader = docLoader
         bgQueue.async { [weak self] in
             guard let self else { return }
             var path = ""
             var title = ""
-            _ = try? self.index.db.stmt("SELECT path, title FROM documents WHERE id=?")
-                .bind(1, id).each { path = $0.string(0) ?? ""; title = $0.string(1) ?? "" }
-            guard !path.isEmpty,
-                  let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-                  let fm = Frontmatter.parse(data) else {
-                DispatchQueue.main.async {
-                    self.detailTitle = title
-                    self.detailBlocks = []
-                    self.detailPath = path
+            var body = ""
+            if let loader {
+                if let d = loader(id) { path = d.path; title = d.title; body = d.body }
+            } else {
+                path = self.index.documentPath(id) ?? ""
+                title = self.index.documentTitle(id) ?? ""
+                if !path.isEmpty,
+                   let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                   let fm = Frontmatter.parse(data) {
+                    title = fm.string("title") ?? title
+                    body = String(data: fm.body, encoding: .utf8) ?? ""
                 }
-                return
             }
-            let body = String(data: fm.body, encoding: .utf8) ?? ""
-            let blocks = SafeMarkdown.blocks(body)
-            DispatchQueue.main.async {
-                self.detailTitle = fm.string("title") ?? title
-                self.detailBlocks = blocks
-                self.detailPath = path
+            // Step 2e fix 2: the selection may have moved on while this read
+            // was in flight — a stale read must never overwrite the newer
+            // document's detail.
+            guard self.selectedDocId == id else { return }
+            self.applyDetail(id: id, path: path, title: title, body: body)
+        }
+    }
+
+    private func applyDetail(id: String, path: String, title: String, body: String) {
+        // Step 2e fix 7: huge bodies render a prefix first; "显示全部"
+        // re-renders the whole thing on demand.
+        if body.utf8.count > KnowledgeBaseModel.detailBodyCap {
+            detailTitle = title
+            detailPath = path
+            detailTruncated = true
+            detailFullBody = body
+            detailBlocks = SafeMarkdown.blocks(String(body.prefix(KnowledgeBaseModel.detailBodyCap)))
+        } else {
+            detailTitle = title
+            detailPath = path
+            detailTruncated = false
+            detailFullBody = ""
+            detailBlocks = SafeMarkdown.blocks(body)
+        }
+    }
+
+    private var detailFullBody = ""
+
+    /// "显示全部" (step 2e fix 7): render the whole truncated body.
+    func showAllDetail() {
+        guard detailTruncated else { return }
+        detailTruncated = false
+        detailBlocks = SafeMarkdown.blocks(detailFullBody)
+        detailFullBody = ""
+    }
+
+    // MARK: step 2f — sections
+
+    /// Switch section + load its list (services only, generation-checked).
+    func loadSection(_ s: Section) {
+        section = s
+        listGen &+= 1
+        let gen = listGen
+        switch s {
+        case .browse:
+            loadBrowsePage(0)
+        case .ask:
+            break
+        case .review:
+            bgQueue.async { [weak self] in
+                guard let self else { return }
+                let items = self.review.reviewQueue()
+                dispatchMain {
+                    guard gen == self.listGen else { return }
+                    self.reviewItems = items
+                }
+            }
+        case .duplicates:
+            bgQueue.async { [weak self] in
+                guard let self else { return }
+                let pairs = self.cleanup.suggestDuplicates(limit: 50)
+                dispatchMain {
+                    guard gen == self.listGen else { return }
+                    self.dupPairs = pairs
+                }
+            }
+        case .failed:
+            bgQueue.async { [weak self] in
+                guard let self else { return }
+                let jobs = self.index.failedJobs()
+                dispatchMain {
+                    guard gen == self.listGen else { return }
+                    self.failedJobs = jobs
+                }
+            }
+        case .trash:
+            bgQueue.async { [weak self] in
+                guard let self else { return }
+                let items = self.trash.trashList()
+                dispatchMain {
+                    guard gen == self.listGen else { return }
+                    self.trashItems = items
+                }
+            }
+        case .storage:
+            bgQueue.async { [weak self] in
+                guard let self else { return }
+                let st = self.storage.stats()
+                dispatchMain {
+                    guard gen == self.listGen else { return }
+                    self.storageStats = st
+                }
             }
         }
+        refreshCalibration()
+    }
+
+    // MARK: 2f actions (views confirm; services execute)
+
+    func confirmReview(_ docId: String) {
+        _ = review.confirm(docId: docId)
+        reloadReview()
+    }
+
+    func changeReviewCategory(_ docId: String, to new: String) {
+        _ = review.changeCategory(docId: docId, new: new)
+        reloadReview()
+    }
+
+    func mergePair(keepId: String, trashId: String) {
+        _ = cleanup.merge(keepId: keepId, trashId: trashId)
+        reloadDuplicates()
+        refreshCounts(force: true)
+    }
+
+    func keepBoth(_ a: String, _ b: String) {
+        cleanup.keepBoth(a, b)
+        reloadDuplicates()
+    }
+
+    func retryFailedJob(_ id: Int) {
+        _ = index.retryFailedJob(id)
+        reloadFailed()
+        refreshCounts(force: true)
+    }
+
+    func restoreTrashed(_ docId: String) {
+        _ = trash.restore(docId: docId)
+        reloadTrash()
+        refreshCounts(force: true)
+    }
+
+    /// Returns true when the trash was actually emptied (the view asks for
+    /// confirmation first — double confirm, spec §3.5).
+    @discardableResult
+    func emptyTrash(confirmed: Bool) -> Bool {
+        guard case .emptied = trash.emptyTrash(confirmed: confirmed) else { return false }
+        reloadTrash()
+        refreshCounts(force: true)
+        return true
+    }
+
+    @discardableResult
+    func cleanEmbeddingCache() -> (cleared: Int, reembed: Int) {
+        let r = storage.cleanEmbeddingCache(model: gateway.provider("embedding").model)
+        refreshCounts(force: true)
+        return r
+    }
+
+    private func reloadReview() {
+        let gen = listGen
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            let items = self.review.reviewQueue()
+            dispatchMain {
+                guard gen == self.listGen else { return }
+                self.reviewItems = items
+            }
+        }
+    }
+
+    private func reloadDuplicates() {
+        let gen = listGen
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            let pairs = self.cleanup.suggestDuplicates(limit: 50)
+            dispatchMain {
+                guard gen == self.listGen else { return }
+                self.dupPairs = pairs
+            }
+        }
+    }
+
+    private func reloadFailed() {
+        let gen = listGen
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            let jobs = self.index.failedJobs()
+            dispatchMain {
+                guard gen == self.listGen else { return }
+                self.failedJobs = jobs
+            }
+        }
+    }
+
+    private func reloadTrash() {
+        let gen = listGen
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            let items = self.trash.trashList()
+            dispatchMain {
+                guard gen == self.listGen else { return }
+                self.trashItems = items
+            }
+        }
+    }
+
+    // MARK: 2f ask
+
+    func ask(_ question: String) {
+        askQuestion = question
+        askGen &+= 1
+        let gen = askGen
+        asking = true
+        searchQueue.async { [weak self] in
+            guard let self else { return }
+            let r = self.askService.ask(question)
+            dispatchMain {
+                guard gen == self.askGen else { return }
+                self.asking = false
+                self.askResult = r
+            }
+        }
+    }
+
+    /// Citation chip clicked: select the cited document and ask the detail
+    /// view to scroll to the snippet (step 2f).
+    func openCitation(_ c: AskService.Citation) {
+        selectDoc(c.docId)
+        detailScrollTarget = String(c.snippet.prefix(60))
+    }
+
+    /// AskService is built per model instance (shares the SearchService, so
+    /// the query-vector LRU/ledger stay shared with search).
+    let askService: AskService
+
+    // MARK: calibration state (settings entry, step 2f)
+
+    func refreshCalibration() {
+        let model = gateway.provider("embedding").model
+        let rec = CalibrationStore.shared.record(for: model)
+        calibrationCalibrated = rec?.calibrated ?? false
+        calibrationAt = rec?.calibrated_at
     }
 
     // MARK: sidebar counts (background, throttled, in-flight guarded)
@@ -207,17 +504,14 @@ final class KnowledgeBaseModel {
             var c = SidebarCounts()
             c.review = self.review.reviewQueue().count
             c.duplicates = self.cleanup.suggestDuplicates(limit: 50).count
-            _ = try? self.index.db.stmt(
-                "SELECT COUNT(DISTINCT doc_id) FROM jobs WHERE state='failed'")
-                .each { c.failedJobs = $0.int(0) }
+            c.failedJobs = self.index.failedJobCount()
             c.trash = self.trash.trashList().count
-            _ = try? self.index.db.stmt("SELECT COUNT(*) FROM documents")
-                .each { c.docs = $0.int(0) }
+            c.docs = self.index.documentCount()
             let s = self.storage.stats()
             c.libraryMB = Double(s.libraryBytes) / 1_048_576
             c.indexMB = Double(s.indexBytes) / 1_048_576
             c.cacheMB = Double(s.cacheBytes) / 1_048_576
-            DispatchQueue.main.async {
+            dispatchMain {
                 self.counts = c
                 self.countsInFlight = false
                 self.lastCountsAt = Date()

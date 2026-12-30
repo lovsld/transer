@@ -7,14 +7,27 @@ import SwiftUI
 /// menu-bar entry is an NSStatusItem. The window is a standard titled NSWindow
 /// hosting KnowledgeBaseView.
 ///
-/// Automation hooks (used for the 2e screenshot deliverable and the
-/// Instruments scroll/search profiling — no manual clicking needed):
+/// Automation hooks (screenshots + Instruments; ALL compiled only into DEBUG
+/// builds — step 2e fix 4: a release binary must not contain them, especially
+/// the view-hierarchy-walking scroll hook):
 ///   NOTCH_OPEN_KB=1          open the window at launch
 ///   NOTCH_KB_QUERY=<text>    type the query after opening (debounced search)
 ///   NOTCH_KB_SELECT=1        select the first result once it arrives
 ///   NOTCH_KB_SCROLL=<n>      scroll the result list to the bottom n times
-///   NOTCH_KB_SHOT=<path.png> after the above, capture the window to a PNG
-///                            and terminate (exit 0)
+///   NOTCH_KB_SECTION=<name>  switch to a section (browse/ask/review/
+///                            duplicates/failed/trash/storage) after opening
+///   NOTCH_KB_ASK=1           drive the ask view (with NOTCH_KB_QUESTION)
+///   NOTCH_KB_QUESTION=<txt>  the question to ask
+///   NOTCH_KB_ASK_STUB=1      install a canned chat provider (screenshot of
+///                            an answer WITH citations without an API key)
+///   NOTCH_KB_POS=1           pin the window at (100,100) and publish its
+///                            window id to /tmp/kb_window_id.txt — the
+///                            screenshot harness captures it with
+///                            `screencapture -l <id>` (real window capture;
+///                            the old ImageRenderer path is gone)
+///   NOTCH_KB_SHOT=<path>     after the above, ALSO render offscreen to a
+///                            PNG and terminate (exit 0) — kept as a
+///                            fallback capture path
 final class KnowledgeBaseWindowController: NSWindowController {
     static var shared: KnowledgeBaseWindowController?
 
@@ -39,22 +52,48 @@ final class KnowledgeBaseWindowController: NSWindowController {
     func show() {
         NSApp.activate(ignoringOtherApps: true)
         showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
+        #if DEBUG
         // NOTCH_KB_POS: pin the window to a deterministic on-screen position
         // and publish its window id — the screenshot harness then captures
         // exactly this window with `screencapture -l <id>` (rect captures
         // (-R) fail in headless-ish sessions; -l works).
         if ProcessInfo.processInfo.environment["NOTCH_KB_POS"] != nil {
             window?.setFrameOrigin(NSPoint(x: 100, y: 100))
-            if let id = window?.windowNumber {
+            // screencapture -l wants the CGWindowID, NOT NSWindow.windowNumber
+            // (the old value made every capture fail with "could not create
+            // image from window"). Match our own pid in the on-screen window
+            // list and publish that number — AFTER order-front, so the window
+            // is in the list.
+            let pid = ProcessInfo.processInfo.processIdentifier
+            // The window server may not list a just-ordered-front window yet —
+            // poll for up to ~3s before giving up.
+            var mineId: Int?
+            let deadline = Date().addingTimeInterval(3)
+            while mineId == nil && Date() < deadline {
+                let rows = CGWindowListCopyWindowInfo([], kCGNullWindowID)
+                    as? [[String: Any]]
+                for row in rows ?? [] {
+                    guard let owner = (row[kCGWindowOwnerPID as String] as? NSNumber)?.intValue,
+                          owner == pid,
+                          let id = (row[kCGWindowNumber as String] as? NSNumber)?.intValue
+                    else { continue }
+                    mineId = id
+                    break
+                }
+                if mineId == nil { Thread.sleep(forTimeInterval: 0.1) }
+            }
+            if let id = mineId {
                 try? "\(id)".write(toFile: "/tmp/kb_window_id.txt",
                                    atomically: true, encoding: .utf8)
             }
         }
-        window?.makeKeyAndOrderFront(nil)
         runAutomationHooks()
+        #endif
     }
 
-    // MARK: automation hooks (screenshots + Instruments)
+    #if DEBUG
+    // MARK: automation hooks (screenshots + Instruments) — DEBUG only
 
     private func runAutomationHooks() {
         let env = ProcessInfo.processInfo.environment
@@ -64,6 +103,13 @@ final class KnowledgeBaseWindowController: NSWindowController {
         // a NOTCH_KB_QUERY below then drives the search path on top.
         model.queryChanged(model.query)
 
+        if let sec = env["NOTCH_KB_SECTION"],
+           let s = KnowledgeBaseModel.Section(rawValue: sec) {
+            model.loadSection(s)
+        }
+        if env["NOTCH_KB_ASK_STUB"] != nil {
+            model.gateway.setProvider(StubChatProvider())
+        }
         if let q = env["NOTCH_KB_QUERY"], !q.isEmpty {
             // Drive the search through the same path as typing (debounce +
             // generation cancellation), wait until results land, then
@@ -76,9 +122,17 @@ final class KnowledgeBaseWindowController: NSWindowController {
                 }
                 let scrolls = Int(env["NOTCH_KB_SCROLL"] ?? "") ?? 0
                 if scrolls > 0 { self.scrollResults(scrolls) }
+                if env["NOTCH_KB_ASK"] != nil {
+                    self.model.ask(env["NOTCH_KB_QUESTION"] ?? q)
+                }
                 if let shot = env["NOTCH_KB_SHOT"] {
                     self.shoot(afterS: 1.2, to: shot)
                 }
+            }
+        } else if env["NOTCH_KB_ASK"] != nil {
+            model.ask(env["NOTCH_KB_QUESTION"] ?? "")
+            if let shot = env["NOTCH_KB_SHOT"] {
+                shoot(afterS: 1.2, to: shot)
             }
         } else if let shot = env["NOTCH_KB_SHOT"] {
             shoot(afterS: 1.0, to: shot)
@@ -129,24 +183,14 @@ final class KnowledgeBaseWindowController: NSWindowController {
         return nil
     }
 
-    /// Render the knowledge-base view OFFSCREEN via SwiftUI's ImageRenderer
-    /// (the screenshot deliverable's capture path). Two earlier attempts
-    /// failed and are worth recording: `cacheDisplay` on the NSHostingView
-    /// captured black panes (SwiftUI's layer-backed content does not commit
-    /// into the backing store), and `CGWindowListCreateImage` is deprecated
-    /// in macOS 14 (test_all treats warnings as errors). ImageRenderer needs
-    /// no window, no screen-recording permission, and renders exactly what
-    /// the view shows for the current model state.
+    /// Offscreen fallback capture (ImageRenderer). The primary screenshot
+    /// path is the real-window `screencapture -l <id>` driven by
+    /// scripts/kb_shots.sh; this stays for environments without a window
+    /// server.
     private func shoot(afterS delay: TimeInterval, to path: String) {
         shotWork?.cancel()
         let w = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            // Temporary shot diagnostics: distinguish "model data missing at
-            // render time" from "ScrollView/LazyVStack not rendered
-            // offscreen" (the two candidate causes of empty panes).
-            NSLog("KB shot diag: docs=\(self.model.counts.docs) browse=\(self.model.browseDocs.count) "
-                + "results=\(self.model.results.count) sel=\(self.model.selectedDocId ?? "nil") "
-                + "blocks=\(self.model.detailBlocks.count)")
             let renderer = ImageRenderer(
                 content: KnowledgeBaseView(model: self.model, renderSafe: true)
                     .frame(width: 980, height: 620))
@@ -172,7 +216,36 @@ final class KnowledgeBaseWindowController: NSWindowController {
         shotWork = w
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: w)
     }
+    #endif
 }
+
+#if DEBUG
+/// Canned chat provider for the ask-with-citations screenshot (no API key
+/// needed): returns a valid JSON answer citing S1, so the citation chips
+/// render through the real AskService validation path.
+final class StubChatProvider: ModelProvider {
+    let capability = "chat"
+    let baseURL = "stub"
+    let model = "stub-chat"
+    let isConfigured = true
+
+    func chat(messages: [[String: Any]], maxTokens: Int,
+              completion: @escaping (Result<ChatReply, Error>) -> Void) {
+        completion(.success(ChatReply(
+            content: #"{"answer":"这是桩答案:知识库中的片段可以回答这个问题。","citations":["S1"],"insufficient":false}"#,
+            calls: 1, tokens: 32)))
+    }
+
+    func embed(texts: [String],
+               completion: @escaping (Result<[[Float]], Error>) -> Void) {
+        completion(.success(texts.map { _ in [0.0, 0.0, 0.0] }))
+    }
+
+    func testConnection(completion: @escaping (Result<String, Error>) -> Void) {
+        completion(.success("stub"))
+    }
+}
+#endif
 
 /// Menu-bar (status item) entry: "打开知识库…" + "退出". Built once at launch.
 /// The app is LSUIElement (.accessory), so this NSStatusItem IS the menu-bar

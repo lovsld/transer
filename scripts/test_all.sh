@@ -17,16 +17,11 @@ run() {
 }
 
 run ./scripts/test_engine.sh
-for t in libtest indextest vectortest pipelinetest rebuildtest fix4test searchtest asktest reviewtest cleanuptest concurrencytest calibrationtest supervisortest; do
+for t in libtest indextest vectortest pipelinetest rebuildtest fix4test searchtest asktest reviewtest cleanuptest concurrencytest calibrationtest supervisortest kbtest; do
   run .build/debug/NotchDrop "$t"
 done
 run python3 scripts/check_frontmatter.py /tmp/notchdrop-pipelinetest-lib
 
-# Step 2e: UI-logic tests via swift test (XCTest). The CLI suites above stay
-# until migrated piece by piece (spec: 不要一次性迁移).
-echo "== swift test (XCTest UI logic)"
-swift test > /tmp/test_all_xctest.log 2>&1 && echo "XCTEST OK" || { echo "   ^^ FAILED"; FAILS=1; }
-grep -E "Executed .* tests" /tmp/test_all_xctest.log | tail -2
 
 # Performance bench (step 2d.5 C): the 300ms target is a production target —
 # measure it against the release build (a debug build's unoptimized scalar
@@ -35,6 +30,19 @@ echo "== swift build -c release (searchbench)"
 swift build -c release 2>&1 | grep -E "error|warning" | grep -v "ld: warning" && FAILS=1
 swift build -c release >/dev/null 2>&1 || FAILS=1
 run .build/release/NotchDrop searchbench
+
+# Step 2e fix 4: the KB automation hooks (NOTCH_KB_* / NOTCH_OPEN_KB) are
+# DEBUG-only — a release binary must not contain them.
+echo "== release build: no NOTCH_KB_ hooks"
+if [ ! -f .build/release/NotchDrop ]; then
+  echo "   ^^ FAILED: release binary missing"
+  FAILS=1
+elif strings .build/release/NotchDrop | grep -q "NOTCH_KB_"; then
+  echo "   ^^ FAILED: release binary contains NOTCH_KB_ hooks"
+  FAILS=1
+else
+  echo "OK"
+fi
 
 if [ "$FAILS" -eq 0 ]; then echo "TEST_ALL OK"; else echo "TEST_ALL FAILURES"; fi
 exit "$FAILS"

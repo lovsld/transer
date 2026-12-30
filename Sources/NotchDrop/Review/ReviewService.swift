@@ -45,17 +45,19 @@ final class ReviewService {
     func reviewQueue() -> [QueueItem] {
         var out: [QueueItem] = []
         // `confidence IS NULL` rides along as a column so the UI can show
-        // 未评分 (nil) distinctly from a stored 0.0.
+        // 未评分 (nil) distinctly from a stored 0.0. Zone exclusion is
+        // relative to the library root (step 2e fix 6).
+        let (zoneSQL, zoneVals) = IndexStore.zoneExclusion(column: "path", root: store.root)
         let sql = """
         SELECT id, title, path, category, confidence, confidence IS NULL FROM documents
         WHERE status='indexed'
-          AND path NOT LIKE '%/trash/%' AND path NOT LIKE '%/archive/%'
+          AND \(zoneSQL)
           AND COALESCE(category_source,'ai') != 'user'
           AND (category IS NULL OR category='' OR COALESCE(confidence,0) < ?)
         ORDER BY COALESCE(confidence,0) ASC, title ASC
         """
         guard let stmt = try? index.db.stmt(sql) else { return [] }
-        _ = try? stmt.bind(1, confidenceThreshold).each { row in
+        _ = try? stmt.bindAll(zoneVals).bind(1 + zoneVals.count, confidenceThreshold).each { row in
             let category = row.string(3)
             let empty = (category ?? "").isEmpty
             out.append(QueueItem(docId: row.string(0) ?? "",
@@ -142,12 +144,13 @@ final class ReviewService {
     /// UI builds the tree by splitting on "/".
     func categoryTree() -> [(category: String, count: Int)] {
         var out: [(String, Int)] = []
+        let (zoneSQL, zoneVals) = IndexStore.zoneExclusion(column: "path", root: store.root)
         _ = try? index.db.stmt("""
         SELECT category, COUNT(*) FROM documents
         WHERE status='indexed' AND category IS NOT NULL AND category != ''
-          AND path NOT LIKE '%/trash/%'
+          AND \(zoneSQL)
         GROUP BY category ORDER BY category
-        """).each { out.append(($0.string(0) ?? "", $0.int(1))) }
+        """).bindAll(zoneVals).each { out.append(($0.string(0) ?? "", $0.int(1))) }
         return out
     }
 
@@ -241,21 +244,23 @@ final class ReviewService {
     private func docIds(category: String) -> [String] {
         var out: [String] = []
         guard !category.isEmpty else { return out }
+        let (zoneSQL, zoneVals) = IndexStore.zoneExclusion(column: "path", root: store.root)
         _ = try? index.db.stmt("""
         SELECT id FROM documents
-        WHERE category=? AND status='indexed' AND path NOT LIKE '%/trash/%'
+        WHERE category=? AND status='indexed' AND \(zoneSQL)
         ORDER BY id
-        """).bind(1, category).each { out.append($0.string(0) ?? "") }
+        """).bind(1, category).bindAll(zoneVals, from: 2).each { out.append($0.string(0) ?? "") }
         return out
     }
 
     private func countDocs(category: String) -> Int {
         guard !category.isEmpty else { return 0 }
         var n = 0
+        let (zoneSQL, zoneVals) = IndexStore.zoneExclusion(column: "path", root: store.root)
         _ = try? index.db.stmt("""
         SELECT COUNT(*) FROM documents
-        WHERE category=? AND status='indexed' AND path NOT LIKE '%/trash/%'
-        """).bind(1, category).each { n = $0.int(0) }
+        WHERE category=? AND status='indexed' AND \(zoneSQL)
+        """).bind(1, category).bindAll(zoneVals, from: 2).each { n = $0.int(0) }
         return n
     }
 }

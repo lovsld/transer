@@ -128,6 +128,14 @@ final class DB {
             return self
         }
 
+        /// Binds a list of strings at consecutive positions starting at 1.
+        @discardableResult
+        func bindAll(_ values: [String], from start: Int = 1) -> Stmt {
+            var s = self
+            for (i, v) in values.enumerated() { s = s.bind(start + i, v) }
+            return s
+        }
+
         /// Runs the statement once per row; `row` gets 0-based column access.
         /// Call `reset()` between runs when rebinding. The whole step loop
         /// runs inside the connection's critical section (step 2d.5 B), so

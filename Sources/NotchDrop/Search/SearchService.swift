@@ -162,14 +162,20 @@ final class SearchService {
         return n
     }
 
+    /// Library root for zone exclusion (trash/, archive/ — step 2e fix 6:
+    /// relative to the root, not a substring match). nil → no exclusion.
+    private let libraryRoot: URL?
+
     init(index: IndexStore, vectors: ResidentVectorStore, gateway: ModelGateway,
          calibrationStore: CalibrationStore = .shared,
+         libraryRoot: URL? = nil,
          maxTokenDF: Double = AppSettings().search_max_token_df,
          ftsHitBudget: Double = AppSettings().search_fts_hit_budget) {
         self.index = index
         self.vectors = vectors
         self.gateway = gateway
         self.calibrationStore = calibrationStore
+        self.libraryRoot = libraryRoot
         self.maxTokenDF = maxTokenDF
         self.ftsHitBudget = ftsHitBudget
     }
@@ -564,8 +570,16 @@ final class SearchService {
     private func docFilter(_ f: SearchFilters) -> (String, [Any]) {
         var cond: [String] = []
         var vals: [Any] = []
-        if !f.includeTrash { cond.append("d.path NOT LIKE '%/trash/%'") }
-        if !f.includeArchive { cond.append("d.path NOT LIKE '%/archive/%'") }
+        // Zone exclusion relative to the library root (step 2e fix 6; both
+        // the written and symlink-resolved root forms — /tmp is a symlink).
+        for zone in ["trash", "archive"] {
+            let included = zone == "trash" ? f.includeTrash : f.includeArchive
+            guard !included else { continue }
+            for p in zonePatterns(zone) {
+                cond.append("d.path NOT LIKE ? ESCAPE '\\'")
+                vals.append(p)
+            }
+        }
         if let p = f.categoryPrefix, !p.isEmpty {
             cond.append("d.category LIKE ?"); vals.append(p + "%")
         }
@@ -586,6 +600,16 @@ final class SearchService {
 
     private func inList(_ n: Int) -> String {
         Array(repeating: "?", count: max(n, 1)).joined(separator: ",")
+    }
+
+    /// LIKE patterns excluding `root/<zone>/` (escaped, both root forms).
+    /// Without a known root the legacy substring pattern is kept — worse
+    /// than relative, but only for call sites that do not wire the root.
+    private func zonePatterns(_ zone: String) -> [String] {
+        guard let root = libraryRoot else { return ["%/\(zone)/%"] }
+        return IndexStore.rootBases(root).map {
+            IndexStore.escapeLike($0) + "/\(zone)/%"
+        }
     }
 
     private func bindAll(_ stmt: DB.Stmt, _ values: [Any]) -> DB.Stmt {

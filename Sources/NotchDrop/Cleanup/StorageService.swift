@@ -42,10 +42,15 @@ final class StorageService {
         _ = try? index.db.stmt("SELECT COUNT(*) FROM documents").each { s.docCount = $0.int(0) }
         // Zone counts derive from the index path (files ARE the truth, but
         // the index path is synced by every move in the service layer).
+        // Prefix match relative to the library root (step 2e fix 6; both
+        // the written and symlink-resolved root forms).
+        let bases = IndexStore.rootBases(store.root)
         for zone in ["inbox", "library", "topics", "archive", "trash"] {
             var n = 0
-            _ = try? index.db.stmt("SELECT COUNT(*) FROM documents WHERE path LIKE ?")
-                .bind(1, "%/\(zone)/%").each { n = $0.int(0) }
+            for base in bases {
+                _ = try? index.db.stmt("SELECT COUNT(*) FROM documents WHERE path LIKE ?")
+                    .bind(1, IndexStore.escapeLike(base) + "/\(zone)/%").each { n += $0.int(0) }
+            }
             if n > 0 { s.byZone[zone] = n }
         }
         s.libraryBytes = Self.diskBytes(under: [store.library, store.topics])

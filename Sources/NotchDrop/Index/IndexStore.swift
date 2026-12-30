@@ -7,6 +7,12 @@ import Foundation
 /// library/+topics/ must reproduce the same documents and search results.
 class IndexStore { // non-final: fix4test subclasses setChunks to inject failures
     let db: DB
+    /// Library root the indexed paths are relative to (set by the boot/wiring
+    /// code). Zone exclusions (trash/, archive/) are computed RELATIVE to
+    /// this root — a library that itself lives under a directory named
+    /// "archive" or "trash" must not have its documents excluded (step 2e
+    /// fix 6: the old `LIKE '%/trash/%'` matched the root's own path).
+    var libraryRoot: URL?
     /// Embedding model the vectors in THIS index belong to; vectors of
     /// different models never mix (rebuild on change).
     var embeddingModel: String {
@@ -162,6 +168,133 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
         var out: [String] = []
         _ = try? db.stmt("SELECT id FROM documents ORDER BY id").each { out.append($0.string(0) ?? "") }
         return out
+    }
+
+    func documentPath(_ id: String) -> String? {
+        var path: String?
+        _ = try? db.stmt("SELECT path FROM documents WHERE id=?")
+            .bind(1, id).each { path = $0.string(0) }
+        return path
+    }
+
+    func documentTitle(_ id: String) -> String? {
+        var title: String?
+        _ = try? db.stmt("SELECT title FROM documents WHERE id=?")
+            .bind(1, id).each { title = $0.string(0) }
+        return title
+    }
+
+    // MARK: zone filtering (step 2e fix 6)
+
+    /// Escapes a string for use inside a LIKE pattern (`%`, `_`, `\`).
+    static func escapeLike(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\")
+         .replacingOccurrences(of: "%", with: "\\%")
+         .replacingOccurrences(of: "_", with: "\\_")
+    }
+
+    /// SQL condition + bound values that EXCLUDE documents whose path lies
+    /// directly under `root/trash/` or `root/archive/` (relative to the
+    /// library root — not a substring match anywhere in the path). `column`
+    /// is the SQL expression for the path (e.g. "d.path" or "path").
+    /// `root == nil` → no exclusion ("1=1"): the zone is unknown, so every
+    /// document is visible rather than silently dropped.
+    static func zoneExclusion(column: String, root: URL?) -> (sql: String, vals: [String]) {
+        guard let root else { return ("1=1", []) }
+        var conds: [String] = []
+        var vals: [String] = []
+        for base in rootBases(root) {
+            conds.append("\(column) LIKE ? ESCAPE '\\'")
+            vals.append(escapeLike(base) + "/trash/%")
+            conds.append("\(column) LIKE ? ESCAPE '\\'")
+            vals.append(escapeLike(base) + "/archive/%")
+        }
+        return ("NOT (\(conds.joined(separator: " OR ")))", vals)
+    }
+
+    /// The root's path as both written and symlink-resolved: /tmp is a
+    /// symlink to /private/tmp on macOS and file moves land in the DB with
+    /// the RESOLVED path, so zone prefixes must match either form.
+    static func rootBases(_ root: URL) -> [String] {
+        var bases = [root.path]
+        // URL.resolvingSymlinksInPath does NOT resolve /tmp on this SDK —
+        // realpath does, and file moves land in the DB with the resolved
+        // path (/private/tmp/…).
+        var buf = [Int8](repeating: 0, count: 4096)
+        if realpath(root.path, &buf) != nil {
+            let resolved = String(cString: buf)
+            if !bases.contains(resolved) { bases.append(resolved) }
+        }
+        return bases.map { $0.hasSuffix("/") ? String($0.dropLast()) : $0 }
+    }
+
+    /// True when `path` lies directly under `root/<zone>/`.
+    static func pathInZone(_ path: String, root: URL, zone: String) -> Bool {
+        rootBases(root).contains { path.hasPrefix($0 + "/\(zone)/") }
+    }
+
+    /// Browse list for the empty-query document browser (step 2e fix 5: the
+    /// raw SQL used to live in the view model). Trash/archive documents are
+    /// excluded relative to `libraryRoot`. Ordered by indexed_at DESC — the
+    /// same order across pages, so pagination appends without duplicates.
+    func browseDocuments(offset: Int, limit: Int) -> [(id: String, title: String)] {
+        let (zoneSQL, zoneVals) = Self.zoneExclusion(column: "d.path", root: libraryRoot)
+        var out: [(String, String)] = []
+        _ = try? db.stmt("""
+        SELECT d.id, d.title FROM documents d WHERE \(zoneSQL)
+        ORDER BY d.indexed_at DESC, d.id DESC LIMIT ? OFFSET ?
+        """).bindAll(zoneVals)
+            .bind(1 + zoneVals.count, limit).bind(2 + zoneVals.count, offset)
+            .each { out.append(($0.string(0) ?? "", $0.string(1) ?? "")) }
+        return out
+    }
+
+    /// Total browsable documents (zone-excluded like `browseDocuments`).
+    func browseCount() -> Int {
+        let (zoneSQL, zoneVals) = Self.zoneExclusion(column: "d.path", root: libraryRoot)
+        var n = 0
+        _ = try? db.stmt("SELECT COUNT(*) FROM documents d WHERE \(zoneSQL)")
+            .bindAll(zoneVals).each { n = $0.int(0) }
+        return n
+    }
+
+    // MARK: failed jobs (sidebar count + the 2f failure view)
+
+    /// Distinct documents whose newest process job ended 'failed'.
+    func failedJobCount() -> Int {
+        var n = 0
+        _ = try? db.stmt("SELECT COUNT(DISTINCT doc_id) FROM jobs WHERE state='failed'")
+            .each { n = $0.int(0) }
+        return n
+    }
+
+    struct FailedJob {
+        var id: Int
+        var docId: String
+        var stage: String
+        var lastError: String
+    }
+
+    func failedJobs(limit: Int = 100) -> [FailedJob] {
+        var out: [FailedJob] = []
+        _ = try? db.stmt("""
+        SELECT id, doc_id, stage, COALESCE(last_error, '') FROM jobs
+        WHERE state='failed' ORDER BY id DESC LIMIT ?
+        """).bind(1, limit).each { row in
+            out.append(FailedJob(id: row.int(0), docId: row.string(1) ?? "",
+                                 stage: row.string(2) ?? "", lastError: row.string(3) ?? ""))
+        }
+        return out
+    }
+
+    /// Retry a failed job: back to pending with a fresh attempt budget.
+    @discardableResult
+    func retryFailedJob(_ id: Int) -> Bool {
+        let n = (try? db.stmt("""
+        UPDATE jobs SET state='pending', attempts=0, next_at=?, last_error=''
+        WHERE id=? AND state='failed'
+        """).bind(1, Int(Date().timeIntervalSince1970)).bind(2, id).run()) ?? 0
+        return n > 0
     }
 
     // MARK: chunks + FTS

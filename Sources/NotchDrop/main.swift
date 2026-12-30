@@ -976,6 +976,145 @@ if args.contains("seedkb") {
     exit(0)
 }
 
+if args.contains("kbshotseed") {
+    // Step 2e/2f screenshot dev utility: a library with the exact documents
+    // the deliverable screenshots need — a Chinese doc, a Japanese doc, a
+    // doc with a remote image + malicious/mailto links, an uncategorised
+    // doc (review queue), and a duplicate pair (identical vectors under a
+    // test embedding model, so 疑似重复 has content without a real model).
+    //   kbshotseed --dir <path>
+    func snext(_ flag: String) -> String? {
+        guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
+        return args[i + 1]
+    }
+    guard let dir = snext("--dir") else {
+        print("usage: kbshotseed --dir <path>")
+        exit(1)
+    }
+    let sroot = URL(fileURLWithPath: dir)
+    let slib = LibraryStore(root: sroot)
+    try! slib.ensureDirs()
+    let sidx = try! IndexStore(path: slib.indexDir.appendingPathComponent("index.sqlite").path)
+    sidx.libraryRoot = sroot
+    sidx.embeddingModel = "test-model"
+    let zone = slib.library.appendingPathComponent("2026/12")
+    try! FileManager.default.createDirectory(at: zone, withIntermediateDirectories: true)
+    let docs: [(id: String, title: String, category: String, body: String)] = [
+        ("zh1", "苹果栽培指南", "园艺",
+         "# 苹果栽培\n\n修剪在冬季进行,浇水见干见湿。\n\n- 春季施肥\n- 秋季采收\n"),
+        ("ja1", "日本旅行計画", "旅行",
+         "# 日本旅行計画\n\n京都の寺院を回ります。交通は IC カード。\n"),
+        ("rich1", "富文本示例", "杂项",
+         "# 富文本示例\n\n远程图:![图](http://example.com/a.png)\n\n[危险链接](javascript:alert(1))\n\n[邮件](mailto:a@b.c)\n"),
+        ("rev1", "待整理文档", "", "没有分类的文档,进待整理队列。\n"),
+        ("dup1", "重复文档一", "杂项", "完全相同的内容,用于疑似重复截图。\n"),
+        ("dup2", "重复文档二", "杂项", "完全相同的内容,用于疑似重复截图。\n"),
+    ]
+    let sNow = Int(Date().timeIntervalSince1970)
+    try! sidx.db.transaction { db in
+        for (i, d) in docs.enumerated() {
+            var fm = Frontmatter()
+            fm.set("id", d.id)
+            fm.set("title", d.title)
+            fm.set("source_type", "file")
+            fm.set("source", "/shotseed/\(i)")
+            fm.set("created", "2026-12-01T00:00:00Z")
+            fm.set("content_hash", LibraryStore.contentHash(Data(d.body.utf8)))
+            fm.set("status", "indexed")
+            fm.setBool("generated", false)
+            fm.set("kind", "original")
+            fm.body = Data(d.body.utf8)
+            let file = zone.appendingPathComponent("\(d.id)-shot.md")
+            try fm.serialize().write(to: file, options: [.atomic])
+            try db.stmt("""
+                INSERT INTO documents(id,path,title,source_type,source,created,content_hash,
+                    language,category,status,generated,kind,enriched_by,embedding_model,indexed_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """)
+                .bind(1, d.id).bind(2, file.path).bind(3, d.title).bind(4, "file")
+                .bind(5, "/shotseed/\(i)").bind(6, sNow).bind(7, "h\(i)").bind(8, "zh")
+                .bind(9, d.category).bind(10, "indexed").bind(11, 0).bind(12, "original")
+                .bind(13, "").bind(14, "test-model").bind(15, sNow - i).run()
+            try db.stmt("INSERT INTO chunks(doc_id,ordinal,text,dim) VALUES(?,?,?,?)")
+                .bind(1, d.id).bind(2, 0).bind(3, d.body).bind(4, 0).run()
+            let cid = db.lastInsertRowId
+            try db.stmt("INSERT INTO chunks_fts(tokens,doc_id,chunk_id) VALUES(?,?,?)")
+                .bind(1, Tokenizer.ftsValue(d.body)).bind(2, d.id).bind(3, cid).run()
+            if d.id == "dup1" || d.id == "dup2" {
+                // Identical unit vectors → cosine 1.0 ≥ duplicate threshold.
+                var vecFloats = [Float](repeating: 0, count: 3)
+                vecFloats[0] = 1
+                let vec = vecFloats.withUnsafeBytes { Data($0) }
+                try db.stmt("INSERT OR REPLACE INTO vectors(chunk_id,model,vec) VALUES(?,?,?)")
+                    .bind(1, cid).bind(2, "test-model").bind(3, vec).run()
+            }
+        }
+    }
+    print("kbshotseed: wrote \(docs.count) docs to \(dir)")
+    exit(0)
+}
+
+if args.contains("kbtest") {
+    // Step 2e/2f: knowledge-base UI-logic acceptance suite — lives in
+    // Sources/NotchDrop/KnowledgeBase/KnowledgeBaseTests.swift.
+    exit(try KnowledgeBaseTests.run())
+}
+
+if args.contains("kbprof") {
+    // Step 2e deliverable: main-window cost profiling on a seeded library
+    // (release build). Times the pieces refreshCounts assembles, one search,
+    // and one browse page — the numbers the Instruments pass reports.
+    //   kbprof --dir <path> [--query <text>]
+    func pnext(_ flag: String) -> String? {
+        guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
+        return args[i + 1]
+    }
+    guard let dir = pnext("--dir") else {
+        print("usage: kbprof --dir <path> [--query <text>]")
+        exit(1)
+    }
+    let plib = LibraryStore(root: URL(fileURLWithPath: dir))
+    let pidx = try! IndexStore(path: plib.indexDir.appendingPathComponent("index.sqlite").path)
+    pidx.libraryRoot = plib.root
+    let pcache = try! EmbeddingCache(
+        path: plib.indexDir.appendingPathComponent("embcache.sqlite").path)
+    let pgw = ModelGateway(usageStore: pidx)
+    let pvs = ResidentVectorStore(model: pgw.provider("embedding").model, dim: 1)
+    let psearch = SearchService(index: pidx, vectors: pvs, gateway: pgw, libraryRoot: plib.root)
+    let preview = ReviewService(store: plib, index: pidx)
+    let ptrash = TrashService(store: plib, index: pidx)
+    let pcleanup = CleanupService(store: plib, index: pidx, trash: ptrash)
+    let pstorage = StorageService(store: plib, index: pidx, embCache: pcache)
+
+    func ms(_ body: () -> Void) -> Double {
+        let t = DispatchTime.now()
+        body()
+        let e = DispatchTime.now()
+        return Double(e.rawValue - t.rawValue) / 1_000_000
+    }
+
+    let docs = pidx.documentCount()
+    print("kbprof: library docs=\(docs)")
+    print(String(format: "refreshCounts pieces: reviewQueue=%.1fms suggestDuplicates=%.1fms "
+        + "failedJobCount=%.2fms trashList=%.1fms documentCount=%.2fms storageStats=%.1fms",
+        ms { _ = preview.reviewQueue().count },
+        ms { _ = pcleanup.suggestDuplicates(limit: 50).count },
+        ms { _ = pidx.failedJobCount() },
+        ms { _ = ptrash.trashList().count },
+        ms { _ = pidx.documentCount() },
+        ms { _ = pstorage.stats() }))
+    let q = pnext("--query") ?? "苹果"
+    print(String(format: "search(\"%@\"): %.1fms", q, ms {
+        _ = psearch.search(query: q, limit: 50, offset: 0)
+    }))
+    print(String(format: "browsePage(0): %.1fms docs=%d  browseCount: %.2fms n=%d",
+                 ms { _ = pidx.browseDocuments(offset: 0, limit: 50) },
+                 pidx.browseDocuments(offset: 0, limit: 50).count,
+                 ms { _ = pidx.browseCount() },
+                 pidx.browseCount()))
+    exit(0)
+}
+
 if args.contains("calibrate") {
     // Step 2d.6 C: the calibration CLI — Sources/NotchDrop/Gateway/CalibrateCLI.swift.
     exit(CalibrateCLI.run(args: args))
@@ -1508,15 +1647,19 @@ controller.run()
 // Step 2e: knowledge-base window + menu-bar entry ("打开知识库…"). The app
 // is LSUIElement, so the entry is an NSStatusItem. Automation hooks
 // (NOTCH_OPEN_KB / NOTCH_KB_QUERY / NOTCH_KB_SELECT / NOTCH_KB_SCROLL /
-// NOTCH_KB_SHOT) drive the window for screenshots and Instruments runs.
+// NOTCH_KB_SECTION / NOTCH_KB_ASK / NOTCH_KB_POS / NOTCH_KB_SHOT) drive the
+// window for screenshots and Instruments runs — DEBUG builds only (step 2e
+// fix 4; the hook code itself is inside #if DEBUG in KnowledgeBaseWindow).
 let kbModel = makeKnowledgeBaseModel()
 let kbWindow = KnowledgeBaseWindowController(model: kbModel)
 KnowledgeBaseWindowController.shared = kbWindow
 KnowledgeBaseMenu.install { kbWindow.show() }
+#if DEBUG
 if ProcessInfo.processInfo.environment["NOTCH_OPEN_KB"] != nil
     || ProcessInfo.processInfo.environment["NOTCH_KB_SHOT"] != nil {
     kbWindow.show()
 }
+#endif
 
 if ProcessInfo.processInfo.environment["NOTCH_OPEN_SETTINGS"] != nil {
     SettingsWindowController().show()
