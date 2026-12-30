@@ -158,9 +158,10 @@ final class SettingsWindowController {
         }
         s.summarize = summarizeCheck.state == .on
         try? SettingsStore.save(s)
-        // S1: a settings change (budget, thresholds, output mode) takes
-        // effect through the scheduler's re-check — no restart needed.
-        AppServices.shared?.scheduler?.trigger()
+        // S1: a settings change (budget, thresholds, endpoints) takes
+        // effect live — applySettings pushes it into every service and
+        // re-triggers the scheduler; no restart needed.
+        AppServices.shared?.applySettings(s)
         testLabel.stringValue = "已保存(key 进钥匙串)"
     }
 

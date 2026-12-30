@@ -247,12 +247,22 @@ final class OpenAICompatibleProvider: ModelProvider {
 /// reported over the engine's `usage` event and lands in the same table.
 final class ModelGateway {
     private var providers: [String: ModelProvider] = [:]
-    private let settings: AppSettings
+    private(set) var settings: AppSettings
     private weak var usageStore: IndexStore?
 
     init(settings: AppSettings = SettingsStore.load(), usageStore: IndexStore? = nil) {
         self.settings = settings
         self.usageStore = usageStore
+    }
+
+    /// S1: live settings update (the settings page's save) — budgets and
+    /// capability endpoints take effect without a restart. Existing
+    /// providers are dropped so the next provider() call rebuilds from the
+    /// new settings; an embedding MODEL change still needs an index rebuild
+    /// (the settings page prompts for it — S4).
+    func updateSettings(_ s: AppSettings) {
+        settings = s
+        providers = [:]
     }
 
     func provider(_ capability: String) -> ModelProvider {

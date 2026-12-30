@@ -220,6 +220,31 @@ final class ServicesTests: XCTestCase {
         XCTAssertEqual(services.vectors.stats().dim, 3)
     }
 
+    /// S1 task 6/10: a settings save pushes into every mutable service
+    /// property (and the gateway) without a restart.
+    func testAppServicesApplySettingsUpdatesServices() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        let services = try AppServices(settings: s)
+        var s2 = s
+        s2.trash_retention_days = 14
+        s2.duplicate_similarity_threshold = 0.7
+        s2.archive_cold_days = 45
+        s2.review_confidence_threshold = 0.9
+        s2.search_max_token_df = 0.15
+        s2.search_fts_hit_budget = 0.5
+        s2.daily_call_limit = 3
+        services.applySettings(s2)
+        XCTAssertEqual(services.settings.daily_call_limit, 3)
+        XCTAssertEqual(services.gateway.settings.dailyCallLimit, 3)
+        XCTAssertEqual(services.trash.retentionDays, 14)
+        XCTAssertEqual(services.cleanup.duplicateThreshold, 0.7)
+        XCTAssertEqual(services.cleanup.coldDays, 45)
+        XCTAssertEqual(services.review.confidenceThreshold, 0.9)
+        XCTAssertEqual(services.search.maxTokenDF, 0.15)
+        XCTAssertEqual(services.search.ftsHitBudget, 0.5)
+    }
+
     // MARK: D. index scheduler (fake clock)
 
     /// Embed always fails → the job takes the .retry path (backoff).

@@ -20,7 +20,7 @@ final class AppServices {
     /// instances and never touch this.
     static var shared: AppServices?
 
-    let settings: AppSettings
+    private(set) var settings: AppSettings
     let lib: LibraryStore
     let index: IndexStore
     let embCache: EmbeddingCache
@@ -108,5 +108,22 @@ final class AppServices {
             self.indexer = nil
             self.scheduler = nil
         }
+    }
+
+    /// S1: the settings page saved — push the new values into every mutable
+    /// service property and re-trigger the scheduler (budget / threshold /
+    /// endpoint changes take effect without a restart). The library root
+    /// and output_mode changes need a restart (the assemblies are built
+    /// once at launch — documented in the handoff).
+    func applySettings(_ s: AppSettings) {
+        settings = s
+        gateway.updateSettings(s)
+        trash.retentionDays = s.trash_retention_days
+        cleanup.duplicateThreshold = s.duplicate_similarity_threshold
+        cleanup.coldDays = s.archive_cold_days
+        review.confidenceThreshold = s.review_confidence_threshold
+        search.maxTokenDF = s.search_max_token_df
+        search.ftsHitBudget = s.search_fts_hit_budget
+        scheduler?.trigger()
     }
 }
