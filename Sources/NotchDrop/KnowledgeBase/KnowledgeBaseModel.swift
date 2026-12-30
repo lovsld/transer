@@ -401,40 +401,63 @@ final class KnowledgeBaseModel {
     }
 
     // MARK: 2f actions (views confirm; services execute)
+    //
+    // S1 task 8: every action below touches the DB and/or the files, and
+    // the shared db.critical can be held by an indexing pass — none of it
+    // may run on the main thread. Each hops to bgQueue; the reloads
+    // (which dispatch back to main themselves) follow the result.
 
     func confirmReview(_ docId: String) {
-        _ = review.confirm(docId: docId)
-        reloadReview()
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.review.confirm(docId: docId)
+            self.reloadReview()
+        }
     }
 
     func changeReviewCategory(_ docId: String, to new: String) {
-        _ = review.changeCategory(docId: docId, new: new)
-        reloadReview()
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.review.changeCategory(docId: docId, new: new)
+            self.reloadReview()
+        }
     }
 
     func mergePair(keepId: String, trashId: String) {
-        _ = cleanup.merge(keepId: keepId, trashId: trashId)
-        reloadDuplicates()
-        refreshCounts(force: true)
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.cleanup.merge(keepId: keepId, trashId: trashId)
+            self.reloadDuplicates()
+            self.refreshCounts(force: true)
+        }
     }
 
     func keepBoth(_ a: String, _ b: String) {
-        cleanup.keepBoth(a, b)
-        reloadDuplicates()
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            self.cleanup.keepBoth(a, b)
+            self.reloadDuplicates()
+        }
     }
 
     func retryFailedJob(_ id: Int) {
-        _ = index.retryFailedJob(id)
-        reloadFailed()
-        refreshCounts(force: true)
-        onReindex?()
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.index.retryFailedJob(id)
+            self.reloadFailed()
+            self.refreshCounts(force: true)
+            self.onReindex?()
+        }
     }
 
     func restoreTrashed(_ docId: String) {
-        _ = trash.restore(docId: docId)
-        reloadTrash()
-        refreshCounts(force: true)
-        onReindex?()
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.trash.restore(docId: docId)
+            self.reloadTrash()
+            self.refreshCounts(force: true)
+            self.onReindex?()
+        }
     }
 
     /// S1: the indexer finished a pass — refresh the sidebar counts and
@@ -446,21 +469,24 @@ final class KnowledgeBaseModel {
         loadSection(section)
     }
 
-    /// Returns true when the trash was actually emptied (the view asks for
-    /// confirmation first — double confirm, spec §3.5).
-    @discardableResult
-    func emptyTrash(confirmed: Bool) -> Bool {
-        guard case .emptied = trash.emptyTrash(confirmed: confirmed) else { return false }
-        reloadTrash()
-        refreshCounts(force: true)
-        return true
+    /// The view asks for confirmation first (double confirm, spec §3.5);
+    /// the emptied result is no longer returned — nothing on the main
+    /// thread waits for the file deletions.
+    func emptyTrash(confirmed: Bool) {
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.trash.emptyTrash(confirmed: confirmed)
+            self.reloadTrash()
+            self.refreshCounts(force: true)
+        }
     }
 
-    @discardableResult
-    func cleanEmbeddingCache() -> (cleared: Int, reembed: Int) {
-        let r = storage.cleanEmbeddingCache(model: gateway.provider("embedding").model)
-        refreshCounts(force: true)
-        return r
+    func cleanEmbeddingCache() {
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.storage.cleanEmbeddingCache(model: self.gateway.provider("embedding").model)
+            self.refreshCounts(force: true)
+        }
     }
 
     private func reloadReview() {
