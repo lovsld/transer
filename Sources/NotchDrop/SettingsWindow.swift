@@ -9,6 +9,9 @@ final class SettingsWindowController {
     private var caps: [(String, CapabilitySettings, NSTextField, NSTextField, NSSecureTextField)] = []
     private var summarizeCheck: NSButton!
     private var testLabel: NSTextField!
+    /// Step 2f: calibration entry — "未标定" hint + "立即标定" (cost estimate
+    /// + confirmation before spending).
+    private var calLabel: NSTextField!
 
     init() {
         window.title = "NotchDrop 设置"
@@ -50,8 +53,80 @@ final class SettingsWindowController {
         let save = NSButton(title: "保存", target: self, action: #selector(saveAll))
         stack.addArrangedSubview(save)
 
+        // Step 2f: calibration entry (检索标定).
+        let calRow = NSStackView()
+        calRow.orientation = .horizontal
+        calRow.spacing = 6
+        calLabel = NSTextField(labelWithString: "")
+        calLabel.textColor = .secondaryLabelColor
+        let cal = NSButton(title: "立即标定", target: self, action: #selector(calibrateNow))
+        calRow.addArrangedSubview(calLabel)
+        calRow.addArrangedSubview(cal)
+        stack.addArrangedSubview(calRow)
+        refreshCalLabel()
+
         window.contentView = stack
         stack.frame = window.contentView!.bounds
+    }
+
+    /// "未标定" / "已标定(时间)" for the CURRENT embedding model.
+    private func refreshCalLabel() {
+        let model = ModelGateway(settings: SettingsStore.load()).provider("embedding").model
+        let rec = CalibrationStore.shared.record(for: model)
+        if let rec, rec.calibrated {
+            calLabel.stringValue = "检索标定:已标定(\(rec.calibrated_at ?? "?"),库规模 \(rec.library_chunks ?? 0) chunk)"
+        } else {
+            calLabel.stringValue = "检索标定:未标定 — 阈值使用保守默认值"
+        }
+    }
+
+    @objc private func calibrateNow() {
+        guard let ctx = makeCalibrationContext() else {
+            calLabel.stringValue = "检索标定:无法打开索引"
+            return
+        }
+        let embModel = ctx.gateway.provider("embedding").model
+        guard ctx.gateway.isConfigured("embedding"), !embModel.isEmpty else {
+            calLabel.stringValue = "检索标定:embedding 未配置"
+            return
+        }
+        var chunkCount = 0
+        _ = try? ctx.index.db.stmt("SELECT COUNT(*) FROM chunks").each { chunkCount = $0.int(0) }
+        guard chunkCount > 0 else {
+            calLabel.stringValue = "检索标定:库内没有分块 — 先入库文档"
+            return
+        }
+        let inCount = min(30, chunkCount)
+        let outCount = CalibrationSamples.outOfLibrary.count
+        let est = Calibrator.estimatedCalls(inCount: inCount, outCount: outCount,
+                                            chatConfigured: ctx.gateway.isConfigured("chat"))
+        // Cost estimate + confirmation BEFORE spending (spec §2d.6).
+        let alert = NSAlert()
+        alert.messageText = "立即标定 \(embModel)?"
+        alert.informativeText = """
+        库内样本 \(inCount) 条,库外样本 \(outCount) 条。
+        预估调用:chat \(est.chat) 次 + embed \(est.embed) 次(计入用量;费用取决于服务商定价)。
+        """
+        alert.addButton(withTitle: "继续")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        calLabel.stringValue = "检索标定:进行中…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            var chunks: [(docId: String, chunkId: Int, text: String)] = []
+            _ = try? ctx.index.db.stmt("SELECT doc_id, id, text FROM chunks ORDER BY RANDOM() LIMIT 30")
+                .each { chunks.append(($0.string(0) ?? "", $0.int(1), $0.string(2) ?? "")) }
+            do {
+                _ = try Calibrator.run(gateway: ctx.gateway, index: ctx.index,
+                                       vectors: ctx.vectors, store: .shared,
+                                       inSource: .chunks(chunks),
+                                       outSamples: CalibrationSamples.outOfLibrary)
+                DispatchQueue.main.async { self.refreshCalLabel() }
+            } catch {
+                DispatchQueue.main.async {
+                    self.calLabel.stringValue = "检索标定:失败 — \(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     func show() {

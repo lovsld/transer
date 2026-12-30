@@ -1,34 +1,55 @@
 import SwiftUI
+import Observation
 
 /// Step 2e: renders SafeMarkdown blocks without ever loading remote
 /// resources (no WKWebView, no images). Links follow the SafeMarkdown
 /// verdict contract: http/https open ONLY after a confirmation dialog
 /// showing the full URL; mailto opens directly; everything else renders as
 /// plain text (never clickable).
+///
+/// UI state lives in an @Observable holder instead of @State: this
+/// toolchain (CommandLineTools, no Xcode) ships no libSwiftUIMacros.dylib,
+/// so the @State macro does not expand here. Observation macros do.
+@Observable
+final class MarkdownUIState {
+    var confirmURL: String?
+}
+
 struct MarkdownBlocksView: View {
     let blocks: [SafeMarkdown.Block]
     /// Step 2e screenshot hook: plain stack instead of ScrollView so
     /// ImageRenderer can render the content offscreen (see KnowledgeBaseView).
     var renderSafe = false
-    @State private var confirmURL: String?
+    /// Step 2f: citation chip clicked — scroll to the first block whose text
+    /// contains this snippet fragment (nil = no scroll).
+    var scrollTarget: String?
+    @Bindable var ui: MarkdownUIState = .init()
 
     var body: some View {
         Group {
             if renderSafe {
                 content
             } else {
-                ScrollView { content }
+                ScrollViewReader { proxy in
+                    ScrollView { content }
+                        .onChange(of: scrollTarget) { _, target in
+                            guard let target, !target.isEmpty else { return }
+                            if let idx = blocks.firstIndex(where: { $0.text.contains(target) }) {
+                                withAnimation { proxy.scrollTo(idx, anchor: .top) }
+                            }
+                        }
+                }
             }
         }
         .confirmationDialog("打开链接?", isPresented: Binding(
-            get: { confirmURL != nil },
-            set: { if !$0 { confirmURL = nil } }
-        ), presenting: confirmURL) { url in
+            get: { ui.confirmURL != nil },
+            set: { if !$0 { ui.confirmURL = nil } }
+        ), presenting: ui.confirmURL) { url in
             Button("打开 \(url)") {
                 if let u = URL(string: url) { NSWorkspace.shared.open(u) }
-                confirmURL = nil
+                ui.confirmURL = nil
             }
-            Button("取消", role: .cancel) { confirmURL = nil }
+            Button("取消", role: .cancel) { ui.confirmURL = nil }
         } message: { url in
             Text("即将打开外部链接:\n\(url)")
         }
@@ -36,8 +57,9 @@ struct MarkdownBlocksView: View {
 
     private var content: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+            ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
                 blockView(block)
+                    .id(idx)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -116,7 +138,7 @@ struct MarkdownBlocksView: View {
     private func open(_ link: SafeMarkdown.Link) {
         switch link.verdict {
         case .confirm(let url):
-            confirmURL = url            // dialog shows the FULL url first
+            ui.confirmURL = url         // dialog shows the FULL url first
         case .mailto(let url):
             if let u = URL(string: url) { NSWorkspace.shared.open(u) }
         case .reject:

@@ -1,10 +1,30 @@
 import SwiftUI
+import Observation
 
-/// Step 2e: the three-column knowledge-base window — sidebar (counts),
-/// list (search results / document browser, paginated), detail (SafeMarkdown
-/// rendering). Search input is debounced (~250ms) and stale queries are
-/// cancelled (KnowledgeBaseModel); the UI never touches the database
-/// directly (threading convention, DESIGN_RAG §5.5).
+/// View-local UI state (confirmations + per-row drafts). An @Observable
+/// holder instead of @State: this toolchain (CommandLineTools, no Xcode)
+/// ships no libSwiftUIMacros.dylib, so the @State macro does not expand.
+@Observable
+final class KBViewUIState {
+    var confirmMerge: CleanupService.DuplicatePair?
+    var confirmEmptyTrash = false
+    var confirmCleanCache = false
+    /// Per-row category input for the review queue (docId → text).
+    var categoryDrafts: [String: String] = [:]
+}
+
+/// Step 2e: the three-column knowledge-base window — sidebar (counts, each
+/// row a section entry from 2f on), list (search results / document browser
+/// / section lists), detail (SafeMarkdown rendering). Search input is
+/// debounced (~250ms) and stale queries are cancelled (KnowledgeBaseModel);
+/// the UI never touches the database or files directly — services only
+/// (threading + layering convention, DESIGN_RAG §5.5).
+///
+/// Step 2f sections: 提问 (ask, SafeMarkdown answer + citation chips),
+/// 待整理 (review queue), 疑似重复 (merge/keep-both), 处理失败 (retry),
+/// 回收站 (restore / empty with double confirm), 存储 (stats + cache clean
+/// with re-cost warning). Destructive actions confirm first; deletes go to
+/// trash and are restorable (undoable by design).
 ///
 /// Layout note: plain `HStack` columns instead of `NavigationSplitView` —
 /// NavigationSplitView cannot be rendered offscreen (ImageRenderer returns a
@@ -20,6 +40,7 @@ import SwiftUI
 struct KnowledgeBaseView: View {
     @Bindable var model: KnowledgeBaseModel
     var renderSafe = false
+    @Bindable var ui: KBViewUIState = .init()
 
     var body: some View {
         HStack(spacing: 0) {
@@ -35,6 +56,31 @@ struct KnowledgeBaseView: View {
         .frame(minWidth: 860, minHeight: 520)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear { if !renderSafe { model.refreshCounts(force: true) } }
+        .confirmationDialog("合并重复?", isPresented: Binding(
+            get: { ui.confirmMerge != nil },
+            set: { if !$0 { ui.confirmMerge = nil } }
+        ), presenting: ui.confirmMerge) { pair in
+            Button("保留《\(pair.titleA)》,将《\(pair.titleB)》移到回收站") {
+                model.mergePair(keepId: pair.docIdA, trashId: pair.docIdB)
+                ui.confirmMerge = nil
+            }
+            Button("取消", role: .cancel) { ui.confirmMerge = nil }
+        } message: { pair in
+            Text("相似度 \(String(format: "%.3f", pair.similarity))。被合并的一篇进入回收站,可随时恢复。")
+        }
+        .confirmationDialog(Strings.trashConfirmEmpty(model.trashItems.count),
+                            isPresented: $ui.confirmEmptyTrash) {
+            Button(Strings.trashConfirmEmptyAgain, role: .destructive) {
+                model.emptyTrash(confirmed: true)
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog(Strings.cacheCleanWarning(
+                                model.storageStats?.chunksToReembed ?? 0),
+                            isPresented: $ui.confirmCleanCache) {
+            Button("清理缓存", role: .destructive) { model.cleanEmbeddingCache() }
+            Button("取消", role: .cancel) {}
+        }
     }
 
     // MARK: sidebar — counts (待整理/疑似重复/处理失败/回收站/存储)
@@ -44,16 +90,17 @@ struct KnowledgeBaseView: View {
             Text("概览")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
-            countRow("文档", "\(model.counts.docs)")
-            countRow("待整理", "\(model.counts.review)")
-            countRow("疑似重复", "\(model.counts.duplicates)")
-            countRow("处理失败", "\(model.counts.failedJobs)")
-            countRow("回收站", "\(model.counts.trash)")
+            sectionRow(.browse, "文档", "\(model.counts.docs)")
+            sectionRow(.ask, "提问", "")
+            sectionRow(.review, "待整理", "\(model.counts.review)")
+            sectionRow(.duplicates, "疑似重复", "\(model.counts.duplicates)")
+            sectionRow(.failed, "处理失败", "\(model.counts.failedJobs)")
+            sectionRow(.trash, "回收站", "\(model.counts.trash)")
             Divider()
             Text("存储")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
-            countRow("库文件", String(format: "%.1f MB", model.counts.libraryMB))
+            sectionRow(.storage, "库文件", String(format: "%.1f MB", model.counts.libraryMB))
             countRow("索引", String(format: "%.1f MB", model.counts.indexMB))
             countRow("嵌入缓存", String(format: "%.1f MB", model.counts.cacheMB))
             Spacer(minLength: 0)
@@ -73,6 +120,30 @@ struct KnowledgeBaseView: View {
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
+    private func sectionRow(_ s: KnowledgeBaseModel.Section,
+                            _ label: String, _ value: String) -> some View {
+        Button {
+            model.loadSection(s)
+        } label: {
+            HStack {
+                Text(label).font(.system(size: 12))
+                Spacer()
+                if !value.isEmpty {
+                    Text(value)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            }
+            .padding(.vertical, 2)
+            .padding(.horizontal, 6)
+            .background(model.section == s
+                        ? Color.accentColor.opacity(0.18) : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+        }
+        .buttonStyle(.plain)
+    }
+
     private func countRow(_ label: String, _ value: String) -> some View {
         HStack {
             Text(label).font(.system(size: 12))
@@ -84,7 +155,50 @@ struct KnowledgeBaseView: View {
         }
     }
 
-    // MARK: list column — search box + results/browse + pagination
+    // MARK: list column — per section
+
+    private var listColumn: some View {
+        VStack(spacing: 0) {
+            switch model.section {
+            case .browse:
+                searchBox
+                Divider()
+                if model.query.trimmingCharacters(in: .whitespaces).isEmpty {
+                    browseList
+                } else {
+                    resultList
+                }
+            case .ask:
+                askSection
+            case .review:
+                sectionHeader("待整理")
+                reviewList
+            case .duplicates:
+                sectionHeader("疑似重复")
+                duplicateList
+            case .failed:
+                sectionHeader("处理失败")
+                failedList
+            case .trash:
+                sectionHeader("回收站")
+                trashList
+            case .storage:
+                sectionHeader("存储")
+                storagePanel
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(Color(nsColor: .controlBackgroundColor))
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        HStack {
+            Text(title).font(.system(size: 13, weight: .semibold))
+            Spacer()
+        }
+        .padding(8)
+    }
 
     private var searchBox: some View {
         HStack {
@@ -108,21 +222,6 @@ struct KnowledgeBaseView: View {
             }
         }
         .padding(8)
-    }
-
-    private var listColumn: some View {
-        VStack(spacing: 0) {
-            searchBox
-            Divider()
-            if model.query.trimmingCharacters(in: .whitespaces).isEmpty {
-                browseList
-            } else {
-                resultList
-            }
-            Spacer(minLength: 0)
-        }
-        .frame(maxHeight: .infinity, alignment: .top)
-        .background(Color(nsColor: .controlBackgroundColor))
     }
 
     private func resultRow(_ hit: SearchHit) -> some View {
@@ -207,6 +306,22 @@ struct KnowledgeBaseView: View {
         }
     }
 
+    /// Action button that renders as static text offscreen (ImageRenderer
+    /// draws live Buttons as a placeholder glyph).
+    @ViewBuilder
+    private func actionChip(_ title: String, _ action: @escaping () -> Void) -> some View {
+        if renderSafe {
+            Text(title)
+                .font(.system(size: 12))
+                .foregroundColor(.accentColor)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.accentColor.opacity(0.5)))
+        } else {
+            Button(title, action: action)
+        }
+    }
+
     private func rowButton<Content: View>(selected: Bool,
                                           _ action: @escaping () -> Void,
                                           @ViewBuilder content: () -> Content) -> some View {
@@ -218,6 +333,278 @@ struct KnowledgeBaseView: View {
                 .background(selected ? Color.accentColor.opacity(0.18) : Color.clear)
         }
         .buttonStyle(.plain)
+    }
+
+    // MARK: 2f — ask section
+
+    private var askSection: some View {
+        VStack(spacing: 0) {
+            HStack {
+                if renderSafe {
+                    Text(model.askQuestion.isEmpty ? "向知识库提问…" : model.askQuestion)
+                        .font(.system(size: 13))
+                        .foregroundStyle(model.askQuestion.isEmpty ? .secondary : .primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    TextField("向知识库提问…", text: Binding(
+                        get: { model.askQuestion },
+                        set: { model.askQuestion = $0 }
+                    ))
+                    .textFieldStyle(.plain)
+                    .onSubmit { model.ask(model.askQuestion) }
+                }
+                if renderSafe {
+                    // Static replica (ImageRenderer draws live Buttons as a
+                    // placeholder glyph offscreen).
+                    Text("提问")
+                        .font(.system(size: 13))
+                        .foregroundStyle(model.askQuestion.isEmpty ? .secondary : .primary)
+                } else {
+                    Button("提问") { model.ask(model.askQuestion) }
+                        .disabled(model.asking || model.askQuestion.isEmpty)
+                }
+                if model.asking { ProgressView().controlSize(.small) }
+            }
+            .padding(8)
+            Divider()
+            askAnswer
+        }
+    }
+
+    @ViewBuilder
+    private var askAnswer: some View {
+        if let r = model.askResult {
+            Group {
+                if renderSafe { answerContent(r) } else { ScrollView { answerContent(r) } }
+            }
+        } else {
+            Text("提问后,答案与引用会显示在这里。答案只来自检索到的片段,无证据时拒答。")
+                .foregroundStyle(.secondary)
+                .font(.system(size: 12))
+                .padding(12)
+        }
+    }
+
+    @ViewBuilder
+    private func answerContent(_ r: AskService.AskResult) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+                    if r.status == .ok {
+                        MarkdownBlocksView(blocks: SafeMarkdown.blocks(r.answer),
+                                           renderSafe: renderSafe)
+                        if !r.citations.isEmpty {
+                            Text("引用")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            ForEach(Array(r.citations.enumerated()), id: \.offset) { _, c in
+                                Button {
+                                    model.openCitation(c)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(c.label)
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 1)
+                                            .background(Color.accentColor.opacity(0.2))
+                                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                                        Text(c.title)
+                                            .font(.system(size: 11))
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    } else {
+                        Text(askStatusText(r))
+                            .foregroundStyle(.secondary)
+                            .padding(12)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func askStatusText(_ r: AskService.AskResult) -> String {
+        switch r.status {
+        case .ok: return r.answer
+        case .refused: return r.detail.isEmpty ? Strings.askNoContext : r.detail
+        case .chatNotConfigured: return Strings.notConfigured
+        case .budgetExceeded: return Strings.askBudgetExceeded
+        case .networkFailure: return Strings.askNetwork(r.detail)
+        case .badReply: return Strings.askBadReply(r.detail)
+        }
+    }
+
+    // MARK: 2f — review section
+
+    private var reviewList: some View {
+        let rows = VStack(alignment: .leading, spacing: 0) {
+            if model.reviewItems.isEmpty {
+                Text("没有待整理的文档")
+                    .foregroundStyle(.secondary).padding(12)
+            }
+            ForEach(Array(model.reviewItems.enumerated()), id: \.element.docId) { _, item in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(item.title).font(.system(size: 13)).lineLimit(1)
+                        Spacer()
+                        Text(item.reason == "empty_category" ? "无分类" : "低置信")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    if let conf = item.confidence {
+                        Text(String(format: "置信度 %.2f", conf))
+                            .font(.system(size: 10)).foregroundStyle(.tertiary)
+                    }
+                    HStack(spacing: 6) {
+                        if renderSafe {
+                            Text(item.category ?? "")
+                                .font(.system(size: 11)).foregroundStyle(.secondary)
+                        } else {
+                            TextField(item.category ?? "新分类", text: Binding(
+                                get: { ui.categoryDrafts[item.docId] ?? "" },
+                                set: { ui.categoryDrafts[item.docId] = $0 }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 120)
+                        }
+                        actionChip("确认") { model.confirmReview(item.docId) }
+                        actionChip("应用分类") {
+                            let v = ui.categoryDrafts[item.docId] ?? ""
+                            if !v.isEmpty { model.changeReviewCategory(item.docId, to: v) }
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                Divider()
+            }
+        }
+        return Group {
+            if renderSafe { rows } else { ScrollView { LazyVStack(alignment: .leading, spacing: 0) { rows } } }
+        }
+    }
+
+    // MARK: 2f — duplicates section
+
+    private var duplicateList: some View {
+        let rows = VStack(alignment: .leading, spacing: 0) {
+            if model.dupPairs.isEmpty {
+                Text("没有疑似重复")
+                    .foregroundStyle(.secondary).padding(12)
+            }
+            ForEach(Array(model.dupPairs.enumerated()), id: \.offset) { _, pair in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(pair.titleA)  ↔  \(pair.titleB)")
+                        .font(.system(size: 12)).lineLimit(2)
+                    Text(String(format: "相似度 %.3f", pair.similarity))
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                    HStack {
+                        actionChip("合并") { ui.confirmMerge = pair }
+                        actionChip("都保留") { model.keepBoth(pair.docIdA, pair.docIdB) }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                Divider()
+            }
+        }
+        return Group {
+            if renderSafe { rows } else { ScrollView { LazyVStack(alignment: .leading, spacing: 0) { rows } } }
+        }
+    }
+
+    // MARK: 2f — failed section
+
+    private var failedList: some View {
+        let rows = VStack(alignment: .leading, spacing: 0) {
+            if model.failedJobs.isEmpty {
+                Text("没有处理失败的文档")
+                    .foregroundStyle(.secondary).padding(12)
+            }
+            ForEach(Array(model.failedJobs.enumerated()), id: \.element.id) { _, job in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(job.docId).font(.system(size: 12)).lineLimit(1)
+                        Spacer()
+                        Text(job.stage).font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                    if !job.lastError.isEmpty {
+                        Text(job.lastError)
+                            .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                    actionChip("重试") { model.retryFailedJob(job.id) }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                Divider()
+            }
+        }
+        return Group {
+            if renderSafe { rows } else { ScrollView { LazyVStack(alignment: .leading, spacing: 0) { rows } } }
+        }
+    }
+
+    // MARK: 2f — trash section
+
+    private var trashList: some View {
+        let rows = VStack(alignment: .leading, spacing: 0) {
+            if model.trashItems.isEmpty {
+                Text("回收站是空的")
+                    .foregroundStyle(.secondary).padding(12)
+            }
+            ForEach(Array(model.trashItems.enumerated()), id: \.element.docId) { _, item in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.title).font(.system(size: 12)).lineLimit(1)
+                    if let at = item.trashedAt {
+                        Text(at.formatted(date: .abbreviated, time: .shortened))
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                    actionChip("恢复") { model.restoreTrashed(item.docId) }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                Divider()
+            }
+            if !model.trashItems.isEmpty {
+                actionChip("清空回收站…") { ui.confirmEmptyTrash = true }
+                    .frame(maxWidth: .infinity)
+                    .padding(8)
+            }
+        }
+        return Group {
+            if renderSafe { rows } else { ScrollView { LazyVStack(alignment: .leading, spacing: 0) { rows } } }
+        }
+    }
+
+    // MARK: 2f — storage section
+
+    private var storagePanel: some View {
+        let rows = VStack(alignment: .leading, spacing: 8) {
+            if let s = model.storageStats {
+                countRow("文档数", "\(s.docCount)")
+                ForEach(Array(s.byZone.keys.sorted()), id: \.self) { zone in
+                    countRow(zone, "\(s.byZone[zone] ?? 0)")
+                }
+                countRow("库文件", String(format: "%.1f MB",
+                                          Double(s.libraryBytes) / 1_048_576))
+                countRow("索引", String(format: "%.1f MB",
+                                        Double(s.indexBytes) / 1_048_576))
+                countRow("嵌入缓存", String(format: "%.1f MB",
+                                            Double(s.cacheBytes) / 1_048_576))
+                countRow("缓存条目", "\(s.embCacheEntries)")
+                ForEach(Array(s.monthlyGrowth.keys.sorted()), id: \.self) { ym in
+                    countRow(ym, "\(s.monthlyGrowth[ym] ?? 0)")
+                }
+                actionChip("清理嵌入缓存…") { ui.confirmCleanCache = true }
+                    .padding(.top, 6)
+            } else {
+                Text("加载中…").foregroundStyle(.secondary).padding(12)
+            }
+        }
+        return Group {
+            if renderSafe { rows } else { ScrollView { rows } }
+        }
+        .padding(.horizontal, 10)
     }
 
     // MARK: detail column
@@ -234,7 +621,16 @@ struct KnowledgeBaseView: View {
                         .font(.system(size: 16, weight: .semibold))
                         .padding(.horizontal, 16)
                         .padding(.top, 12)
-                    MarkdownBlocksView(blocks: model.detailBlocks, renderSafe: renderSafe)
+                    if model.detailTruncated {
+                        Button("显示全部(正文超过 \(KnowledgeBaseModel.detailBodyCap / 1000)KB)") {
+                            model.showAllDetail()
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                    }
+                    MarkdownBlocksView(blocks: model.detailBlocks,
+                                       renderSafe: renderSafe,
+                                       scrollTarget: model.detailScrollTarget)
                     Divider()
                     Text(model.detailPath)
                         .font(.system(size: 10))
