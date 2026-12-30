@@ -462,11 +462,16 @@ final class KnowledgeBaseModel {
 
     /// S1: the indexer finished a pass — refresh the sidebar counts and
     /// reload the open section (its list may have changed). Called on the
-    /// scheduler queue; refreshCounts/loadSection hop to bgQueue and back
-    /// to the main thread themselves.
+    /// scheduler queue; refreshCounts hops to bgQueue itself, and
+    /// loadSection goes through dispatchMain so `section`/`listGen` are
+    /// only ever written on the main thread (the view writes them there
+    /// too — a direct call would race the two writers).
     func refreshAfterIndexing() {
         refreshCounts(force: true)
-        loadSection(section)
+        dispatchMain { [weak self] in
+            guard let self else { return }
+            self.loadSection(self.section)
+        }
     }
 
     /// The view asks for confirmation first (double confirm, spec §3.5);
