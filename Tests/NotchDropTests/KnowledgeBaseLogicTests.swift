@@ -401,6 +401,102 @@ final class KnowledgeBaseLogicTests: XCTestCase {
         try db.stmt("INSERT INTO vectors(chunk_id,model,vec) VALUES(?,?,?)")
             .bind(1, cid).bind(2, "m1").bind(3, EmbeddingCache.encode(vec)).run()
     }
+
+    // MARK: step 2f fix §3 — citation positioning by source range (the old
+    // snippet-prefix string match broke on any Markdown markup)
+
+    /// Character-offset slice of `s` — the test-side inverse of the block
+    /// source ranges.
+    private func slice(_ s: String, _ r: Range<Int>) -> String {
+        let start = s.index(s.startIndex, offsetBy: r.lowerBound)
+        let end = s.index(s.startIndex, offsetBy: min(r.upperBound, s.count))
+        return String(s[start..<end])
+    }
+
+    func testBlockSourceRangesTrackRawLines() {
+        let body = "# 标题\n\n**加粗** 正文 [链](http://x.test)\n\n- 项目一\n\n"
+            + "> 引用行\n\n```swift\nlet a = 1\n```\n\n---\n"
+        let blocks = SafeMarkdown.blocks(body)
+        XCTAssertEqual(blocks.count, 6)
+        // kinds: h1, paragraph, listItem, quote, code, rule
+        XCTAssertEqual(slice(body, blocks[0].srcStart..<blocks[0].srcEnd), "# 标题")
+        XCTAssertEqual(slice(body, blocks[1].srcStart..<blocks[1].srcEnd),
+                       "**加粗** 正文 [链](http://x.test)")
+        XCTAssertEqual(slice(body, blocks[2].srcStart..<blocks[2].srcEnd), "- 项目一")
+        XCTAssertEqual(slice(body, blocks[3].srcStart..<blocks[3].srcEnd), "> 引用行")
+        XCTAssertEqual(slice(body, blocks[4].srcStart..<blocks[4].srcEnd),
+                       "```swift\nlet a = 1\n```")
+        XCTAssertEqual(slice(body, blocks[5].srcStart..<blocks[5].srcEnd), "---")
+        // the stripped `text` behavior is unchanged (markup gone, ranges raw)
+        XCTAssertEqual(blocks[0].text, "标题")
+        XCTAssertEqual(blocks[4].text, "let a = 1")
+    }
+
+    func testBlockIndexOverlapFindsCodeBlock() {
+        let body = "para one\n\n# Head\n\n```js\ncode\n```\n\nlast"
+        let blocks = SafeMarkdown.blocks(body)
+        let r = AskService.locateChunk("code\n```", in: body)
+        XCTAssertNotNil(r)
+        guard let r else { return }
+        let idx = SafeMarkdown.blockIndex(overlapping: r, in: blocks)
+        XCTAssertNotNil(idx)
+        if let idx {
+            guard case .code = blocks[idx].kind else { XCTFail("expected code block"); return }
+        }
+    }
+
+    func testLocateChunkHandlesMarkdown() {
+        let body = "# 标题\n\n**粗** 正文 `code` [链](http://x.test)\n"
+        let chunk = "**粗** 正文 `code` [链](http://x.test)"
+        let r = AskService.locateChunk(chunk, in: body)
+        XCTAssertNotNil(r)
+        if let r { XCTAssertEqual(slice(body, r), chunk) }
+        XCTAssertNil(AskService.locateChunk("不存在的片段", in: body))
+        XCTAssertNil(AskService.locateChunk("", in: body))
+    }
+
+    func testOpenCitationScrollsAndFallsBack() throws {
+        let (model, _, _) = makeModel("citation")
+        let body = "# 标题\n\n**粗** 正文\n\n```swift\nlet x = 1\n```\n"
+        model.docLoader = { _ in ("", "CiteDoc", body) }
+
+        // Locatable chunk → scroll request rides with the selection; the
+        // token bumps when the blocks land and the range overlaps the code
+        // block (raw markup included — the point of §3).
+        let r = AskService.locateChunk("```swift\nlet x = 1\n```", in: body)!
+        let c = AskService.Citation(label: "S1", docId: "d1", title: "CiteDoc",
+                                    chunkId: 1, ordinal: 0, snippet: "let x",
+                                    bodyStart: r.lowerBound, bodyEnd: r.upperBound)
+        model.openCitation(c)
+        waitUntil({ model.detailScrollToken > 0 }, "citation scroll consumed")
+        XCTAssertEqual(model.detailScrollRange, r)
+        XCTAssertFalse(model.citationNotFound)
+        XCTAssertEqual(model.detailTitle, "CiteDoc")
+        let idx = SafeMarkdown.blockIndex(overlapping: model.detailScrollRange!,
+                                          in: model.detailBlocks)
+        XCTAssertNotNil(idx)
+        if let idx {
+            guard case .code = model.detailBlocks[idx].kind else {
+                XCTFail("lands on the code block"); return
+            }
+        }
+
+        // Unlocatable chunk (nil offsets) → document opens + prompt, no scroll.
+        let c2 = AskService.Citation(label: "S1", docId: "d1", title: "CiteDoc",
+                                     chunkId: 1, ordinal: 0, snippet: "x",
+                                     bodyStart: nil, bodyEnd: nil)
+        model.openCitation(c2)
+        waitUntil({ model.citationNotFound }, "miss prompt set")
+        XCTAssertNil(model.detailScrollRange)
+
+        // A plain browse selection clears the citation state (synchronously —
+        // selectDoc resets the scroll fields before the async load).
+        let tokenBefore = model.detailScrollToken
+        model.selectDoc("d2")
+        XCTAssertFalse(model.citationNotFound)
+        XCTAssertNil(model.detailScrollRange)
+        XCTAssertEqual(model.detailScrollToken, tokenBefore)
+    }
 }
 
 /// §1 test stub: chat provider with a configurable delay. Its cancellation

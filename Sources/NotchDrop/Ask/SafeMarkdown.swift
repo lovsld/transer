@@ -44,6 +44,14 @@ enum SafeMarkdown {
         /// Inline-processed text: markup stripped, image hrefs dropped.
         var text: String
         var links: [Link]
+        /// Step 2f fix §3: source range in the parsed markdown — Character
+        /// offsets, half-open [srcStart, srcEnd), covering the RAW lines
+        /// this block came from (markup included). Citation scrolling maps
+        /// a chunk's body range onto blocks by overlap instead of matching
+        /// stripped text against a raw snippet, which failed on any
+        /// Markdown markup (headings, bold, links, code fences).
+        var srcStart: Int = 0
+        var srcEnd: Int = 0
     }
 
     // MARK: link verdict
@@ -71,45 +79,64 @@ enum SafeMarkdown {
 
     /// Line-based block parser. Unknown line shapes fall back to paragraph
     /// text; nothing here can trigger a load.
+    ///
+    /// Step 2f fix §3: every block records its SOURCE range (Character
+    /// offsets into `markdown`, half-open) — the raw lines, markup included.
     static func blocks(_ markdown: String) -> [Block] {
         var out: [Block] = []
         var para: [String] = []
+        var paraStart = 0, paraEnd = 0
         var code: [String]? = nil
         var codeLang: String? = nil
+        var codeStart = 0
         var quote: [String] = []
+        var quoteStart = 0, quoteEnd = 0
 
         func flushPara() {
             if !para.isEmpty {
                 let (text, links) = inline(para.joined(separator: " "))
-                out.append(Block(kind: .paragraph, text: text, links: links))
+                out.append(Block(kind: .paragraph, text: text, links: links,
+                                 srcStart: paraStart, srcEnd: paraEnd))
                 para = []
             }
         }
         func flushQuote() {
             if !quote.isEmpty {
                 let (text, links) = inline(quote.joined(separator: " "))
-                out.append(Block(kind: .quote, text: text, links: links))
+                out.append(Block(kind: .quote, text: text, links: links,
+                                 srcStart: quoteStart, srcEnd: quoteEnd))
                 quote = []
             }
         }
 
-        for raw in markdown.components(separatedBy: "\n") {
-            let line = raw.trimmingCharacters(in: .whitespaces)
+        // Raw lines with cumulative Character offsets (the "\n" counts 1).
+        var lines: [(raw: String, start: Int, end: Int)] = []
+        var off = 0
+        for raw in markdown.split(separator: "\n", omittingEmptySubsequences: false) {
+            let s = String(raw)
+            lines.append((s, off, off + s.count))
+            off += s.count + 1
+        }
+
+        for (ln, start, end) in lines {
+            let line = ln.trimmingCharacters(in: .whitespaces)
             // Code fence: raw text, no inline processing inside.
             if line.hasPrefix("```") {
                 if code == nil {
                     flushPara(); flushQuote()
                     codeLang = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
                     code = []
+                    codeStart = start
                 } else {
                     out.append(Block(kind: .code(language: codeLang),
-                                     text: (code ?? []).joined(separator: "\n"), links: []))
+                                     text: (code ?? []).joined(separator: "\n"), links: [],
+                                     srcStart: codeStart, srcEnd: end))
                     code = nil; codeLang = nil
                 }
                 continue
             }
             if code != nil {
-                code?.append(raw)
+                code?.append(ln)
                 continue
             }
             if line.isEmpty {
@@ -122,35 +149,50 @@ enum SafeMarkdown {
                 if !text.isEmpty {
                     flushPara(); flushQuote()
                     let (t, links) = inline(text)
-                    out.append(Block(kind: .heading(level), text: t, links: links))
+                    out.append(Block(kind: .heading(level), text: t, links: links,
+                                     srcStart: start, srcEnd: end))
                 }
                 continue
             }
             if line == "---" || line == "***" || line == "___" {
                 flushPara(); flushQuote()
-                out.append(Block(kind: .rule, text: "", links: []))
+                out.append(Block(kind: .rule, text: "", links: [],
+                                 srcStart: start, srcEnd: end))
                 continue
             }
             if line.hasPrefix(">") {
                 flushPara()
+                if quote.isEmpty { quoteStart = start }
                 quote.append(String(line.dropFirst().trimmingCharacters(in: .whitespaces)))
+                quoteEnd = end
                 continue
             }
             flushQuote()
             if let (indent, itemText) = listItem(line) {
                 flushPara()
                 let (t, links) = inline(itemText)
-                out.append(Block(kind: .listItem(indent: indent), text: t, links: links))
+                out.append(Block(kind: .listItem(indent: indent), text: t, links: links,
+                                 srcStart: start, srcEnd: end))
                 continue
             }
+            if para.isEmpty { paraStart = start }
             para.append(line)
+            paraEnd = end
         }
         flushPara()
         if let c = code {   // unterminated fence: still inert text
             out.append(Block(kind: .code(language: codeLang),
-                             text: c.joined(separator: "\n"), links: []))
+                             text: c.joined(separator: "\n"), links: [],
+                             srcStart: codeStart, srcEnd: lines.last?.end ?? 0))
         }
         return out
+    }
+
+    /// Step 2f fix §3: the first block whose SOURCE range overlaps `range`
+    /// (Character offsets into the same source string) — the citation
+    /// scroll target. nil when no block covers the range.
+    static func blockIndex(overlapping range: Range<Int>, in blocks: [Block]) -> Int? {
+        blocks.firstIndex { $0.srcStart < range.upperBound && $0.srcEnd > range.lowerBound }
     }
 
     /// `- item` / `* item` / `+ item` / `1. item` / `1) item` → (indent, text).

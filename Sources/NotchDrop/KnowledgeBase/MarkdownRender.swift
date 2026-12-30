@@ -20,9 +20,14 @@ struct MarkdownBlocksView: View {
     /// Step 2e screenshot hook: plain stack instead of ScrollView so
     /// ImageRenderer can render the content offscreen (see KnowledgeBaseView).
     var renderSafe = false
-    /// Step 2f: citation chip clicked — scroll to the first block whose text
-    /// contains this snippet fragment (nil = no scroll).
-    var scrollTarget: String?
+    /// Step 2f fix §3: citation chip clicked — scroll to the first block
+    /// whose SOURCE range overlaps this body range (Character offsets into
+    /// the same markdown the blocks were parsed from). `scrollToken` bumps
+    /// per request so re-clicking the same chip still re-scrolls; nil range
+    /// = nothing requested. Overlap matching works with markup in the
+    /// snippet — the old stripped-text `contains` did not.
+    var scrollRange: Range<Int>? = nil
+    var scrollToken: Int = 0
     @Bindable var ui: MarkdownUIState = .init()
 
     var body: some View {
@@ -32,9 +37,10 @@ struct MarkdownBlocksView: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView { content }
-                        .onChange(of: scrollTarget) { _, target in
-                            guard let target, !target.isEmpty else { return }
-                            if let idx = blocks.firstIndex(where: { $0.text.contains(target) }) {
+                        .onChange(of: scrollToken) { _, _ in
+                            guard let range = scrollRange else { return }
+                            if let idx = SafeMarkdown.blockIndex(overlapping: range,
+                                                                 in: blocks) {
                                 withAnimation { proxy.scrollTo(idx, anchor: .top) }
                             }
                         }

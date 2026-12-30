@@ -32,6 +32,14 @@ final class AskService {
         var chunkId: Int
         var ordinal: Int
         var snippet: String       // ≤200 chars of RAW chunk text around the match
+        /// Step 2f fix §3: where the chunk sits in the document body —
+        /// Character offsets, half-open. nil when the body was unreadable
+        /// or the chunk text isn't a substring of it; openCitation then
+        /// degrades to "open the document + prompt" instead of guessing
+        /// with a snippet-prefix string match (which broke on any Markdown
+        /// markup: the rendered block text has the markers stripped).
+        var bodyStart: Int? = nil
+        var bodyEnd: Int? = nil
     }
 
     /// Named AskResult (not Result) — Swift.Result would collide inside here.
@@ -191,14 +199,34 @@ final class AskService {
         }
         let byLabel = Dictionary(uniqueKeysWithValues: snippets.map { ($0.label, $0) })
         var citations: [Citation] = []
+        // §3: bodies are read once per docId — locating the chunk needs the
+        // RAW body text to search in.
+        var bodyCache: [String: String?] = [:]
+        func body(of docId: String) -> String? {
+            if let hit = bodyCache[docId] { return hit }
+            let b: String?
+            if let path = index.documentPath(docId),
+               let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+               let fm = Frontmatter.parse(data) {
+                b = String(data: fm.body, encoding: .utf8)
+            } else {
+                b = nil
+            }
+            bodyCache[docId] = b
+            return b
+        }
         for label in labels where byLabel[label] != nil
             && !citations.contains(where: { $0.label == label }) {
             guard let s = byLabel[label] else { continue }   // unknown ids dropped above
+            let located = body(of: s.chunk.docId)
+                .flatMap { Self.locateChunk(s.chunk.text, in: $0) }
             citations.append(Citation(label: label, docId: s.chunk.docId,
                                       title: docTitle(s.chunk.docId),
                                       chunkId: s.chunk.chunkId,
                                       ordinal: chunkOrdinal(s.chunk.chunkId),
-                                      snippet: SearchService.snippet(s.chunk.text, tokens: tokens)))
+                                      snippet: SearchService.snippet(s.chunk.text, tokens: tokens),
+                                      bodyStart: located?.lowerBound,
+                                      bodyEnd: located?.upperBound))
         }
         // No verifiable citations → refusal, whatever the model wrote.
         if citations.isEmpty {
@@ -284,6 +312,18 @@ final class AskService {
     }
 
     // MARK: doc lookups for citations
+
+    /// Step 2f fix §3: first occurrence of `chunkText` in `body` as a
+    /// Character-offset range, or nil when it isn't a substring. Chunker
+    /// output IS a substring of the body by construction (sections rejoin
+    /// their raw lines verbatim; hard-wrap slices are exact ranges);
+    /// anything else (hand-written chunks, drifted files) degrades to the
+    /// "open + prompt" fallback instead of a wrong scroll.
+    static func locateChunk(_ chunkText: String, in body: String) -> Range<Int>? {
+        guard !chunkText.isEmpty, let r = body.range(of: chunkText) else { return nil }
+        return body.distance(from: body.startIndex, to: r.lowerBound)
+            ..< body.distance(from: body.startIndex, to: r.upperBound)
+    }
 
     private func docTitle(_ docId: String) -> String {
         var t = ""

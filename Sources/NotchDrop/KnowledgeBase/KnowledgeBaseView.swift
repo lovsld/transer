@@ -621,6 +621,15 @@ struct KnowledgeBaseView: View {
                         .font(.system(size: 16, weight: .semibold))
                         .padding(.horizontal, 16)
                         .padding(.top, 12)
+                    if model.citationNotFound {
+                        // Step 2f fix §3 fallback: the cited chunk couldn't
+                        // be located in the body — open + prompt, no scroll.
+                        Text("未能定位引用片段——已打开文档全文")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 2)
+                    }
                     if model.detailTruncated {
                         Button("显示全部(正文超过 \(KnowledgeBaseModel.detailBodyCap / 1000)KB)") {
                             model.showAllDetail()
@@ -630,7 +639,8 @@ struct KnowledgeBaseView: View {
                     }
                     MarkdownBlocksView(blocks: model.detailBlocks,
                                        renderSafe: renderSafe,
-                                       scrollTarget: model.detailScrollTarget)
+                                       scrollRange: model.detailScrollRange,
+                                       scrollToken: model.detailScrollToken)
                     Divider()
                     Text(model.detailPath)
                         .font(.system(size: 10))

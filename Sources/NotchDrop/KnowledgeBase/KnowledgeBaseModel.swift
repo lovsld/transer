@@ -64,8 +64,21 @@ final class KnowledgeBaseModel {
     /// True when the body exceeded `detailBodyCap` and only a prefix is
     /// rendered — "显示全部" clears it (step 2e fix 7).
     var detailTruncated = false
-    /// Snippet text a citation chip asked to scroll to (step 2f: 引用芯片).
-    var detailScrollTarget: String?
+    /// Step 2f fix §3: citation chip clicked — the detail view scrolls to
+    /// the first block whose SOURCE range overlaps this body range
+    /// (Character offsets into the document body). Replaces the old
+    /// snippet-prefix string match, which broke on any Markdown markup.
+    var detailScrollRange: Range<Int>?
+    /// Bumped per consumed citation request so re-clicking the same chip
+    /// (unchanged range) still re-scrolls — onChange needs a change.
+    var detailScrollToken = 0
+    /// §3 fallback: the cited chunk couldn't be located in the body — the
+    /// document is still opened, with this prompt instead of a scroll.
+    var citationNotFound = false
+    /// Written by selectDoc BEFORE the async load; consumed by applyDetail
+    /// when the blocks land (queue dispatch orders the write first, so the
+    /// test seam's synchronous dispatcher can't race it).
+    private var pendingScrollRange: Range<Int>?
     /// Bodies over this byte count render truncated first (step 2e fix 7).
     static let detailBodyCap = 200_000
 
@@ -244,9 +257,19 @@ final class KnowledgeBaseModel {
 
     // MARK: detail
 
-    func selectDoc(_ id: String) {
+    /// `citation` — step 2f fix §3: openCitation routes through here so the
+    /// scroll request travels WITH the selection (set before the async read;
+    /// a plain browse selection clears all citation scroll state).
+    func selectDoc(_ id: String, citation: AskService.Citation? = nil) {
         selectedDocId = id
-        detailScrollTarget = nil
+        detailScrollRange = nil
+        if let c = citation, let s = c.bodyStart, let e = c.bodyEnd, e > s {
+            pendingScrollRange = s..<e
+            citationNotFound = false
+        } else {
+            pendingScrollRange = nil
+            citationNotFound = citation != nil   // nil-range citation → 提示
+        }
         let loader = docLoader
         bgQueue.async { [weak self] in
             guard let self else { return }
@@ -288,6 +311,13 @@ final class KnowledgeBaseModel {
             detailTruncated = false
             detailFullBody = ""
             detailBlocks = SafeMarkdown.blocks(body)
+        }
+        // Step 2f fix §3: a pending citation scroll attaches to the freshly
+        // parsed blocks; the view re-scrolls on the token change.
+        if let r = pendingScrollRange {
+            detailScrollRange = r
+            detailScrollToken &+= 1
+            pendingScrollRange = nil
         }
     }
 
@@ -486,11 +516,13 @@ final class KnowledgeBaseModel {
         }
     }
 
-    /// Citation chip clicked: select the cited document and ask the detail
-    /// view to scroll to the snippet (step 2f).
+    /// Citation chip clicked: select the cited document and scroll the
+    /// detail to the cited chunk's SOURCE range (§3). When the chunk
+    /// couldn't be located in the body (unreadable file / drifted text),
+    /// the document still opens and the view prompts instead — no guessing
+    /// with stripped-text matching.
     func openCitation(_ c: AskService.Citation) {
-        selectDoc(c.docId)
-        detailScrollTarget = String(c.snippet.prefix(60))
+        selectDoc(c.docId, citation: c)
     }
 
     /// AskService is built per model instance (shares the SearchService, so
