@@ -42,18 +42,20 @@ final class ServicesTests: XCTestCase {
         let idx = try IndexStore(path: root.appendingPathComponent("index.sqlite").path)
         let (docId, chunkIds) = try seedDocWithVectors(idx, docId: "keep-doc",
                                                        vectors: [[1, 0, 0], [0, 1, 0]])
-        // Simulate the old bug's residue: delete the chunk rows but leave
-        // their vectors (what deleteDocument used to produce).
-        try idx.db.exec("DELETE FROM chunks WHERE doc_id='\(docId)'")
+        // Simulate the old bug's residue for the FIRST chunk only: delete
+        // its chunk row but leave the vector behind (what deleteDocument
+        // used to produce). The second chunk stays live — its vector must
+        // SURVIVE the cleanup (the review asked for exactly this guard).
+        try idx.db.stmt("DELETE FROM chunks WHERE id=?").bind(1, chunkIds[0]).run()
         // Plus a never-referenced vector row.
         try idx.db.stmt("INSERT INTO vectors(chunk_id,model,vec) VALUES(999999,'m',?)")
             .bind(1, EmbeddingCache.encode([0, 0, 1])).run()
         let removed = try idx.cleanupOrphanVectors()
-        XCTAssertEqual(removed, chunkIds.count + 1)
+        XCTAssertEqual(removed, 2, "residue + ghost removed")
         var live = -1
         _ = try idx.db.stmt("SELECT COUNT(*) FROM vectors WHERE chunk_id=?")
-            .bind(1, chunkIds[0]).each { live = $0.int(0) }
-        XCTAssertEqual(live, 0, "the residue for a live chunk id must be gone")
+            .bind(1, chunkIds[1]).each { live = $0.int(0) }
+        XCTAssertEqual(live, 1, "a live chunk's vector must survive cleanup")
         var ghost = -1
         _ = try idx.db.stmt("SELECT COUNT(*) FROM vectors WHERE chunk_id=999999")
             .each { ghost = $0.int(0) }

@@ -83,8 +83,18 @@ final class AppServices {
         // Zone exclusions (trash/, archive/) are relative to the library
         // root — the index needs to know it.
         index.libraryRoot = lib.root
-        self.embCache = try EmbeddingCache(
-            path: lib.indexDir.appendingPathComponent("embcache.sqlite").path)
+        // Review (小问题): a CORRUPT embedding cache is rebuildable — back
+        // it up and start fresh instead of failing the whole assembly (the
+        // index is user data; the cache is not).
+        let cachePath = lib.indexDir.appendingPathComponent("embcache.sqlite").path
+        do {
+            self.embCache = try EmbeddingCache(path: cachePath)
+        } catch {
+            let backup = cachePath + ".corrupt-\(Int(Date().timeIntervalSince1970))"
+            try? FileManager.default.moveItem(atPath: cachePath, toPath: backup)
+            debugLog("AppServices: embedding cache corrupted — backed up to \(backup), rebuilding")
+            self.embCache = try EmbeddingCache(path: cachePath)
+        }
         // Orphan vectors (residue of the old deleteDocument order) are
         // cleaned BEFORE the matrix loads, so the matrix never sees them.
         _ = try index.cleanupOrphanVectors()

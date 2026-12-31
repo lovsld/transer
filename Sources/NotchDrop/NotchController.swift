@@ -134,7 +134,26 @@ final class NotchController {
         // second IndexStore/gateway/matrix here, so db.critical serializes
         // against the KB window and the indexer shares the resident matrix.
         guard let services = AppServices.shared else {
-            debugLog("wireLibrary: no AppServices (index open failed) — notch runs without library")
+            // Review (小问题): the index could not be opened — dropped files
+            // still go to the library inbox (never silently to the legacy
+            // Output folder); the next launch's startup sweep indexes them
+            // once the index is reachable. The KB window shows the reason
+            // (indexError banner).
+            debugLog("wireLibrary: no AppServices (index open failed) — drops go to inbox")
+            let lib = LibraryStore(root: AppServices.resolveRoot(
+                settings: SettingsStore.load()))
+            try? lib.ensureDirs()
+            let idGen = { ULID.make() }
+            queue.resultWriter = { [weak lib] target, text in
+                guard let lib else { throw NSError(domain: "NotchDrop", code: 9) }
+                let isURL = target.hasPrefix("http://") || target.hasPrefix("https://")
+                let url = try lib.writeNew(
+                    id: idGen(), title: (target as NSString).lastPathComponent,
+                    sourceType: isURL ? "url" : "file", source: target,
+                    body: Data(text.utf8))
+                debugLog("library: wrote inbox/\(url.lastPathComponent) (index offline)")
+                return url.path
+            }
             return
         }
         // "file" mode: no auto-indexing, but everything else stays wired
