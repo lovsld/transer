@@ -451,6 +451,105 @@ final class ServicesTests: XCTestCase {
         XCTAssertEqual(passes, 3)
     }
 
+    /// Review #1 scenario 2: a budget-paused scheduler parks its wake at
+    /// the day boundary; when a job fails afterwards (budget raised), the
+    /// EARLIER wake must replace it — not be dropped behind the boundary.
+    func testSchedulerKeepsEarliestWake_budgetReschedule() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        s.daily_call_limit = 1
+        let services = try AppServices(settings: s)
+        services.gateway.setProvider(FailingEmbed())
+        let sched = try XCTUnwrap(services.scheduler)
+        var clock = 1000
+        sched.now = { clock }
+        services.index.nowEpoch = { clock }
+        sched.dayBoundary = { clock + 86400 }
+        var wakes: [(epoch: Int, fire: () -> Void)] = []
+        sched.wakeScheduler = { epoch, fire in wakes.append((epoch, fire)) }
+        let done = DispatchSemaphore(value: 0)
+        sched.onPass = { _ in done.signal() }
+        try services.lib.writeNew(id: "d1", title: "t", sourceType: "file",
+                                  source: "/src/d1", body: Data("内容".utf8))
+        services.gateway.recordUsage(capability: "embedding", calls: 5, tokens: 0)
+        sched.trigger()
+        _ = done.wait(timeout: .now() + 10)
+        XCTAssertEqual(wakes.last?.epoch, clock + 86400, "budget pause parks at the boundary")
+        // Budget raised → the pending job runs and fails → its wake (now+60)
+        // is EARLIER than the boundary wake and must replace it.
+        var s2 = s
+        s2.daily_call_limit = 0
+        services.applySettings(s2)
+        services.gateway.setProvider(FailingEmbed())   // updateSettings drops providers
+        _ = done.wait(timeout: .now() + 10)
+        XCTAssertEqual(wakes.last?.epoch, clock + 60,
+                       "the earlier wake must replace the boundary wake, not hide behind it")
+    }
+
+    /// Review #1 scenario 1: staggered first failures keep their own
+    /// earliest retries — A (fails 400 → 460 → 580 → 700) and B (fails 430
+    /// → 490 → 610 → 730) interleave without either waiting for the other's
+    /// later wake; a fired wake must not leave the next one unscheduled.
+    func testSchedulerKeepsEarliestWake_staggeredRetries() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        let services = try AppServices(settings: s)
+        services.gateway.setProvider(FailingEmbed())
+        let sched = try XCTUnwrap(services.scheduler)
+        var clock = 400
+        sched.now = { clock }
+        services.index.nowEpoch = { clock }
+        var wakes: [(epoch: Int, fire: () -> Void)] = []
+        sched.wakeScheduler = { epoch, fire in wakes.append((epoch, fire)) }
+        let done = DispatchSemaphore(value: 0)
+        sched.onPass = { _ in done.signal() }
+        var attemptsA: [Int] = []; var attemptsB: [Int] = []
+        var lastA = 0; var lastB = 0
+        func record0() {
+            var n = -1
+            _ = try? services.index.db.stmt("SELECT attempts FROM jobs WHERE doc_id='a'")
+                .each { n = $0.int(0) }
+            if n > lastA { attemptsA.append(clock); lastA = n }
+        }
+        func record() {
+            var n = -1
+            _ = try? services.index.db.stmt("SELECT attempts FROM jobs WHERE doc_id='a'")
+                .each { n = $0.int(0) }
+            if n > lastA { attemptsA.append(clock); lastA = n }
+            _ = try? services.index.db.stmt("SELECT attempts FROM jobs WHERE doc_id='b'")
+                .each { n = $0.int(0) }
+            if n > lastB { attemptsB.append(clock); lastB = n }
+        }
+        try services.lib.writeNew(id: "a", title: "ta", sourceType: "file",
+                                  source: "/src/a", body: Data("内容一".utf8))
+        sched.trigger()
+        _ = done.wait(timeout: .now() + 10)          // A fails at 400 → wake 460
+        record0()
+        clock = 430
+        try services.lib.writeNew(id: "b", title: "tb", sourceType: "file",
+                                  source: "/src/b", body: Data("内容二".utf8))
+        sched.trigger()
+        _ = done.wait(timeout: .now() + 10)          // B fails at 430 → wake 490 (460 kept)
+        XCTAssertEqual(wakes.last?.epoch, 460)
+        // Fire wakes chronologically; record each document's attempt times.
+        record()
+        var rounds = 0
+        while rounds < 12 {
+            guard let idx = wakes.enumerated()
+                .filter({ $0.element.0 > clock })
+                .min(by: { $0.element.0 < $1.element.0 })?.offset else { break }
+            let (epoch, fire) = wakes.remove(at: idx)
+            clock = epoch
+            fire()
+            _ = done.wait(timeout: .now() + 10)
+            record()
+            rounds += 1
+        }
+        // backoff 30·2^attempts: A 400→460→580→820→1300(failed); B 430→490→610→850→1330
+        XCTAssertEqual(attemptsA, [400, 460, 580, 820, 1300])
+        XCTAssertEqual(attemptsB, [430, 490, 610, 850, 1330])
+    }
+
     /// Budget exhausted → the pass does not spin; the wake is scheduled at
     /// the day boundary and the job stays pending (not failed).
     func testSchedulerBudgetPauseWakesAtDayBoundary() throws {

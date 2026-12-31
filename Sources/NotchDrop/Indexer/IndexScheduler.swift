@@ -37,7 +37,13 @@ final class IndexScheduler {
     private let lock = NSLock()
     private var running = false
     private var pendingTrigger = false
-    private var wakeScheduled = false
+    /// The earliest scheduled wake epoch (Int.max = none) and its generation:
+    /// a reschedule bumps the generation, so an already-dispatched wake that
+    /// fires late recognises itself as superseded — and never clears the
+    /// newer wake's state (review #1: the old bool flag dropped any later
+    /// EARLIER wake, e.g. a budget-boundary wake hiding a now+60 retry).
+    private var wakeEpoch = Int.max
+    private var wakeGeneration = 0
     private var wakeObserver: NSObjectProtocol?
 
     init(index: IndexStore, indexer: IndexerService, gateway: ModelGateway) {
@@ -106,13 +112,18 @@ final class IndexScheduler {
 
     private func scheduleWake(at epoch: Int) {
         lock.lock()
-        guard !wakeScheduled else { lock.unlock(); return }
-        wakeScheduled = true
+        guard epoch < wakeEpoch else { lock.unlock(); return }   // keep the EARLIEST
+        wakeEpoch = epoch
+        wakeGeneration += 1
+        let gen = wakeGeneration
         lock.unlock()
         wakeScheduler(epoch) { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            self.wakeScheduled = false
+            // Superseded by an earlier reschedule — do not fire, and do not
+            // touch the newer wake's state.
+            guard self.wakeGeneration == gen else { self.lock.unlock(); return }
+            self.wakeEpoch = Int.max
             self.lock.unlock()
             self.trigger()
         }
