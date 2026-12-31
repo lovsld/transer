@@ -25,6 +25,9 @@ final class EngineClient {
         var exited = false
         var exitStatus: Int32 = 0
         var intentionalStop = false
+        /// Signalled by the terminationHandler, so stopAndWait can tell a
+        /// graceful exit from one that needs a kill.
+        let terminated = DispatchSemaphore(value: 0)
 
         init(generation: Int, process: Process) {
             self.generation = generation
@@ -176,6 +179,7 @@ final class EngineClient {
             guard let self, let cur = self.session, cur.generation == s.generation else { return }
             cur.exited = true
             cur.exitStatus = proc.terminationStatus
+            cur.terminated.signal()
             self.onExit?(proc.terminationStatus)
             // Step S2: unexpected termination (no matching stop()) → the
             // supervisor decides: backoff restart or a user retry prompt.
@@ -201,11 +205,32 @@ final class EngineClient {
         try s.stdin.fileHandleForWriting.write(contentsOf: line)
     }
 
+    /// Whether the engine this client started is still alive.
+    var isRunning: Bool { session?.process.isRunning ?? false }
+
     func stop() {
         guard let s = session else { return }
         s.intentionalStop = true
         stopped = true
         s.process.terminate()
+        s.close()
+    }
+
+    /// Step S2 (建议并入): stop the engine on app exit. The stop signal goes
+    /// first; an engine that ignores it is killed once the timeout expires.
+    /// Only the process this client started is touched — the session holds it
+    /// and nothing else.
+    func stopAndWait(timeout: TimeInterval = 2) {
+        guard let s = session else { return }
+        s.intentionalStop = true
+        stopped = true
+        s.process.terminate()
+        if s.terminated.wait(timeout: .now() + timeout) == .timedOut {
+            // Process has no kill(); SIGKILL by pid is the only thing that
+            // ends an engine trapping the stop signal.
+            kill(s.process.processIdentifier, SIGKILL)
+            _ = s.terminated.wait(timeout: .now() + timeout)
+        }
         s.close()
     }
 

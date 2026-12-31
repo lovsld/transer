@@ -1789,4 +1789,10 @@ if ProcessInfo.processInfo.environment["NOTCH_OPEN_KB"] != nil
 if ProcessInfo.processInfo.environment["NOTCH_OPEN_SETTINGS"] != nil {
     SettingsWindowController().show()
 }
+// Step S2 (建议并入): stop the engine when the app exits. Without this the
+// Python process was orphaned on every quit.
+NotificationCenter.default.addObserver(
+    forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
+        controller.shutdown()
+    }
 app.run()

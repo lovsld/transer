@@ -54,12 +54,24 @@ final class EngineLifecycleTests: XCTestCase {
         ///   hang    — read and never answer (the "engine stuck" case)
         ///   half    — write a partial line with no newline, then hang
         ///   bad     — one malformed line, then keep answering pings
+        ///   ignoreterm — trap SIGTERM, so only a kill ends it
         static let script = """
         import json, os, sys, time
         mode = os.environ.get("NOTCH_FAKE_MODE", "ping")
         if mode == "exit":
             time.sleep(0.2)
             sys.exit(3)
+        if mode == "ignoreterm":
+            import signal
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            # Announce readiness: terminate() can land while the interpreter
+            # is still starting, before the handler exists, and the default
+            # action would end it. Never reads stdin either — closing the
+            # pipes must not end it, or the test passes with no kill at all.
+            sys.stdout.write(json.dumps({"kind": "ready"}) + "\\n")
+            sys.stdout.flush()
+            time.sleep(300)
+            sys.exit(0)
         if mode == "half":
             sys.stdout.write('{\\"id\\": 1, \\"kind\\": \\"res')
             sys.stdout.flush()
@@ -183,5 +195,32 @@ final class EngineLifecycleTests: XCTestCase {
         // Reaching this line at all is the assertion: before the fix the
         // SIGPIPE ended the process here instead of returning.
         client.stop()
+    }
+
+    /// 建议并入: the app used to exit without stopping the engine, leaving an
+    /// orphan behind. A well-behaved engine ends on the stop signal alone.
+    func testStopAndWaitStopsAWellBehavedEngine() throws {
+        let (client, _) = try makeClient(mode: "ping")
+        XCTAssertTrue(client.isRunning)
+        client.stopAndWait(timeout: 2)
+        XCTAssertFalse(client.isRunning, "the engine survived the stop signal")
+    }
+
+    /// An engine that traps SIGTERM must still be ended — by a kill, after the
+    /// timeout — and only the one this client started.
+    func testStopAndWaitKillsAnEngineThatIgnoresSIGTERM() throws {
+        let (client, _) = try makeClient(mode: "ignoreterm")
+        // Wait for the handler to exist: terminate() before that hits the
+        // default action and the test would pass for the wrong reason.
+        let ready = DispatchSemaphore(value: 0)
+        client.onLine = { line in
+            if line.contains("\"ready\"") { ready.signal() }
+        }
+        XCTAssertEqual(ready.wait(timeout: .now() + 10), .success,
+                       "the engine never announced readiness")
+        XCTAssertTrue(client.isRunning)
+        client.stopAndWait(timeout: 0.5)
+        XCTAssertFalse(client.isRunning,
+                       "an engine that ignored SIGTERM was never killed")
     }
 }

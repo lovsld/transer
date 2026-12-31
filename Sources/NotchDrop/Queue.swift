@@ -109,9 +109,10 @@ final class Queue {
     }
 
     /// Stop the engine this queue started. Only our own process — the client
-    /// holds the single session it spawned.
+    /// holds the single session it spawned. The stop signal goes first; an
+    /// engine that ignores it is killed after the timeout.
     func shutdown() {
-        engine.stop()
+        engine.stopAndWait()
     }
 
     func enqueue(targets: [String], options: [String: Any] = [:]) {
