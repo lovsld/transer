@@ -1012,6 +1012,29 @@ final class ServicesTests: XCTestCase {
         XCTAssertEqual(attemptsB, [430, 490, 610, 850, 1330])
     }
 
+    /// S1 review#3 应改 4: the DEFAULT wakeScheduler uses a wall deadline.
+    /// Every other wake test injects `wakeScheduler`, so this is the only one
+    /// that exercises the production default — it must fire at the wall time
+    /// it was given, not before. (Real system sleep is not tested here; the
+    /// review derived this item from reading the code.)
+    func testDefaultWakeSchedulerFiresAtWallTime() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        let services = try AppServices(settings: s)
+        let sched = try XCTUnwrap(services.scheduler)
+        // The wake epoch is whole seconds, so compare against the truncated
+        // deadline — not against the fractional Date it came from.
+        let epoch = Int(Date().addingTimeInterval(1).timeIntervalSince1970)
+        let started = Date().timeIntervalSince1970
+        let fired = DispatchSemaphore(value: 0)
+        sched.wakeScheduler(epoch) { fired.signal() }
+        _ = fired.wait(timeout: .now() + 10)
+        let fireTime = Date().timeIntervalSince1970
+        XCTAssertGreaterThanOrEqual(fireTime, Double(epoch) - 0.05,
+                                    "fired before its wall deadline")
+        XCTAssertLessThan(fireTime - started, 5, "the wall wake never fired")
+    }
+
     /// Budget exhausted → the pass does not spin; the wake is scheduled at
     /// the day boundary and the job stays pending (not failed).
     func testSchedulerBudgetPauseWakesAtDayBoundary() throws {
