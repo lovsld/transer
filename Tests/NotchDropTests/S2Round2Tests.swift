@@ -155,6 +155,14 @@ final class S2Round2Tests: XCTestCase {
         XCTAssertEqual(q.tasks[1].state, .waiting,
                        "the unsent task should go back to the queue, not be charged")
 
+        // 等重启后的派发也排上了再放闸：这样过期的那次派发到达主线程时，任务
+        // 已经是 .processing，只有序号判断能挡住它。早放闸的话，这条保护测不到。
+        let redispatched = Date().addingTimeInterval(10)
+        while Date() < redispatched
+                && !(q.supervisor.phase == .running && q.tasks[1].state == .processing) {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(q.tasks[1].state, .processing, "the restart never re-dispatched task 2")
         gate.signal()
         XCTAssertTrue(waitDone(q),
                       "the queue never drained: \(q.tasks.map { "\($0.state)/retries=\($0.crashRetries)" })")
