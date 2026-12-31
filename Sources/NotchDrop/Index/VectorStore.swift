@@ -37,7 +37,9 @@ protocol VectorStore: AnyObject {
 /// with SIMD4 dot products and bounded (size-k) insertion instead of a full
 /// sort. `remove` swaps with the last row — O(1).
 final class ResidentVectorStore: VectorStore {
-    let model: String
+    /// S1 review#4: mutable so applySettings can switch the matrix to a
+    /// new embedding model (reset + reload); readers only ever read it.
+    private(set) var model: String
     private(set) var dim: Int
 
     private var ids: [Int] = []          // parallel to rows
@@ -57,6 +59,27 @@ final class ResidentVectorStore: VectorStore {
         self.model = model
         self.dim = dim
         pthread_rwlock_init(&rwlock, nil)
+    }
+
+    /// S1 review#4: an empty matrix (nothing loaded yet — the empty-library
+    /// start of task 4, extended to the model axis) adopts the first model
+    /// written to it. Callers hold the DB lock when they call this, so the
+    /// lock order stays database → matrix.
+    func adoptModelIfEmpty(_ model: String) {
+        write { if self.model.isEmpty { self.model = model } }
+    }
+
+    /// S1 review#4: switch to a different embedding model — every row and
+    /// the dim go (the old model's vectors must not survive in the matrix);
+    /// the caller reloads the new model's vectors via loadAll.
+    func reset(model: String) {
+        write {
+            self.model = model
+            self.dim = 0
+            self.ids = []
+            self.rows.removeAll(keepingCapacity: true)
+            self.indexById = [:]
+        }
     }
 
     deinit { pthread_rwlock_destroy(&rwlock) }

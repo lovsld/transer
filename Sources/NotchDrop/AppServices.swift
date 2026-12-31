@@ -43,6 +43,25 @@ final class AppServices {
     /// "file" mode together with the indexer.
     let scheduler: IndexScheduler?
 
+    /// Load the matrix for `model` from the index (batched reads, no long
+    /// lock) — used at init and when the embedding model changes (review
+    /// #4: the matrix switches WITH the gateway, old-model rows cleared).
+    func reloadMatrix(model: String) {
+        vectors.reset(model: model)
+        guard !model.isEmpty else { return }
+        var loaded: [(id: Int, vec: [Float])] = []
+        do {
+            try index.db.stmt("SELECT chunk_id, vec FROM vectors WHERE model=?")
+                .bind(1, model).each { row in
+                    guard let blob = row.data(1) else { return }
+                    loaded.append((row.int(0), EmbeddingCache.decode(blob, dim: blob.count / 4)))
+                }
+        } catch {
+            debugLog("AppServices: matrix reload failed for \(model): \(error)")
+        }
+        if !loaded.isEmpty { vectors.loadAll(vectors: loaded) }
+    }
+
     /// The one directory resolution: NOTCH_LIBRARY_DIR env → settings
     /// .library_dir → ~/NotchDropLibrary.
     static func resolveRoot(settings: AppSettings) -> URL {
@@ -72,6 +91,9 @@ final class AppServices {
 
         self.gateway = ModelGateway(settings: settings, usageStore: index)
         let embModel = gateway.provider("embedding").model
+        self.vectors = ResidentVectorStore(model: embModel, dim: 0)
+        // Inline (not reloadMatrix): init must finish all stored properties
+        // before any method call on self.
         var loaded: [(id: Int, vec: [Float])] = []
         if !embModel.isEmpty {
             try index.db.stmt("SELECT chunk_id, vec FROM vectors WHERE model=?")
@@ -80,7 +102,6 @@ final class AppServices {
                     loaded.append((row.int(0), EmbeddingCache.decode(blob, dim: blob.count / 4)))
                 }
         }
-        self.vectors = ResidentVectorStore(model: embModel, dim: 0)
         if !loaded.isEmpty { vectors.loadAll(vectors: loaded) }
 
         // User settings into every service — the old assemblies passed
@@ -124,6 +145,14 @@ final class AppServices {
         review.confidenceThreshold = s.review_confidence_threshold
         search.maxTokenDF = s.search_max_token_df
         search.ftsHitBudget = s.search_fts_hit_budget
+        // Review #4: an embedding-model change switches the matrix with
+        // the gateway — cleared and reloaded for the new model. In-flight
+        // indexing is model-guarded (IndexerService), so old-model results
+        // never land in the new matrix.
+        let newModel = gateway.provider("embedding").model
+        if newModel != vectors.model {
+            reloadMatrix(model: newModel)
+        }
         // Review #2: a settings change is an explicit event — it resurrects
         // failed jobs once (the user's per-job retry stays retryFailedJob).
         _ = index.resurrectFailedJobs()

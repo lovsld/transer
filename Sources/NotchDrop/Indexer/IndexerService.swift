@@ -245,7 +245,11 @@ final class IndexerService {
         // the first uncached chunk. Incomplete embeds leave the document at
         // `embedding_pending` — FTS-searchable, absent from vector search.
         if embedConfigured {
-            let model = gateway.provider("embedding").model
+            // Review #4: ONE embedding config for the whole run — the
+            // provider is captured once, never re-fetched mid-run (a
+            // settings save must not swap it underneath the batches).
+            let embedProvider = gateway.provider("embedding")
+            let model = embedProvider.model
             var vecs: [[Float]?] = .init(repeating: nil, count: chunks.count)
             var pendingOrdinals: [Int] = []
             for (i, c) in chunks.enumerated() {
@@ -257,7 +261,7 @@ final class IndexerService {
             while j < pendingOrdinals.count {
                 let batchOrdinals = Array(pendingOrdinals[j..<min(j + embedBatchSize, pendingOrdinals.count)])
                 let texts = batchOrdinals.map { chunks[$0] }
-                guard let out = embedBatch(texts: texts, model: model), out.count == texts.count else {
+                guard let out = embedBatch(texts: texts, provider: embedProvider), out.count == texts.count else {
                     debugLog("indexer: embed failed for \(docId) at batch \(j)")
                     return .retry("embed batch \(j / embedBatchSize + 1) failed")
                 }
@@ -271,19 +275,31 @@ final class IndexerService {
             // section with a cancel check up front — a vector can never land
             // after a cancel (delete removes resident vectors inside its own
             // critical section, serialized against this one).
+            var dimMismatch = false
             do {
                 try index.db.critical {
                     if isCanceled(jobId) { throw CancelledError() }
+                    // Review #4: an empty matrix adopts this run's model
+                    // before the writes (the guard below then matches).
+                    vectors.adoptModelIfEmpty(model)
                     for (i, v) in vecs.enumerated() {
                         guard let v else { continue }
                         let chunkId = chunkIdAt(docId: docId, ordinal: i) ?? i
                         try index.db.stmt("INSERT OR REPLACE INTO vectors(chunk_id,model,vec) VALUES(?,?,?)")
                             .bind(1, chunkId).bind(2, model).bind(3, EmbeddingCache.encode(v)).run()
-                        vectors.set(chunkId: chunkId, vector: v)
+                        // Review #4: only the CURRENT model's vectors enter
+                        // the resident matrix; a rejected (dim-mismatched)
+                        // vector must not leave the doc marked indexed.
+                        if vectors.model == model, !vectors.set(chunkId: chunkId, vector: v) {
+                            dimMismatch = true
+                        }
                     }
                 }
             } catch is CancelledError { return .canceled }
             catch { return .retry("vector write: \(error.localizedDescription)") }
+            if dimMismatch {
+                return .retry("vector dim mismatch — matrix not updated")
+            }
             // Step 2f fix §2: maintain this doc's mean-vector cache row right
             // after its vectors land — duplicate detection reads
             // doc_mean_vectors instead of re-aggregating per document, and
@@ -508,10 +524,10 @@ final class IndexerService {
         return n
     }
 
-    private func embedBatch(texts: [String], model: String) -> [[Float]]? {
+    private func embedBatch(texts: [String], provider: ModelProvider) -> [[Float]]? {
         var out: [[Float]]?
         let sem = DispatchSemaphore(value: 0)
-        self.gateway.provider("embedding").embed(texts: texts) { [self] result in
+        provider.embed(texts: texts) { [self] result in
             defer { sem.signal() }
             if case .success(let vecs) = result {
                 gateway.recordUsage(capability: "embedding", calls: 1,

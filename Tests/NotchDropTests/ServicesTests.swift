@@ -451,6 +451,77 @@ final class ServicesTests: XCTestCase {
         XCTAssertEqual(passes, 3)
     }
 
+    /// Review #4b: switching the embedding model switches the matrix with
+    /// the gateway — old-model rows are cleared, new-model rows reloaded
+    /// (same dim: without the switch both would sit mixed in one matrix).
+    func testApplySettingsSwitchesMatrixWithGateway() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        s.embedding.model = "m1"
+        s.embedding.base_url = "http://a.test/v1"
+        let services = try AppServices(settings: s)
+        XCTAssertEqual(services.vectors.model, "m1")
+        var m1Chunk = -1; var m2Chunk = -1
+        try services.index.db.transaction { db in
+            for (model, doc) in [("m1", "docA"), ("m2", "docB")] {
+                try db.stmt("INSERT INTO chunks(doc_id,ordinal,text,dim) VALUES(?,?,?,?)")
+                    .bind(1, doc).bind(2, 0).bind(3, "t").bind(4, 0).run()
+                let cid = db.lastInsertRowId
+                try db.stmt("INSERT INTO vectors(chunk_id,model,vec) VALUES(?,?,?)")
+                    .bind(1, cid).bind(2, model).bind(3, EmbeddingCache.encode([1, 0, 0])).run()
+                if model == "m1" { m1Chunk = cid } else { m2Chunk = cid }
+            }
+        }
+        var s2 = s
+        s2.embedding.model = "m2"
+        services.applySettings(s2)
+        XCTAssertEqual(services.vectors.model, "m2")
+        XCTAssertEqual(services.vectors.stats().loaded, 1)
+        XCTAssertFalse(services.vectors.contains(chunkId: m1Chunk),
+                       "old-model vector survived the switch")
+        XCTAssertTrue(services.vectors.contains(chunkId: m2Chunk))
+    }
+
+    /// Review #4a: applySettings hammered while indexing and searching run
+    /// — race-free under Thread Sanitizer (gateway lock + service property
+    /// locks + matrix rwlock). The doc ends up indexed and FTS-searchable.
+    func testApplySettingsConcurrentWithIndexingAndSearch() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        let services = try AppServices(settings: s)
+        services.gateway.setProvider(StubEmbed())
+        try services.lib.writeNew(id: "d1", title: "t", sourceType: "file",
+                                  source: "/src/d1", body: Data("苹果 水果".utf8))
+        services.scheduler!.trigger()
+        let g = DispatchGroup()
+        g.enter()
+        DispatchQueue.global().async {
+            for _ in 0..<200 {
+                _ = services.search.search(query: "苹果", limit: 10, offset: 0)
+            }
+            g.leave()
+        }
+        g.enter()
+        DispatchQueue.global().async {
+            for i in 0..<30 {
+                var s2 = services.settings
+                s2.embedding.model = i % 2 == 0 ? "m2" : "m1"
+                services.applySettings(s2)
+                services.scheduler!.trigger()
+            }
+            g.leave()
+        }
+        XCTAssertEqual(g.wait(timeout: .now() + 30), .success)
+        // Let the scheduler settle, then the doc must be indexed + searchable.
+        let deadline = Date().addingTimeInterval(10)
+        while let st = services.index.jobState(docId: "d1", stage: "process"),
+              st == "running" || st == "pending", Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        let hits = services.search.search(query: "苹果", limit: 10, offset: 0).hits
+        XCTAssertTrue(hits.contains { $0.docId == "d1" })
+    }
+
     /// Review #3: a jobs-table write failure stops the pass loop — one
     /// delayed wake, the reason surfaced, and the model called at most once
     /// per trigger (no spin, no storm).

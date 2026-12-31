@@ -15,9 +15,16 @@ final class TrashService {
     /// it too, so vector search stops seeing them without a reload.
     private let vectors: ResidentVectorStore?
 
-    /// Default 30 (spec §3.5); 0 disables auto-clean.
-    var retentionDays: Int
+    /// Default 30 (spec §3.5); 0 disables auto-clean. S1 review#4: live-
+    /// updated by applySettings while background passes read it — locked.
+    private let settingsLock = NSLock()
+    private var _retentionDays: Int
+    var retentionDays: Int {
+        get { settingsLock.lock(); defer { settingsLock.unlock() }; return _retentionDays }
+        set { settingsLock.lock(); _retentionDays = newValue; settingsLock.unlock() }
+    }
     /// Injectable clock (spec §5.1 cleanuptest: retention without waiting).
+    /// Set once before any thread starts (tests); not live-updated.
     var now: () -> Date = { Date() }
 
     init(store: LibraryStore, index: IndexStore, vectors: ResidentVectorStore? = nil,
@@ -25,7 +32,7 @@ final class TrashService {
         self.store = store
         self.index = index
         self.vectors = vectors
-        self.retentionDays = retentionDays
+        self._retentionDays = retentionDays
     }
 
     struct TrashedItem {
