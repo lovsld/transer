@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from . import converters  # noqa: F401 — populates REGISTRY
 from . import providers
 from .protocol import BLANK, EOF, BadLine, emit, read_line
-from .registry import REGISTRY, ConverterError
+from .registry import REGISTRY, Cancelled, ConverterError
 
 MAX_WORKERS = 4
 _executor = ThreadPoolExecutor(max_workers=MAX_WORKERS)
@@ -34,7 +34,7 @@ def _drain_usage(mid) -> None:
                "calls": calls, "tokens": tokens})
 
 
-def _convert(mid: str, msg: dict) -> None:
+def _convert(mid: str, msg: dict, cancel: threading.Event) -> None:
     target = msg.get("target", "")
     opts = dict(msg.get("options") or {})
     ckind = opts.get("kind") or target
@@ -43,10 +43,13 @@ def _convert(mid: str, msg: dict) -> None:
         _emit({"id": mid, "kind": "error",
                "reason": f"no converter for {ckind!r} (registered: {sorted(REGISTRY)})"})
         return
-    cancel = threading.Event()
-    _cancels[mid] = cancel
     opts["_cancel"] = cancel
     try:
+        # Checked before any work: the cancel may have arrived while this task
+        # sat in the pool's queue, before a worker ever picked it up.
+        if cancel.is_set():
+            _emit({"id": mid, "kind": "cancelled"})
+            return
         text = fn(target, opts, lambda frac: _emit({"kind": "progress", "id": mid, "frac": frac}))
         if cancel.is_set():
             _emit({"id": mid, "kind": "cancelled"})
@@ -56,6 +59,8 @@ def _convert(mid: str, msg: dict) -> None:
                 [{"role": "user", "content": "用中文用三五句话总结以下内容:\n" + text[:6000]}],
                 max_tokens=400)
         _emit({"id": mid, "kind": "result", "text": text})
+    except Cancelled:
+        _emit({"id": mid, "kind": "cancelled"})
     except ConverterError as e:
         _emit({"id": mid, "kind": "error", "reason": str(e)})
     except Exception as e:  # noqa: BLE001 — report, never crash the loop
@@ -82,7 +87,12 @@ def main() -> None:
         if kind == "ping":
             _emit({"kind": "pong", "id": mid})
         elif kind == "convert":
-            _executor.submit(_convert, mid, msg)
+            # Registered HERE, in the main loop, not inside the worker: a
+            # cancel that arrives before the pool picks the task up would
+            # otherwise find no entry and be dropped.
+            cancel = threading.Event()
+            _cancels[mid] = cancel
+            _executor.submit(_convert, mid, msg, cancel)
         elif kind == "cancel":
             ev = _cancels.get(mid)
             if ev:

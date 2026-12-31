@@ -12,6 +12,17 @@ class ConverterError(Exception):
     pass
 
 
+class Cancelled(Exception):
+    """The task was cancelled.
+
+    Deliberately NOT a ConverterError: the server's handler turns a
+    ConverterError into an `error` event with a reason, so a cancellation
+    raised as one would reach Swift as a failure. Archive recursion used to
+    raise ConverterError("cancelled") and its per-file handler swallowed it as
+    one failed member, then carried on with the next file.
+    """
+
+
 REGISTRY: Dict[str, Callable] = {}
 
 _EXT_KIND = {
