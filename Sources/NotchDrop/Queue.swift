@@ -125,6 +125,29 @@ final class Queue {
         onDirty?()
     }
 
+    /// Step S2: cancel a task. A waiting task is cancelled outright and never
+    /// sent; an in-flight one is asked of the engine, whose `cancelled` reply
+    /// finishes it. A task that already finished is left alone, so the reply
+    /// arrives exactly once.
+    func cancel(id: Int) {
+        guard let idx = tasks.firstIndex(where: { $0.id == id }) else { return }
+        switch tasks[idx].state {
+        case .waiting:
+            tasks[idx].state = .cancelled
+            onDirty?()
+        case .processing:
+            do {
+                try engine.send(["id": id, "kind": "cancel"])
+            } catch {
+                // The engine is gone; the crash path retries or fails this
+                // task, so a cancel that never reached it is not an error.
+                debugLog("cancel send failed: \(error.localizedDescription)")
+            }
+        case .success, .failure, .cancelled:
+            break
+        }
+    }
+
     private func pump() {
         guard !running, engineReady,
               let idx = tasks.firstIndex(where: { $0.state == .waiting }) else { return }

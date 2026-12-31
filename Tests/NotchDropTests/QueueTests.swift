@@ -230,4 +230,35 @@ final class QueueTests: XCTestCase {
                       "the task never ran after the user's retry")
     }
 
+    // MARK: item 8 — cancel
+
+    /// 五个任务，第五个在排队时被取消 → 永远不运行，前四个全部完成。
+    func testCancelWhileQueuedNeverRuns() throws {
+        let q = try makeQueue(mode: "ok")
+        q.enqueue(targets: ["/tmp/a.txt", "/tmp/b.txt", "/tmp/c.txt", "/tmp/d.txt", "/tmp/e.txt"])
+        q.cancel(id: 5)
+        XCTAssertTrue(waitUntil(15) { q.completed == 4 },
+                      "the first four never finished: \(q.tasks.map { $0.state })")
+        XCTAssertEqual(state(of: q, id: 5), .cancelled)
+        XCTAssertEqual(q.remaining, 0)
+    }
+
+    /// 压缩包处理到一半取消 → 回 cancelled，不再处理后面的文件。
+    /// The in-flight task is cancelled through the engine and reports
+    /// `cancelled` exactly once; the next task still runs.
+    func testCancelInFlightReportsCancelledOnce() throws {
+        let q = try makeQueue(mode: "cancelwait")
+        q.enqueue(targets: ["/tmp/a.txt", "/tmp/b.txt"])
+        XCTAssertTrue(waitUntil(10) { state(of: q, id: 1) == .processing },
+                      "the first task never started")
+        q.cancel(id: 1)
+        XCTAssertTrue(waitUntil(10) { state(of: q, id: 1) == .cancelled },
+                      "the in-flight task was never cancelled")
+        XCTAssertTrue(waitUntil(15) { state(of: q, id: 2) == .success },
+                      "the queue stopped after the cancellation")
+        // Exactly one cancelled event for id 1 — not a second one when the
+        // engine's late reply arrives.
+        let cancelled = q.tasks.filter { $0.state == .cancelled }
+        XCTAssertEqual(cancelled.count, 1)
+    }
 }
