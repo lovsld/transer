@@ -8,7 +8,7 @@ import tempfile
 import zipfile
 from email import policy
 
-from ..registry import ConverterError, REGISTRY, ext_kind, register
+from ..registry import Cancelled, ConverterError, REGISTRY, ext_kind, register
 
 MAX_DEPTH = 3
 MAX_TOTAL = 200 * 1024 * 1024
@@ -17,7 +17,10 @@ MAX_TOTAL = 200 * 1024 * 1024
 def _recurse(path: str, opts: dict, depth: int, budget: list) -> str:
     cancel = opts.get("_cancel")
     if cancel is not None and cancel.is_set():
-        raise ConverterError("cancelled")
+        # Cancelled, not ConverterError: the per-member handler below catches
+        # ConverterError and would record this as one failed file, then carry
+        # on with the next one.
+        raise Cancelled()
     kind = ext_kind(path)
     if kind == "unknown":
         return f"[skip: unknown type {path}]"

@@ -540,6 +540,11 @@ final class KnowledgeBaseModel {
     /// pass never collapses "加载更多" results back to the first page.
     private func reloadSearchPreservingPages(retry: Int = 0) {
         let pages = max(1, loadedPages)
+        // What the guard below compares against: the count WHEN THIS RELOAD WAS
+        // DISPATCHED, not `pages`. On a no-result page loadedPages is 0 and
+        // `pages` is 1, so comparing against `pages` never held and every
+        // indexing round burned the whole retry budget re-searching.
+        let atDispatch = loadedPages
         let q = query
         let gen = generation
         searchQueue.async { [weak self] in
@@ -559,7 +564,7 @@ final class KnowledgeBaseModel {
                 // Re-fetch against the new count instead (bounded, so a
                 // continuously growing list cannot livelock; the last
                 // attempt lands whatever happened).
-                guard self.loadedPages == pages || retry >= 3 else {
+                guard self.loadedPages == atDispatch || retry >= 3 else {
                     self.reloadSearchPreservingPages(retry: retry + 1)
                     return
                 }

@@ -6,7 +6,7 @@ import tempfile
 import shutil
 import subprocess
 
-from ..registry import ConverterError, register
+from ..registry import Cancelled, ConverterError, register
 from ..providers import vision_provider
 
 
@@ -66,7 +66,7 @@ def pdf(target: str, options: dict, progress) -> str:
         cancel = options.get("_cancel")
         for i, pg in enumerate(pages, 1):
             if cancel is not None and cancel.is_set():
-                raise ConverterError("cancelled")
+                raise Cancelled()
             with open(os.path.join(tmpd, pg), "rb") as f:
                 b64 = base64.b64encode(f.read()).decode()
             parts.append(f"--- page {i} ---\n" + p.chat([{

@@ -68,6 +68,13 @@ final class NotchController {
             object: nil, queue: .main) { [weak self] _ in self?.rescreen() }
     }
 
+    /// Step S2 (建议并入): the app used to exit without stopping the engine,
+    /// leaving the Python process orphaned. Stop signal first, kill after the
+    /// timeout — and only the process this controller started.
+    func shutdown() {
+        queue.shutdown()
+    }
+
     func run() {
         panel.orderFront(nil)
         debugLog("panel frame after orderFront: \(panel.frame)")

@@ -17,14 +17,39 @@ def emit(obj: dict) -> None:
     sys.stdout.flush()
 
 
+class EOF:
+    """stdin closed — the only reason the main loop should exit."""
+
+
+class BLANK:
+    """An empty line. Ignore it and keep reading."""
+
+
+class BadLine:
+    """A line that is not a JSON object. `length` is for the log; the content
+    is never logged (log rule: no keys, no file bodies)."""
+
+    def __init__(self, length: int):
+        self.length = length
+
+
 def read_line():
+    """Read one request line.
+
+    Returns the parsed object, or EOF / BLANK / BadLine. The old version
+    returned None for all four, so a single blank line or malformed request
+    ended the engine instead of being skipped.
+    """
     line = sys.stdin.readline()
     if not line:
-        return None
-    line = line.strip()
-    if not line:
-        return None
+        return EOF()
+    stripped = line.strip()
+    if not stripped:
+        return BLANK()
     try:
-        return json.loads(line)
+        obj = json.loads(stripped)
     except json.JSONDecodeError:
-        return None
+        return BadLine(len(stripped))
+    if not isinstance(obj, dict):
+        return BadLine(len(stripped))
+    return obj
