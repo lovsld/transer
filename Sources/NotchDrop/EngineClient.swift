@@ -18,13 +18,19 @@ final class EngineClient {
         let stdin = Pipe()
         let stdout = Pipe()
         let stderr = Pipe()
-        var lineBuffer = Data()
+        /// S2 round 2 必改 2: every mutable field below is touched from more
+        /// than one thread — the main thread writes them in start()/stop(),
+        /// the stdout reader, the stderr reader and the terminationHandler all
+        /// read them. They are guarded by stateLock; nothing reads them
+        /// directly.
+        private let stateLock = NSLock()
+        private var lineBuffer = Data()
         /// Set once stdout has been read to EOF, so the caller can tell "the
         /// process is gone" from "the process is gone AND we drained it".
-        var stdoutDrained = false
-        var exited = false
-        var exitStatus: Int32 = 0
-        var intentionalStop = false
+        private var stdoutDrained = false
+        private var exited = false
+        private var exitStatus: Int32 = 0
+        private var intentionalStop = false
         /// Signalled by the terminationHandler, so stopAndWait can tell a
         /// graceful exit from one that needs a kill.
         let terminated = DispatchSemaphore(value: 0)
@@ -38,6 +44,39 @@ final class EngineClient {
             self.process = process
         }
 
+        // MARK: guarded state
+
+        func markDrained() {
+            stateLock.lock(); stdoutDrained = true; stateLock.unlock()
+        }
+        func markExited(_ status: Int32) {
+            stateLock.lock(); exited = true; exitStatus = status; stateLock.unlock()
+        }
+        func setIntentionalStop() {
+            stateLock.lock(); intentionalStop = true; stateLock.unlock()
+        }
+        var isIntentionalStop: Bool {
+            stateLock.lock(); defer { stateLock.unlock() }; return intentionalStop
+        }
+        var isDrained: Bool {
+            stateLock.lock(); defer { stateLock.unlock() }; return stdoutDrained
+        }
+
+        /// Append a stdout chunk and return every complete line in it. The
+        /// buffer is only ever written by the stdout reader, but the lock keeps
+        /// it honest against the terminationHandler's reads of its siblings.
+        func append(_ chunk: Data) -> [Data] {
+            stateLock.lock()
+            lineBuffer.append(chunk)
+            var lines: [Data] = []
+            while let nl = lineBuffer.firstIndex(of: 0x0A) {
+                lines.append(lineBuffer.subdata(in: lineBuffer.startIndex..<nl))
+                lineBuffer.removeSubrange(lineBuffer.startIndex...nl)
+            }
+            stateLock.unlock()
+            return lines
+        }
+
         func close() {
             for pipe in [stdin, stdout, stderr] {
                 pipe.fileHandleForReading.readabilityHandler = nil
@@ -47,12 +86,42 @@ final class EngineClient {
         }
     }
 
+    /// S2 round 2 必改 2: guards `session`, `nextGeneration` and `stopped`.
+    /// The main thread writes all three in start()/stop(); the three callback
+    /// threads and `send`/`isRunning` read them.
+    private let lock = NSLock()
     private var session: Session?
     private var nextGeneration = 0
     /// Set by stop(): the session stays referenced so its terminationHandler
     /// can still report, but nothing may be written to it again.
     private var stopped = false
     private let logURL: URL
+
+    // MARK: guarded accessors
+
+    private func currentSession() -> Session? {
+        lock.lock(); defer { lock.unlock() }; return session
+    }
+    private func isCurrent(_ s: Session) -> Bool {
+        lock.lock(); defer { lock.unlock() }; return session === s
+    }
+    private func isStopped() -> Bool {
+        lock.lock(); defer { lock.unlock() }; return stopped
+    }
+    private func setSession(_ s: Session?) {
+        lock.lock(); session = s; lock.unlock()
+    }
+    private func setStopped(_ v: Bool) {
+        lock.lock(); stopped = v; lock.unlock()
+    }
+    /// Bump the generation and clear the stop flag in one critical section, so
+    /// a callback cannot see the new generation against the old stop flag.
+    private func beginGeneration() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        nextGeneration += 1
+        stopped = false
+        return nextGeneration
+    }
 
     /// SIGPIPE's default action ends the process, so writing to an engine that
     /// has already exited would kill the app instead of reporting a failure.
@@ -136,14 +205,13 @@ final class EngineClient {
         }
         // Retire whatever is running before building the replacement: the old
         // pipes must be closed, or the new Process inherits dead descriptors.
-        if let old = session {
-            old.intentionalStop = true
+        if let old = currentSession() {
+            old.setIntentionalStop()
             old.process.terminate()
             old.close()
-            session = nil
+            setSession(nil)
         }
-        nextGeneration += 1
-        stopped = false
+        let generation = beginGeneration()
         let p = Process()
         p.executableURL = py
         p.arguments = ["-m", "notch_engine.server"]
@@ -153,31 +221,28 @@ final class EngineClient {
             env["PYTHONPATH"] = vendor
             p.environment = env
         }
-        let s = Session(generation: nextGeneration, process: p)
+        let s = Session(generation: generation, process: p)
         p.standardInput = s.stdin
         p.standardOutput = s.stdout
         p.standardError = s.stderr
 
         s.stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            guard let self, let cur = self.session, cur.generation == s.generation else { return }
+            guard let self, self.isCurrent(s) else { return }
             let chunk = handle.availableData
             if chunk.isEmpty {
                 handle.readabilityHandler = nil // EOF — stop the fd source
-                cur.stdoutDrained = true
-                cur.drained.signal()
+                s.markDrained()
+                s.drained.signal()
                 return
             }
-            cur.lineBuffer.append(chunk)
-            while let nl = cur.lineBuffer.firstIndex(of: 0x0A) {
-                let line = cur.lineBuffer.subdata(in: cur.lineBuffer.startIndex..<nl)
-                cur.lineBuffer.removeSubrange(cur.lineBuffer.startIndex...nl)
+            for line in s.append(chunk) {
                 if let str = String(data: line, encoding: .utf8) {
                     self.onLine?(str)
                 }
             }
         }
         s.stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            guard let self, let cur = self.session, cur.generation == s.generation else { return }
+            guard let self, self.isCurrent(s) else { return }
             let chunk = handle.availableData
             if chunk.isEmpty {
                 handle.readabilityHandler = nil // EOF — stop the fd source
@@ -186,32 +251,45 @@ final class EngineClient {
             if let str = String(data: chunk, encoding: .utf8) { self.appendLog(str) }
         }
         p.terminationHandler = { [weak self] proc in
-            guard let self, let cur = self.session, cur.generation == s.generation else { return }
-            cur.exited = true
-            cur.exitStatus = proc.terminationStatus
-            cur.terminated.signal()
+            guard let self, self.isCurrent(s) else { return }
+            s.markExited(proc.terminationStatus)
+            s.terminated.signal()
             // 应改 5: the process is gone, but its last lines may still be in
             // the pipe. Firing the exit callback here used to reach the queue
             // before the result line did, so a task that had already answered
             // was marked crashed and re-run. Wait for stdout to read to EOF
             // first; the timeout is the fallback for a pipe that never closes.
-            if !cur.intentionalStop && !cur.stdoutDrained {
-                _ = cur.drained.wait(timeout: .now() + Self.exitDrainTimeout)
+            //
+            // S2 round 2 必改 2: the wait must happen WITHOUT the session lock
+            // held. The reader thread needs that lock to set stdoutDrained, so
+            // holding it here would deadlock the drain this wait is waiting
+            // for. Each read takes the lock and releases it.
+            if !s.isIntentionalStop && !s.isDrained {
+                _ = s.drained.wait(timeout: .now() + Self.exitDrainTimeout)
             }
+            let intentional = s.isIntentionalStop
             self.onExit?(proc.terminationStatus)
             // Step S2: unexpected termination (no matching stop()) → the
             // supervisor decides: backoff restart or a user retry prompt.
-            if !cur.intentionalStop {
+            if !intentional {
                 self.onUnexpectedExit?(proc.terminationStatus)
             }
         }
-        try p.run()
-        session = s
+        // Publish before run(): a process that dies the instant it starts must
+        // still have its terminationHandler match the current session, or the
+        // exit is never reported and the queue waits forever.
+        setSession(s)
+        do {
+            try p.run()
+        } catch {
+            if isCurrent(s) { setSession(nil) }
+            throw error
+        }
         appendLog("[engine] started pid=\(p.processIdentifier)\n")
     }
 
     func send(_ msg: [String: Any]) throws {
-        guard !stopped, let s = session else {
+        guard !isStopped(), let s = currentSession() else {
             throw NSError(domain: "NotchDrop", code: 3,
                           userInfo: [NSLocalizedDescriptionKey: "engine is not running"])
         }
@@ -224,12 +302,12 @@ final class EngineClient {
     }
 
     /// Whether the engine this client started is still alive.
-    var isRunning: Bool { session?.process.isRunning ?? false }
+    var isRunning: Bool { currentSession()?.process.isRunning ?? false }
 
     func stop() {
-        guard let s = session else { return }
-        s.intentionalStop = true
-        stopped = true
+        guard let s = currentSession() else { return }
+        s.setIntentionalStop()
+        setStopped(true)
         s.process.terminate()
         s.close()
     }
@@ -239,9 +317,9 @@ final class EngineClient {
     /// Only the process this client started is touched — the session holds it
     /// and nothing else.
     func stopAndWait(timeout: TimeInterval = 2) {
-        guard let s = session else { return }
-        s.intentionalStop = true
-        stopped = true
+        guard let s = currentSession() else { return }
+        s.setIntentionalStop()
+        setStopped(true)
         s.process.terminate()
         if s.terminated.wait(timeout: .now() + timeout) == .timedOut {
             // Process has no kill(); SIGKILL by pid is the only thing that

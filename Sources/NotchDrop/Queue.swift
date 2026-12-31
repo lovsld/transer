@@ -34,6 +34,17 @@ final class Queue {
         /// it is no longer in flight, only its file write is. Without this the
         /// crash landed on the task whose result was already in hand.
         var writingResult = false
+        /// S2 round 2 必改 1: which dispatch owns this task. `pump` stamps a
+        /// fresh number on every dispatch; `sendConvert` sends only while the
+        /// task still carries that number. Without it a convert still sitting
+        /// in the dispatch queue when the engine died was sent a second time
+        /// after the restart — the engine saw the same id twice.
+        var dispatchSeq = 0
+        /// S2 round 2 必改 1: the convert for this task actually reached the
+        /// engine. Only a task in this state may be charged a crash retry —
+        /// a task whose convert never left the queue lost nothing, and charging
+        /// it burned its single retry on a crash it never met.
+        var convertSent = false
         var finished: Bool {
             // 应改 4: a cancelled task is over. It used to be left out, so a
             // queue that finished with one cancellation reported 1/2 done.
@@ -51,6 +62,15 @@ final class Queue {
     /// 应改 6: settings reads and result writes are file I/O. They run here so
     /// the main thread stays free; every state change hops back to main.
     private let io = DispatchQueue(label: "NotchDrop.queue.io", qos: .utility)
+    /// S2 round 2 必改 1: dispatch gets its OWN serial queue. Sharing `io`
+    /// put every dispatch behind the previous task's result write, so a slow
+    /// write held the next convert in the queue while `pump` had already
+    /// marked that task `.processing` — and an engine dying in that window was
+    /// charged a crash retry against a convert that never went out, then the
+    /// restart dispatched it a second time.
+    private let dispatchQ = DispatchQueue(label: "NotchDrop.queue.dispatch", qos: .utility)
+    /// S2 round 2 必改 1: monotonic dispatch counter, stamped onto the task.
+    private var nextDispatchSeq = 0
 
     /// Step S2 review 必改 2: the engine log path is injectable so a test run
     /// never appends to ~/Library/Logs/NotchDrop/engine.log. nil keeps the
@@ -78,6 +98,11 @@ final class Queue {
     /// Engine-reported model usage (converter-internal OCR/transcribe/
     /// summarize); NotchController feeds this to the ModelGateway ledger.
     var onUsage: ((String, Int, Int) -> Void)?
+    /// Test seam: called on the dispatch queue with the dispatch sequence
+    /// number, just before the convert is prepared. nil in production. It lets
+    /// a test hold a dispatch in the queue and fix the timing of the engine's
+    /// death against it — the window 必改 1 lives in.
+    var dispatchGate: ((Int) -> Void)?
     var failures: [(name: String, reason: String)] {
         if failuresCleared { return [] }
         return tasks.compactMap { t in
@@ -181,20 +206,27 @@ final class Queue {
         guard !running, engineReady,
               let idx = tasks.firstIndex(where: { $0.state == .waiting }) else { return }
         running = true
+        // S2 round 2 必改 1: stamp the dispatch and clear the sent flag. A task
+        // coming back from .waiting has not been sent by THIS dispatch, so it
+        // must not inherit the previous one's convertSent.
+        nextDispatchSeq += 1
         tasks[idx].state = .processing
+        tasks[idx].dispatchSeq = nextDispatchSeq
+        tasks[idx].convertSent = false
         onDirty?()
-        dispatch(tasks[idx].id)
+        dispatch(tasks[idx].id, seq: nextDispatchSeq)
     }
 
-    private func dispatch(_ id: Int) {
+    private func dispatch(_ id: Int, seq: Int) {
         guard let idx = tasks.firstIndex(where: { $0.id == id }) else { running = false; return }
         let target = tasks[idx].target
         let opts = tasks[idx].options
         // 应改 6: SettingsStore.load() is a disk read. On the main thread it
         // stalls the UI and — worse — widens the window in which the engine
         // can die between the readiness check and the write.
-        io.async { [weak self] in
+        dispatchQ.async { [weak self] in
             guard let self else { return }
+            self.dispatchGate?(seq)
             var o = opts
             o["kind"] = Router.kind(for: target)
             o["summarize"] = SettingsStore.load().summarize
@@ -202,12 +234,19 @@ final class Queue {
             // .processing before its convert is actually sent, so a cancel
             // can overtake it; sendConvert checks the recorded request and
             // drops the task instead of sending something the user stopped.
-            DispatchQueue.main.async { self.sendConvert(id: id, target: target, options: o) }
+            DispatchQueue.main.async { self.sendConvert(id: id, seq: seq, target: target, options: o) }
         }
     }
 
-    private func sendConvert(id: Int, target: String, options: [String: Any]) {
-        guard let idx = tasks.firstIndex(where: { $0.id == id }) else { running = false; return }
+    private func sendConvert(id: Int, seq: Int, target: String, options: [String: Any]) {
+        guard let idx = tasks.firstIndex(where: { $0.id == id }) else { return }
+        // S2 round 2 必改 1: this dispatch may have been overtaken. The engine
+        // died while the convert sat in the dispatch queue, the task went back
+        // to .waiting, and a later dispatch already owns it — sending here
+        // would put the same id on the wire twice. Only the dispatch that
+        // still owns the task may send. `running` is left alone: whoever owns
+        // the task now clears it.
+        guard tasks[idx].state == .processing, tasks[idx].dispatchSeq == seq else { return }
         if tasks[idx].cancelRequested {
             tasks[idx].state = .cancelled
             running = false
@@ -217,6 +256,7 @@ final class Queue {
         }
         do {
             try engine.send(["id": id, "kind": "convert", "target": target, "options": options])
+            tasks[idx].convertSent = true
         } catch {
             sendFailed(id: id, error: error)
         }
@@ -258,8 +298,17 @@ final class Queue {
         running = false
         if tasks[idx].cancelRequested {
             tasks[idx].state = .cancelled
-        } else {
+        } else if tasks[idx].convertSent {
+            // S2 round 2 必改 1: the engine had the convert, so the work was
+            // really lost. This is the only case that earns a crash retry.
             retryOrFail(idx, reason: "引擎崩溃，重试后仍未完成")
+        } else {
+            // S2 round 2 必改 1: the convert never left the dispatch queue —
+            // the engine died before it was written. Nothing was lost, so no
+            // retry is charged; the task goes back to the queue and the
+            // restart sends it. Charging it here burned the single retry on a
+            // crash the task never met, so the next crash failed it outright.
+            tasks[idx].state = .waiting
         }
         onDirty?()
     }
