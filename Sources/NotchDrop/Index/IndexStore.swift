@@ -159,14 +159,19 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
 
     func deleteDocument(id: String) throws {
         try db.transaction { db in
-            try db.stmt("DELETE FROM documents WHERE id=?").bind(1, id).run()
-            try db.stmt("DELETE FROM chunks WHERE doc_id=?").bind(1, id).run()
-            try db.stmt("DELETE FROM chunks_fts WHERE doc_id=?").bind(1, id).run()
+            // S1: vectors FIRST — the old order deleted chunks first, so the
+            // vectors subquery (SELECT id FROM chunks WHERE doc_id=?) always
+            // came up empty and left orphan rows behind. Chunk ids are
+            // recycled by SQLite, so a residue could later attach to a
+            // DIFFERENT document's chunk and pollute its vector search.
             try db.stmt("""
             DELETE FROM vectors WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id=?)
             """).bind(1, id).run()
             // §2: the mean row goes with the document's vectors.
             try db.stmt("DELETE FROM doc_mean_vectors WHERE doc_id=?").bind(1, id).run()
+            try db.stmt("DELETE FROM documents WHERE id=?").bind(1, id).run()
+            try db.stmt("DELETE FROM chunks WHERE doc_id=?").bind(1, id).run()
+            try db.stmt("DELETE FROM chunks_fts WHERE doc_id=?").bind(1, id).run()
             try db.stmt("DELETE FROM tags WHERE doc_id=?").bind(1, id).run()
             try db.stmt("DELETE FROM links WHERE src=? OR dst=?").bind(1, id).bind(2, id).run()
         }
@@ -302,13 +307,34 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
     }
 
     /// Retry a failed job: back to pending with a fresh attempt budget.
+    /// next_at follows the injectable clock (review: it used Date() while
+    /// the scheduler ran on a fake clock — the job never came due).
+    ///
+    /// S1 review#2 应改 6: a doc that already has an unfinished (pending /
+    /// running) job is NOT resurrected here either — retrying one of its two
+    /// stale failed rows would otherwise process the same doc twice.
     @discardableResult
     func retryFailedJob(_ id: Int) -> Bool {
-        let n = (try? db.stmt("""
-        UPDATE jobs SET state='pending', attempts=0, next_at=?, last_error=''
-        WHERE id=? AND state='failed'
-        """).bind(1, Int(Date().timeIntervalSince1970)).bind(2, id).run()) ?? 0
-        return n > 0
+        // S1 review#3 小问题: the busy-check and the UPDATE are ONE critical
+        // section. As two separate statements another thread could insert a
+        // pending/running job for the same document in between, and the
+        // retry would then process that document twice.
+        var ok = false
+        db.critical {
+            var busy = false
+            _ = try? db.stmt("""
+                SELECT EXISTS(SELECT 1 FROM jobs
+                              WHERE doc_id=(SELECT doc_id FROM jobs WHERE id=?)
+                                AND state IN ('pending','running') AND id<>?)
+                """).bind(1, id).bind(2, id).each { busy = $0.int(0) != 0 }
+            guard !busy else { return }
+            let n = (try? db.stmt("""
+            UPDATE jobs SET state='pending', attempts=0, next_at=?, last_error=''
+            WHERE id=? AND state='failed'
+            """).bind(1, nowEpoch()).bind(2, id).run()) ?? 0
+            ok = n > 0
+        }
+        return ok
     }
 
     // MARK: chunks + FTS
@@ -375,18 +401,29 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
 
     // MARK: jobs (persistent queue — crash-safe across convert/enrich/embed)
 
+    /// S1: injectable epoch clock for job scheduling — the scheduler's
+    /// fake-clock tests advance this instead of wall time.
+    var nowEpoch: () -> Int = { Int(Date().timeIntervalSince1970) }
+
     struct Job { var id: Int; var docId: String; var stage: String; var payload: String? }
 
-    func enqueueJob(docId: String, stage: String, payload: String? = nil) {
-        _ = try? db.stmt("INSERT INTO jobs(doc_id,stage,state,attempts,next_at,payload) VALUES(?,?,?,0,?,?)")
+    /// S1 review#2 小问题: throws instead of swallowing — when the disk is
+    /// full the new file must surface the failure (and get a delayed retry),
+    /// not vanish silently.
+    func enqueueJob(docId: String, stage: String, payload: String? = nil) throws {
+        try db.stmt("INSERT INTO jobs(doc_id,stage,state,attempts,next_at,payload) VALUES(?,?,?,0,?,?)")
             .bind(1, docId).bind(2, stage).bind(3, "pending")
-            .bind(4, Int(Date().timeIntervalSince1970)).bind(5, payload).run()
+            .bind(4, nowEpoch()).bind(5, payload).run()
     }
 
-    func claimJobs(stage: String, limit: Int) -> [Job] {
+    /// S1 review#3: throws instead of swallowing — a failed transaction
+    /// returns NO jobs (the old `try?` handed back the SELECT-phase rows
+    /// even when the claim UPDATE rolled back, so the same job ran again
+    /// with next_at untouched: an unpaced spin).
+    func claimJobs(stage: String, limit: Int) throws -> [Job] {
         var out: [Job] = []
-        let now = Int(Date().timeIntervalSince1970)
-        try? db.transaction { db in
+        let now = nowEpoch()
+        try db.transaction { db in
             try db.stmt("""
             SELECT id,doc_id,stage,payload FROM jobs
             WHERE stage=? AND state IN ('pending','running') AND next_at<=?
@@ -403,8 +440,49 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
         return out
     }
 
-    func completeJob(_ id: Int) {
-        _ = try? db.stmt("UPDATE jobs SET state='done' WHERE id=?").bind(1, id).run()
+    func completeJob(_ id: Int) throws {
+        try db.transaction { db in
+            try db.stmt("UPDATE jobs SET state='done' WHERE id=?").bind(1, id).run()
+            // Review #2: a successful run clears the doc's older failed
+            // records — they must not linger in the failure list.
+            try db.stmt("""
+                DELETE FROM jobs WHERE state='failed' AND doc_id=
+                    (SELECT doc_id FROM jobs WHERE id=?)
+                """).bind(1, id).run()
+        }
+    }
+
+    /// Review #2: the settings-change event resurrects failed jobs ONCE
+    /// (the user's per-job retry stays retryFailedJob). Returns the count.
+    ///
+    /// S1 review#2 应改 6: the old version resurrected EVERY failed row, so a
+    /// doc left two stale failed rows by an older build was processed twice.
+    /// Now at most one row per doc (the newest failure, MAX(id)), and only
+    /// when the doc has no unfinished (pending/running) job already.
+    @discardableResult
+    func resurrectFailedJobs() -> Int {
+        (try? db.stmt("""
+            UPDATE jobs SET state='pending', attempts=0, next_at=?, last_error=''
+            WHERE id IN (
+                SELECT MAX(id) FROM jobs
+                WHERE state='failed'
+                  AND doc_id NOT IN (
+                      SELECT doc_id FROM jobs WHERE state IN ('pending','running'))
+                GROUP BY doc_id
+            )
+            """).bind(1, nowEpoch()).run()) ?? 0
+    }
+
+    /// S1: the earliest next_at among queued jobs for the stage — the
+    /// scheduler's wake time. nil when nothing is queued.
+    func earliestNextAt(stage: String) -> Int? {
+        var v: Int?
+        _ = try? db.stmt("""
+            SELECT MIN(next_at) FROM jobs WHERE stage=? AND state IN ('pending','running')
+            """).bind(1, stage).each { row in
+            v = row.optional(0) { _ in row.int(0) }
+        }
+        return v
     }
 
     /// Single source of truth for the job attempt budget (fix 4 / step 0):
@@ -414,24 +492,25 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
     /// Failure with exponential backoff; after `maxAttempts` → 'failed'
     /// (user decides; never an infinite retry loop). The reason lands in
     /// jobs.last_error for the failure UI (fix 4).
-    func retryOrFail(_ id: Int, reason: String = "", maxAttempts: Int = IndexStore.defaultMaxAttempts) {
+    func retryOrFail(_ id: Int, reason: String = "",
+                     maxAttempts: Int = IndexStore.defaultMaxAttempts) throws {
         var attempts = 0
-        _ = try? db.stmt("SELECT attempts FROM jobs WHERE id=?").bind(1, id).each { attempts = $0.int(0) }
+        try db.stmt("SELECT attempts FROM jobs WHERE id=?").bind(1, id).each { attempts = $0.int(0) }
         if attempts >= maxAttempts {
-            _ = try? db.stmt("UPDATE jobs SET state='failed', last_error=? WHERE id=?")
+            try db.stmt("UPDATE jobs SET state='failed', last_error=? WHERE id=?")
                 .bind(1, reason).bind(2, id).run()
         } else {
             let delay = min(3600, 30 * (1 << min(attempts, 6)))
-            _ = try? db.stmt("UPDATE jobs SET state='pending', next_at=?, last_error=? WHERE id=?")
-                .bind(1, Int(Date().timeIntervalSince1970) + delay).bind(2, reason).bind(3, id).run()
+            try db.stmt("UPDATE jobs SET state='pending', next_at=?, last_error=? WHERE id=?")
+                .bind(1, nowEpoch() + delay).bind(2, reason).bind(3, id).run()
         }
     }
 
     /// Final failure WITHOUT backoff: the work is already finished in its
     /// degraded form (step 0) and the job stays 'failed' with the reason so
     /// the failure UI shows it and a later sweepInbox can re-enqueue it.
-    func markFailed(_ id: Int, reason: String = "") {
-        _ = try? db.stmt("UPDATE jobs SET state='failed', last_error=? WHERE id=?")
+    func markFailed(_ id: Int, reason: String = "") throws {
+        try db.stmt("UPDATE jobs SET state='failed', last_error=? WHERE id=?")
             .bind(1, reason).bind(2, id).run()
     }
 
@@ -547,6 +626,20 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
     }
 
     // MARK: document mean-vector cache (step 2f fix §2)
+
+    /// S1: remove vector rows whose chunk no longer exists (residue the old
+    /// deleteDocument order left behind, plus never-referenced rows). Run at
+    /// startup BEFORE the resident matrix loads, so the matrix never sees
+    /// them. Returns the number removed.
+    func cleanupOrphanVectors() throws -> Int {
+        var removed = 0
+        try db.transaction { db in
+            removed = try db.stmt("""
+                DELETE FROM vectors WHERE chunk_id NOT IN (SELECT id FROM chunks)
+                """).run()
+        }
+        return removed
+    }
 
     /// Aggregate a document's chunk vectors for `model` into one mean row
     /// (upsert), or drop the row when the document has no vectors. One short

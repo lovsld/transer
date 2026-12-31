@@ -9,7 +9,10 @@ protocol VectorStore: AnyObject {
     var model: String { get }
     var dim: Int { get }
     /// Add or update one chunk's vector (resident matrix updates incrementally).
-    func set(chunkId: Int, vector: [Float])
+    /// Returns false when the vector's dim disagrees with the matrix (the
+    /// first vector defines dim; mismatches are rejected, never truncated).
+    @discardableResult
+    func set(chunkId: Int, vector: [Float]) -> Bool
     func remove(chunkId: Int)
     /// Top-k by cosine similarity. Returns (chunkId, similarity −1...1).
     func topK(query: [Float], k: Int) -> [(chunkId: Int, score: Float)]
@@ -34,7 +37,9 @@ protocol VectorStore: AnyObject {
 /// with SIMD4 dot products and bounded (size-k) insertion instead of a full
 /// sort. `remove` swaps with the last row — O(1).
 final class ResidentVectorStore: VectorStore {
-    let model: String
+    /// S1 review#4: mutable so applySettings can switch the matrix to a
+    /// new embedding model (reset + reload); readers only ever read it.
+    private(set) var model: String
     private(set) var dim: Int
 
     private var ids: [Int] = []          // parallel to rows
@@ -56,6 +61,33 @@ final class ResidentVectorStore: VectorStore {
         pthread_rwlock_init(&rwlock, nil)
     }
 
+    /// S1 review#4: an empty matrix (nothing loaded yet — the empty-library
+    /// start of task 4, extended to the model axis) adopts the first model
+    /// written to it. Callers hold the DB lock when they call this, so the
+    /// lock order stays database → matrix.
+    func adoptModelIfEmpty(_ model: String) {
+        write { if self.model.isEmpty { self.model = model } }
+    }
+
+    /// S1 review#3-3b: the matrix's current model, read UNDER the lock. The
+    /// old code let applySettings / the indexer read `model` directly while
+    /// reset() wrote it under the lock — a data race. Callers that must
+    /// compare-then-act use this plus the expectedModel-guarded set/topK.
+    var currentModel: String { read { self.model } }
+
+    /// S1 review#4: switch to a different embedding model — every row and
+    /// the dim go (the old model's vectors must not survive in the matrix);
+    /// the caller reloads the new model's vectors via loadAll.
+    func reset(model: String) {
+        write {
+            self.model = model
+            self.dim = 0
+            self.ids = []
+            self.rows.removeAll(keepingCapacity: true)
+            self.indexById = [:]
+        }
+    }
+
     deinit { pthread_rwlock_destroy(&rwlock) }
 
     private func read<T>(_ body: () -> T) -> T {
@@ -70,32 +102,69 @@ final class ResidentVectorStore: VectorStore {
         return body()
     }
 
-    /// Bulk load (rebuild path). `vectors` order is preserved.
+    /// Bulk load (rebuild path). `vectors` order is preserved. S1: the
+    /// first vector defines dim (empty-library start); mismatched rows are
+    /// skipped with an error — never truncated or zero-padded.
     func loadAll(vectors: [(id: Int, vec: [Float])]) {
         write {
-            self.ids = vectors.map(\.id)
-            self.rows.reserveCapacity(self.ids.count * self.dim)
+            self.ids = []
             self.rows.removeAll(keepingCapacity: true)
+            self.indexById = [:]
             for v in vectors {
+                if self.dim == 0 { self.dim = v.vec.count }
+                guard v.vec.count == self.dim else {
+                    debugLog("VectorStore: loadAll skipped chunk \(v.id) "
+                        + "(dim \(v.vec.count) != \(self.dim))")
+                    continue
+                }
+                self.indexById[v.id] = self.ids.count
+                self.ids.append(v.id)
                 self.rows.append(contentsOf: Self.quantizeNormalized(v.vec, dim: self.dim))
             }
-            self.indexById = Dictionary(uniqueKeysWithValues:
-                self.ids.enumerated().map { ($1, $0) })
+            self.rows.reserveCapacity(self.ids.count * self.dim)
         }
     }
 
-    func set(chunkId: Int, vector: [Float]) {
-        let q = Self.quantizeNormalized(vector, dim: dim)   // pure compute, outside the lock
-        write {
-            if let i = self.indexById[chunkId] {
-                let base = i * self.dim
-                for c in 0..<self.dim { self.rows[base + c] = q[c] }
-                return
-            }
+    @discardableResult
+    func set(chunkId: Int, vector: [Float]) -> Bool {
+        write { self.setLocked(chunkId: chunkId, vector: vector, expectedModel: nil) }
+    }
+
+    /// S1 review#3-3b: "check model + write" as ONE atomic operation inside
+    /// the matrix write lock. When the embedding model switched mid-run, the
+    /// indexer passes the model it captured at flow start; a write whose
+    /// expectedModel no longer matches the matrix is rejected (returns false)
+    /// instead of landing the old model's vector in the new matrix.
+    @discardableResult
+    func set(chunkId: Int, vector: [Float], expectedModel: String) -> Bool {
+        write { self.setLocked(chunkId: chunkId, vector: vector, expectedModel: expectedModel) }
+    }
+
+    private func setLocked(chunkId: Int, vector: [Float], expectedModel: String?) -> Bool {
+        if let expectedModel, self.model != expectedModel {
+            debugLog("VectorStore: set chunk \(chunkId) rejected — matrix model "
+                + "\(self.model) != expected \(expectedModel)")
+            return false
+        }
+        // S1: the first vector defines dim; a later mismatch is an error
+        // (rejected + logged) — a silently resized row would corrupt
+        // every subsequent dot product.
+        guard vector.count == self.dim || (self.dim == 0 && !vector.isEmpty) else {
+            debugLog("VectorStore: dim \(vector.count) != \(self.dim) "
+                + "— chunk \(chunkId) rejected")
+            return false
+        }
+        if self.dim == 0 { self.dim = vector.count }
+        let q = Self.quantizeNormalized(vector, dim: self.dim)
+        if let i = self.indexById[chunkId] {
+            let base = i * self.dim
+            for c in 0..<self.dim { self.rows[base + c] = q[c] }
+        } else {
             self.indexById[chunkId] = self.ids.count
             self.ids.append(chunkId)
             self.rows.append(contentsOf: q)
         }
+        return true
     }
 
     /// O(1): swap the row with the last one, then pop.
@@ -115,7 +184,16 @@ final class ResidentVectorStore: VectorStore {
     }
 
     func topK(query: [Float], k: Int) -> [(chunkId: Int, score: Float)] {
-        topK(query: query, k: k, excluding: [])
+        topK(query: query, k: k, excluding: [], expectedModel: nil)
+    }
+
+    /// S1 review#3-3d: "check model + query" as ONE atomic operation inside
+    /// the matrix read lock. SearchService passes the embedding model it
+    /// captured for this query; when the matrix switched to a different model
+    /// mid-search, the topK returns [] instead of comparing the old model's
+    /// query vector against the new matrix (same dim → silently wrong hits).
+    func topK(query: [Float], k: Int, expectedModel: String?) -> [(chunkId: Int, score: Float)] {
+        topK(query: query, k: k, excluding: [], expectedModel: expectedModel)
     }
 
     /// Step 2d.6 calibration fix: same scan, but chunk ids in `excluding`
@@ -124,13 +202,25 @@ final class ResidentVectorStore: VectorStore {
     /// own source chunk (self-match would pin the cosine at ≈1 and inflate
     /// every recommended threshold).
     func topK(query: [Float], k: Int, excluding: Set<Int>) -> [(chunkId: Int, score: Float)] {
-        guard query.count == dim else {
-            // Never silently truncate or read out of bounds.
-            debugLog("VectorStore: query dim \(query.count) != \(dim) — ignored")
-            return []
-        }
+        topK(query: query, k: k, excluding: excluding, expectedModel: nil)
+    }
+
+    private func topK(query: [Float], k: Int, excluding: Set<Int>,
+                      expectedModel: String?) -> [(chunkId: Int, score: Float)] {
         let qn = Self.normalize(query)
         return read {
+            // S1 review#3-3b: dim is read INSIDE the lock (the old code read
+            // it outside, racing reset()'s write).
+            if let expectedModel, self.model != expectedModel {
+                debugLog("VectorStore: topK ignored — matrix model \(self.model) "
+                    + "!= expected \(expectedModel)")
+                return []
+            }
+            guard query.count == self.dim else {
+                // Never silently truncate or read out of bounds.
+                debugLog("VectorStore: query dim \(query.count) != \(self.dim) — ignored")
+                return []
+            }
             guard !self.rows.isEmpty, k > 0 else { return [] }
             var best: [(chunkId: Int, score: Float)] = [] // sorted desc, size ≤ k
             best.reserveCapacity(min(k, self.ids.count))
@@ -173,12 +263,27 @@ final class ResidentVectorStore: VectorStore {
     /// strict filter starves `topK`: its top-k may be dominated by chunks
     /// the filters exclude, so the caller asks for the allowed set instead.
     func scores(chunkIds: [Int], query: [Float], k: Int) -> [(chunkId: Int, score: Float)] {
-        guard query.count == dim, k > 0 else {
-            if query.count != dim { debugLog("VectorStore: query dim \(query.count) != \(dim) — ignored") }
-            return []
-        }
+        scores(chunkIds: chunkIds, query: query, k: k, expectedModel: nil)
+    }
+
+    /// S1 review#3-3d: the masked-scan fallback is model-guarded too — when
+    /// the embedding model switched mid-search it returns [] instead of
+    /// scoring the old model's query vector against the new matrix.
+    func scores(chunkIds: [Int], query: [Float], k: Int,
+                expectedModel: String?) -> [(chunkId: Int, score: Float)] {
+        guard k > 0 else { return [] }
         let qn = Self.normalize(query)
         return read {
+            if let expectedModel, self.model != expectedModel {
+                debugLog("VectorStore: scores ignored — matrix model \(self.model) "
+                    + "!= expected \(expectedModel)")
+                return []
+            }
+            // S1 review#3-3b: dim read INSIDE the lock (was outside, racing reset()).
+            guard query.count == self.dim else {
+                debugLog("VectorStore: query dim \(query.count) != \(self.dim) — ignored")
+                return []
+            }
             var best: [(chunkId: Int, score: Float)] = []
             best.reserveCapacity(min(k, chunkIds.count))
             // Step 2d.5 C: unchecked pointer scan (same rationale as topK).
@@ -224,11 +329,13 @@ final class ResidentVectorStore: VectorStore {
     // MARK: internals
 
     /// L2-normalize, then fixed scale ×32767 → int16. Zero vector → zeros.
+    /// S1: callers guarantee `v.count == dim` (set/loadAll reject mismatched
+    /// dims) — no silent truncation or zero-padding here.
     static func quantizeNormalized(_ v: [Float], dim: Int) -> [Int16] {
         let n = sqrt(v.reduce(0) { $0 + $1 * $1 })
         guard n > 0 else { return [Int16](repeating: 0, count: dim) }
         var out = [Int16](repeating: 0, count: dim)
-        for c in 0..<min(dim, v.count) {
+        for c in 0..<dim {
             out[c] = Int16(max(-32767, min(32767, Int((v[c] / n * 32767).rounded()))))
         }
         return out

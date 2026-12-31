@@ -158,6 +158,15 @@ final class SettingsWindowController {
         }
         s.summarize = summarizeCheck.state == .on
         try? SettingsStore.save(s)
+        // S1: a settings change (budget, thresholds, endpoints) takes
+        // effect live — applySettings pushes it into every service and
+        // re-triggers the scheduler; no restart needed.
+        // S1 review#2 应改 5: applySettings runs resurrectFailedJobs() (a DB
+        // write) and, on a model change, reloadMatrix() (reads EVERY vector) —
+        // neither may run on the main thread while an indexing pass holds
+        // db.critical. Hop to the serial background queue; consecutive saves
+        // apply in order and the last one wins.
+        AppServices.shared?.applySettingsOnBackground(s)
         testLabel.stringValue = "已保存(key 进钥匙串)"
     }
 

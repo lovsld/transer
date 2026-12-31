@@ -125,44 +125,63 @@ final class NotchController {
 
     // MARK: library wiring
 
+    /// S1 review#2-1: the index-offline result writer, extracted so it can be
+    /// tested without a running controller. `library` mode writes the
+    /// conversion into the Library inbox (the next launch's startup sweep
+    /// indexes it once the index is reachable); `file` mode keeps the legacy
+    /// Output folder. The closure captures `lib` STRONGLY — the old `[weak lib]`
+    /// let the store dealloc the moment wireLibrary returned, so every write
+    /// hit `guard let lib else { throw }` and the conversion result was lost.
+    static func offlineResultWriter(lib: LibraryStore,
+                                    outputMode: String) -> (String, String) throws -> String {
+        let idGen = { ULID.make() }
+        return { target, text in
+            if outputMode == "file" {
+                return try Output.write(baseName: target, text: text).path
+            }
+            let isURL = target.hasPrefix("http://") || target.hasPrefix("https://")
+            let url = try lib.writeNew(
+                id: idGen(), title: (target as NSString).lastPathComponent,
+                sourceType: isURL ? "url" : "file", source: target,
+                body: Data(text.utf8))
+            debugLog("library: wrote inbox/\(url.lastPathComponent) (index offline)")
+            return url.path
+        }
+    }
+
     /// output_mode = "library" (default): conversion results go into the
     /// Library inbox and the Indexer internalizes them; "file" keeps the
-    /// legacy Output folder (Queue default). The indexer runs on a utility
-    /// queue so the UI never blocks.
-    private lazy var indexerQueue = DispatchQueue(label: "io.lovsld.notchdrop.indexer",
-                                                  qos: .utility)
-    private var indexer: IndexerService?
-    private var gateway: ModelGateway?
-
+    /// legacy Output folder (Queue default). Indexing runs on the
+    /// scheduler's utility queue so the UI never blocks.
     private func wireLibrary() {
-        let settings = SettingsStore.load()
-        guard settings.output_mode != "file" else { return }
-        let libRoot: URL = {
-            if let env = ProcessInfo.processInfo.environment["NOTCH_LIBRARY_DIR"] {
-                return URL(fileURLWithPath: env)
-            }
-            if !settings.library_dir.isEmpty { return URL(fileURLWithPath: settings.library_dir) }
-            return FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("NotchDropLibrary")
-        }()
-        let lib = LibraryStore(root: libRoot)
-        try? lib.ensureDirs()
-        guard let idx = try? IndexStore(
-            path: lib.indexDir.appendingPathComponent("index.sqlite").path),
-            let cache = try? EmbeddingCache(
-                path: lib.indexDir.appendingPathComponent("embcache.sqlite").path) else { return }
-        let gw = ModelGateway(settings: settings, usageStore: idx)
-        let vs = ResidentVectorStore(model: idx.embeddingModel, dim: 0)
-        let svc = IndexerService(store: lib, index: idx, cache: cache, gateway: gw, vectors: vs)
-        indexer = svc
-        gateway = gw
+        // S1: the notch consumes the ONE assembly (AppServices.shared) — no
+        // second IndexStore/gateway/matrix here, so db.critical serializes
+        // against the KB window and the indexer shares the resident matrix.
+        guard let services = AppServices.shared else {
+            // Review (小问题): the index could not be opened — dropped files
+            // still go to the library inbox (never silently to the legacy
+            // Output folder); the next launch's startup sweep indexes them
+            // once the index is reachable. The KB window shows the reason
+            // (indexError banner).
+            debugLog("wireLibrary: no AppServices (index open failed) — drops go to inbox")
+            let settings = SettingsStore.load()
+            let lib = LibraryStore(root: AppServices.resolveRoot(settings: settings))
+            try? lib.ensureDirs()
+            queue.resultWriter = NotchController.offlineResultWriter(
+                lib: lib, outputMode: settings.output_mode)
+            return
+        }
+        // "file" mode: no auto-indexing, but everything else stays wired
+        // (the KB window opens regardless — it never depended on this).
+        guard services.indexer != nil, let sched = services.scheduler else { return }
+        let lib = services.lib
         // Engine-reported converter usage lands in the same ledger.
-        queue.onUsage = { [weak gw] capability, calls, tokens in
+        queue.onUsage = { [weak gw = services.gateway] capability, calls, tokens in
             gw?.recordUsage(capability: capability, calls: calls, tokens: tokens)
         }
 
         let idGen = { ULID.make() }
-        queue.resultWriter = { [weak lib, weak svc] target, text in
+        queue.resultWriter = { [weak lib, weak sched] target, text in
             guard let lib else { throw NSError(domain: "NotchDrop", code: 9) }
             let isURL = target.hasPrefix("http://") || target.hasPrefix("https://")
             let url = try lib.writeNew(
@@ -170,20 +189,14 @@ final class NotchController {
                 sourceType: isURL ? "url" : "file", source: target,
                 body: Data(text.utf8))
             debugLog("library: wrote inbox/\(url.lastPathComponent)")
-            // Trigger internalization right after each conversion lands.
-            self.indexerQueue.async { [weak svc] in
-                svc?.sweepInbox()
-                let r = svc?.run()
-                debugLog("indexer: post-drop processed=\(r?.processed ?? -1)")
-            }
+            // Trigger internalization right after each conversion lands —
+            // through the ONE scheduler entry (coalesces with any run in
+            // flight; the pass sweeps the inbox itself).
+            sched?.trigger()
             return url.path
         }
         // Startup sweep: pick up anything left in inbox/ from previous runs.
-        indexerQueue.async { [weak svc] in
-            svc?.sweepInbox()
-            let r = svc?.run()
-            debugLog("indexer: sweep done processed=\(r?.processed ?? -1)")
-        }
+        sched.trigger()
     }
 
     // MARK: queue → model

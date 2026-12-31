@@ -43,17 +43,44 @@ struct KnowledgeBaseView: View {
     @Bindable var ui: KBViewUIState = .init()
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebarColumn
-                .frame(width: 220)
-            Divider()
-            listColumn
-                .frame(width: 380)
-            Divider()
-            detailColumn
+        Group {
+            if let err = model.indexError {
+                // S1: index open failure — explicit prompt, no content.
+                VStack(spacing: 8) {
+                    Text(Strings.indexOpenFailedTitle)
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(err)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(24)
+            } else {
+                VStack(spacing: 0) {
+                    if let err = model.indexerError {
+                        // Review #3: the indexer stopped on a write failure —
+                        // the reason stays visible until the next good pass.
+                        Text(err)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4)
+                    }
+                    HStack(spacing: 0) {
+                        sidebarColumn
+                            .frame(width: 220)
+                        Divider()
+                        listColumn
+                            .frame(width: 380)
+                        Divider()
+                        detailColumn
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .frame(minWidth: 860, minHeight: 520)
+                }
+            }
         }
-        .frame(minWidth: 860, minHeight: 520)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear { if !renderSafe { model.refreshCounts(force: true) } }
         .confirmationDialog("合并重复?", isPresented: Binding(

@@ -246,20 +246,57 @@ final class OpenAICompatibleProvider: ModelProvider {
 /// every Swift-side call goes through here; Python converter usage is
 /// reported over the engine's `usage` event and lands in the same table.
 final class ModelGateway {
+    /// S1 review#4: the gateway is shared by the indexer, search, ask and
+    /// the main thread — provider()/setProvider()/updateSettings() all
+    /// touch `providers`/`settings`, and a Swift dictionary is not safe
+    /// for concurrent read+write. One lock guards both.
+    private let lock = NSLock()
     private var providers: [String: ModelProvider] = [:]
-    private let settings: AppSettings
+    private var _settings: AppSettings
     private weak var usageStore: IndexStore?
 
+    /// S1 review#3-3e: injectable provider construction (tests). When set,
+    /// provider() builds through this factory instead of
+    /// OpenAICompatibleProvider — the concurrency test returns a same-dim
+    /// fake per model name so embeddings stay configured across every
+    /// applySettings switch (the old StubEmbed was cleared on the first
+    /// switch, leaving the matrix writes / topK unexercised).
+    var providerFactory: ((String, CapabilitySettings) -> ModelProvider)?
+
+    var settings: AppSettings { lock.lock(); defer { lock.unlock() }; return _settings }
+
     init(settings: AppSettings = SettingsStore.load(), usageStore: IndexStore? = nil) {
-        self.settings = settings
+        self._settings = settings
         self.usageStore = usageStore
     }
 
+    /// S1: live settings update (the settings page's save) — budgets and
+    /// capability endpoints take effect without a restart. Existing
+    /// providers are dropped so the next provider() call rebuilds from the
+    /// new settings; an embedding MODEL change also switches the resident
+    /// matrix (AppServices.applySettings) — the rebuild prompt stays S4.
+    func updateSettings(_ s: AppSettings) {
+        lock.lock(); _settings = s; providers = [:]; lock.unlock()
+    }
+
     func provider(_ capability: String) -> ModelProvider {
-        if let p = providers[capability] { return p }
-        let p = OpenAICompatibleProvider(capability: capability,
-                                         settings: Self.settings(for: capability, in: settings))
+        lock.lock()
+        // S1 review#3-3c: construct INSIDE the lock. The old code read the
+        // settings, unlocked, built, then relocked to install — a concurrent
+        // updateSettings in that window left `providers` empty, so the
+        // STALE-config provider got installed and stayed until the next save.
+        // OpenAICompatibleProvider's init is plain assignment (no I/O), so
+        // holding the lock across it is safe.
+        if let p = providers[capability] { lock.unlock(); return p }
+        let capSettings = Self.settings(for: capability, in: _settings)
+        let p: ModelProvider
+        if let factory = providerFactory {
+            p = factory(capability, capSettings)
+        } else {
+            p = OpenAICompatibleProvider(capability: capability, settings: capSettings)
+        }
         providers[capability] = p
+        lock.unlock()
         return p
     }
 
@@ -279,7 +316,9 @@ final class ModelGateway {
 
     /// Override a capability's provider (tests, and the extension point for
     /// a future hosted service).
-    func setProvider(_ p: ModelProvider) { providers[p.capability] = p }
+    func setProvider(_ p: ModelProvider) {
+        lock.lock(); providers[p.capability] = p; lock.unlock()
+    }
 
     /// Record usage (Swift calls call this directly; engine calls arrive via
     /// the protocol's `usage` event). Budget = daily limits from settings.

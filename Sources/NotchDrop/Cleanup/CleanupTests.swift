@@ -70,7 +70,7 @@ private final class CleanupStubEmbed: ModelProvider {
     }
 }
 
-func runCleanuptest() -> Int32 {
+func runCleanuptest() throws -> Int32 {
     var fails = 0
     func check(_ name: String, _ cond: Bool) {
         print("\(cond ? "ok  " : "FAIL") \(name)")
@@ -115,7 +115,7 @@ func runCleanuptest() -> Int32 {
     addDoc("dd", title: "DupDDoc", body: "天文 行星 轨道 计算 丁")
     addDoc("cold", title: "ColdDoc", body: "冷门 文档 测试 戊")
 
-    indexer.sweepInbox()
+    try indexer.sweepInbox()
     let r0 = indexer.run(limit: 100)
     check("0 pipeline processed all 9", r0.processed == 9)
 
@@ -260,7 +260,7 @@ func runCleanuptest() -> Int32 {
     }())
     let noteId = noteURL?.deletingPathExtension().lastPathComponent
         .components(separatedBy: "-").first ?? "?"
-    indexer.sweepInbox()
+    try indexer.sweepInbox()
     check("6 note processed", indexer.run(limit: 10).processed == 1)
     check("6 note searchable", hits("手工").contains(noteId))
     let editedBody = "手工 笔记 修订 地理"
@@ -320,7 +320,7 @@ func runCleanuptest() -> Int32 {
         for case let f as URL in en where f.pathExtension == "md" {
             guard let data = try? Data(contentsOf: f), let fm = Frontmatter.parse(data),
                   let id = fm.string("id") else { continue }
-            idx.enqueueJob(docId: id, stage: "process", payload: f.path)
+            try idx.enqueueJob(docId: id, stage: "process", payload: f.path)
         }
     }
     let r8 = indexer.run(limit: 100)

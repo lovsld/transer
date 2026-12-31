@@ -21,13 +21,20 @@ final class ReviewService {
     private let index: IndexStore
 
     /// Default 0.6 (spec §3.4); overridable from settings at construction.
-    var confidenceThreshold: Double
+    /// S1 review#4: live-updated by applySettings while background passes
+    /// read it — locked.
+    private let settingsLock = NSLock()
+    private var _confidenceThreshold: Double
+    var confidenceThreshold: Double {
+        get { settingsLock.lock(); defer { settingsLock.unlock() }; return _confidenceThreshold }
+        set { settingsLock.lock(); _confidenceThreshold = newValue; settingsLock.unlock() }
+    }
 
     init(store: LibraryStore, index: IndexStore,
          confidenceThreshold: Double = AppSettings().review_confidence_threshold) {
         self.store = store
         self.index = index
-        self.confidenceThreshold = confidenceThreshold
+        self._confidenceThreshold = confidenceThreshold
     }
 
     // MARK: queue

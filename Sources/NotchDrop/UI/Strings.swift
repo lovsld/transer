@@ -83,6 +83,13 @@ enum Strings {
     static func docArchived(_ title: String) -> String {
         lang == .en ? "Archived: \(title)" : "已归档:\(title)"
     }
+    /// S1 review#3 应改 3: a restore whose jobs-table write failed — the
+    /// document is back in the trash, so the user can retry from there.
+    static func trashRestoreFailed(_ title: String) -> String {
+        lang == .en
+            ? "Could not restore \(title) — it stayed in the trash. Try again."
+            : "恢复 \(title) 失败，文档仍在回收站，请重试。"
+    }
 
     // MARK: engine failure (step S2)
 
@@ -91,5 +98,27 @@ enum Strings {
     }
     static var engineRetry: String {
         pick("重试", "Retry")
+    }
+
+    // MARK: index open failure (S1)
+
+    static var indexOpenFailedTitle: String {
+        pick("知识库索引打不开", "Knowledge base index could not be opened")
+    }
+    static var indexerNoProgress: String {
+        pick("入库没有进展（数据库写入失败？），30 秒后重试",
+             "Indexing made no progress (database write failure?); retrying in 30s")
+    }
+    /// S1 review#3 小问题: the resident matrix could not be loaded from the
+    /// index — vector search is off until the next model switch or restart.
+    static func matrixReloadFailed(_ reason: String) -> String {
+        lang == .en
+            ? "Vector index reload failed: \(reason). Search still works on full text; restart to retry."
+            : "向量矩阵重载失败：\(reason)。全文搜索仍可用，重启后重试。"
+    }
+    static func indexOpenFailed(_ reason: String) -> String {
+        lang == .en
+            ? "The index file could not be opened: \(reason). Your documents are still in the library folder — nothing was deleted."
+            : "索引文件打不开:\(reason)。文档仍在库目录里,没有被删除。"
     }
 }

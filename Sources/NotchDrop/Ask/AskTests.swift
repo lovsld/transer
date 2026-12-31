@@ -124,7 +124,7 @@ private final class AskUnconfiguredChat: ModelProvider {
     }
 }
 
-func runAsktest() -> Int32 {
+func runAsktest() throws -> Int32 {
     var fails = 0
     func check(_ name: String, _ cond: Bool) {
         print("\(cond ? "ok  " : "FAIL") \(name)")
@@ -201,7 +201,7 @@ func runAsktest() -> Int32 {
     addDoc("c", title: "AskDocC", body: docCBody)
     addDoc("d", title: "AskDocD", body: docDBody)
 
-    indexer.sweepInbox()
+    try indexer.sweepInbox()
     let r0 = indexer.run(limit: 100)
     check("pipeline processed all", r0.processed == 4)
 

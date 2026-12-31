@@ -25,9 +25,18 @@ final class CleanupService {
 
     /// Doc-level mean-vector cosine at/above which a pair is suspected
     /// duplicate (default 0.95, spec §3.5).
-    var duplicateThreshold: Double
+    private let settingsLock = NSLock()
+    private var _duplicateThreshold: Double
+    var duplicateThreshold: Double {
+        get { settingsLock.lock(); defer { settingsLock.unlock() }; return _duplicateThreshold }
+        set { settingsLock.lock(); _duplicateThreshold = newValue; settingsLock.unlock() }
+    }
     /// Cold-document gate in days (default 90).
-    var coldDays: Int
+    private var _coldDays: Int
+    var coldDays: Int {
+        get { settingsLock.lock(); defer { settingsLock.unlock() }; return _coldDays }
+        set { settingsLock.lock(); _coldDays = newValue; settingsLock.unlock() }
+    }
     /// Injectable clock (tests).
     var now: () -> Date = { Date() }
 
@@ -37,8 +46,8 @@ final class CleanupService {
         self.store = store
         self.index = index
         self.trash = trash
-        self.duplicateThreshold = duplicateThreshold
-        self.coldDays = coldDays
+        self._duplicateThreshold = duplicateThreshold
+        self._coldDays = coldDays
     }
 
     // MARK: suspected duplicates

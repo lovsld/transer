@@ -75,6 +75,25 @@ final class KnowledgeBaseModel {
     /// §3 fallback: the cited chunk couldn't be located in the body — the
     /// document is still opened, with this prompt instead of a scroll.
     var citationNotFound = false
+    /// S1: set when the index could not be opened — the window shows this
+    /// prompt instead of content (the old silent `:memory:` fallback is
+    /// gone; the user sees WHY the library looks empty).
+    var indexError: String?
+    /// S1: set by the app wiring — retry/restore route through the index
+    /// scheduler so the re-enqueued job runs without waiting for the next
+    /// external trigger.
+    var onReindex: (() -> Void)?
+    /// Review #3: the indexer stopped on a write failure / no-progress round
+    /// — the window shows the reason until the next successful pass.
+    var indexerError: String?
+    /// Review #7: countsInFlight/lastCountsAt/pendingForceRefresh are only
+    /// ever touched on the main thread (the entry hops through
+    /// dispatchMain); a forced request arriving during an in-flight refresh
+    /// is remembered and re-run when it completes — never dropped.
+    private var pendingForceRefresh = false
+    /// Test seam (review #7): completed refresh assemblies — a forced
+    /// refresh dropped during flight would never increment it twice.
+    var refreshRuns = 0
     /// Written by selectDoc BEFORE the async load; consumed by applyDetail
     /// when the blocks land (queue dispatch orders the write first, so the
     /// test seam's synchronous dispatcher can't race it).
@@ -290,9 +309,16 @@ final class KnowledgeBaseModel {
             }
             // Step 2e fix 2: the selection may have moved on while this read
             // was in flight — a stale read must never overwrite the newer
-            // document's detail.
-            guard self.selectedDocId == id else { return }
-            self.applyDetail(id: id, path: path, title: title, body: body)
+            // document's detail. S1 review#3 应改 5: the check AND the write
+            // both happen on the main thread. applyDetail writes
+            // detailTitle/detailPath/detailTruncated/detailFullBody/
+            // detailBlocks/detailScrollRange, which the view reads on main;
+            // running it here wrote them from bgQueue (the s1.md claim that
+            // the TSan warnings were test artifacts did not hold for these).
+            self.dispatchMain {
+                guard self.selectedDocId == id else { return }
+                self.applyDetail(id: id, path: path, title: title, body: body)
+            }
         }
     }
 
@@ -393,101 +419,242 @@ final class KnowledgeBaseModel {
     }
 
     // MARK: 2f actions (views confirm; services execute)
+    //
+    // S1 task 8: every action below touches the DB and/or the files, and
+    // the shared db.critical can be held by an indexing pass — none of it
+    // may run on the main thread. Each hops to bgQueue; the reloads
+    // (which dispatch back to main themselves) follow the result.
 
     func confirmReview(_ docId: String) {
-        _ = review.confirm(docId: docId)
-        reloadReview()
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.review.confirm(docId: docId)
+            self.reloadReview()
+        }
     }
 
     func changeReviewCategory(_ docId: String, to new: String) {
-        _ = review.changeCategory(docId: docId, new: new)
-        reloadReview()
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.review.changeCategory(docId: docId, new: new)
+            self.reloadReview()
+        }
     }
 
     func mergePair(keepId: String, trashId: String) {
-        _ = cleanup.merge(keepId: keepId, trashId: trashId)
-        reloadDuplicates()
-        refreshCounts(force: true)
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.cleanup.merge(keepId: keepId, trashId: trashId)
+            self.reloadDuplicates()
+            self.refreshCounts(force: true)
+        }
     }
 
     func keepBoth(_ a: String, _ b: String) {
-        cleanup.keepBoth(a, b)
-        reloadDuplicates()
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            self.cleanup.keepBoth(a, b)
+            self.reloadDuplicates()
+        }
     }
 
     func retryFailedJob(_ id: Int) {
-        _ = index.retryFailedJob(id)
-        reloadFailed()
-        refreshCounts(force: true)
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.index.retryFailedJob(id)
+            self.reloadFailed()
+            self.refreshCounts(force: true)
+            self.onReindex?()
+        }
     }
 
     func restoreTrashed(_ docId: String) {
-        _ = trash.restore(docId: docId)
-        reloadTrash()
-        refreshCounts(force: true)
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            let title = self.trash.trashList().first { $0.docId == docId }?.title ?? docId
+            let ok = self.trash.restore(docId: docId)
+            self.reloadTrash()
+            self.refreshCounts(force: true)
+            // S1 review#3 应改 3: a restore whose jobs-table write failed
+            // leaves the document in the trash — surface it instead of
+            // discarding the false.
+            if !ok {
+                let msg = Strings.trashRestoreFailed(title)
+                self.dispatchMain { self.indexerError = msg }
+            }
+            self.onReindex?()
+        }
     }
 
-    /// Returns true when the trash was actually emptied (the view asks for
-    /// confirmation first — double confirm, spec §3.5).
-    @discardableResult
-    func emptyTrash(confirmed: Bool) -> Bool {
-        guard case .emptied = trash.emptyTrash(confirmed: confirmed) else { return false }
-        reloadTrash()
+    /// S1: the indexer finished a pass — refresh the sidebar counts and
+    /// reload the open section (its list may have changed). Called on the
+    /// scheduler queue; refreshCounts hops to bgQueue itself, and
+    /// loadSection goes through dispatchMain so `section`/`listGen` are
+    /// only ever written on the main thread (the view writes them there
+    /// too — a direct call would race the two writers).
+    /// Review #5: a pass that moved nothing refreshes NOTHING (a scheduled
+    /// retry wake must not yank the user's browse list back to page 1);
+    /// a browse reload keeps the pages the user already loaded; a search
+    /// state re-runs its query instead.
+    ///
+    /// S1 review#2 必改 2: the banner is cleared ONLY when this round had no
+    /// write error — a failed retryOrFail/completeJob/markFailed write must
+    /// not have its just-shown reason wiped by the same round's onPass.
+    /// S1 review#2 应改 7: list CONTENT refreshes only when something was
+    /// PROCESSED; a failures-only round updates the counts (above) and the
+    /// 失败 section, leaving the user's browse/search pages intact.
+    func refreshAfterIndexing(_ r: IndexerService.Result) {
+        let moved = r.processed + r.skipped + r.failed + r.canceled
+        guard moved > 0 else { return }
         refreshCounts(force: true)
-        return true
+        dispatchMain { [weak self] in
+            guard let self else { return }
+            if r.writeError == nil { self.indexerError = nil }
+            if r.processed > 0 {
+                if self.section == .browse {
+                    if !self.query.trimmingCharacters(in: .whitespaces).isEmpty {
+                        self.reloadSearchPreservingPages()
+                    } else {
+                        self.reloadBrowsePreservingPages()
+                    }
+                } else {
+                    self.loadSection(self.section)
+                }
+            } else if self.section == .failed {
+                self.loadSection(.failed)
+            }
+        }
     }
 
-    @discardableResult
-    func cleanEmbeddingCache() -> (cleared: Int, reembed: Int) {
-        let r = storage.cleanEmbeddingCache(model: gateway.provider("embedding").model)
-        refreshCounts(force: true)
-        return r
+    /// Review #5: reload the browse list keeping the loaded page count —
+    /// page 0 replaces the list, pages 1… append (loadBrowsePage's own
+    /// semantics), so the user's scroll depth survives an indexing pass.
+    private func reloadBrowsePreservingPages() {
+        let pages = max(1, browseLoaded)
+        loadBrowsePage(0)
+        for p in 1..<pages { loadBrowsePage(p) }
+    }
+
+    /// S1 review#2 应改 7: re-run the current search query but KEEP the
+    /// loaded page count — page 0 replaces, pages 1… append, so an indexing
+    /// pass never collapses "加载更多" results back to the first page.
+    private func reloadSearchPreservingPages(retry: Int = 0) {
+        let pages = max(1, loadedPages)
+        let q = query
+        let gen = generation
+        searchQueue.async { [weak self] in
+            guard let self else { return }
+            let first = self.search.search(query: q, limit: KnowledgeBaseModel.pageSize, offset: 0)
+            var all = first.hits
+            for p in 1..<pages {
+                all.append(contentsOf: self.search.search(
+                    query: q, limit: KnowledgeBaseModel.pageSize,
+                    offset: p * KnowledgeBaseModel.pageSize).hits)
+            }
+            self.dispatchMain {
+                guard gen == self.generation else { return }
+                // S1 review#3 小问题: a "加载更多" that landed while this
+                // reload was in flight raised loadedPages — writing the stale
+                // `pages` back would collapse the list to the old depth.
+                // Re-fetch against the new count instead (bounded, so a
+                // continuously growing list cannot livelock; the last
+                // attempt lands whatever happened).
+                guard self.loadedPages == pages || retry >= 3 else {
+                    self.reloadSearchPreservingPages(retry: retry + 1)
+                    return
+                }
+                self.searching = false
+                self.results = all
+                self.total = first.total
+                self.loadedPages = pages
+            }
+        }
+    }
+
+    /// The view asks for confirmation first (double confirm, spec §3.5);
+    /// the emptied result is no longer returned — nothing on the main
+    /// thread waits for the file deletions.
+    func emptyTrash(confirmed: Bool) {
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.trash.emptyTrash(confirmed: confirmed)
+            self.reloadTrash()
+            self.refreshCounts(force: true)
+        }
+    }
+
+    func cleanEmbeddingCache() {
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.storage.cleanEmbeddingCache(model: self.gateway.provider("embedding").model)
+            self.refreshCounts(force: true)
+        }
     }
 
     private func reloadReview() {
-        let gen = listGen
-        bgQueue.async { [weak self] in
+        // Review #7: listGen is main-thread state — capture it there, then
+        // hop to bgQueue for the work and back for the assignment.
+        dispatchMain { [weak self] in
             guard let self else { return }
-            let items = self.review.reviewQueue()
-            dispatchMain {
-                guard gen == self.listGen else { return }
-                self.reviewItems = items
+            let gen = self.listGen
+            self.bgQueue.async { [weak self] in
+                guard let self else { return }
+                let items = self.review.reviewQueue()
+                self.dispatchMain {
+                    guard gen == self.listGen else { return }
+                    self.reviewItems = items
+                }
             }
         }
     }
 
     private func reloadDuplicates() {
-        let gen = listGen
-        bgQueue.async { [weak self] in
+        // Review #7: listGen is main-thread state — capture it there, then
+        // hop to bgQueue for the work and back for the assignment.
+        dispatchMain { [weak self] in
             guard let self else { return }
-            let pairs = self.cleanup.suggestDuplicates(limit: 50)
-            dispatchMain {
-                guard gen == self.listGen else { return }
-                self.dupPairs = pairs
+            let gen = self.listGen
+            self.bgQueue.async { [weak self] in
+                guard let self else { return }
+                let pairs = self.cleanup.suggestDuplicates(limit: 50)
+                self.dispatchMain {
+                    guard gen == self.listGen else { return }
+                    self.dupPairs = pairs
+                }
             }
         }
     }
 
     private func reloadFailed() {
-        let gen = listGen
-        bgQueue.async { [weak self] in
+        // Review #7: listGen is main-thread state — capture it there, then
+        // hop to bgQueue for the work and back for the assignment.
+        dispatchMain { [weak self] in
             guard let self else { return }
-            let jobs = self.index.failedJobs()
-            dispatchMain {
-                guard gen == self.listGen else { return }
-                self.failedJobs = jobs
+            let gen = self.listGen
+            self.bgQueue.async { [weak self] in
+                guard let self else { return }
+                let jobs = self.index.failedJobs()
+                self.dispatchMain {
+                    guard gen == self.listGen else { return }
+                    self.failedJobs = jobs
+                }
             }
         }
     }
 
     private func reloadTrash() {
-        let gen = listGen
-        bgQueue.async { [weak self] in
+        // Review #7: listGen is main-thread state — capture it there, then
+        // hop to bgQueue for the work and back for the assignment.
+        dispatchMain { [weak self] in
             guard let self else { return }
-            let items = self.trash.trashList()
-            dispatchMain {
-                guard gen == self.listGen else { return }
-                self.trashItems = items
+            let gen = self.listGen
+            self.bgQueue.async { [weak self] in
+                guard let self else { return }
+                let items = self.trash.trashList()
+                self.dispatchMain {
+                    guard gen == self.listGen else { return }
+                    self.trashItems = items
+                }
             }
         }
     }
@@ -548,25 +715,36 @@ final class KnowledgeBaseModel {
     /// queue; the heavy blocked-sgemm build happens once (first open /
     /// invalidation), also off the main thread.
     func refreshCounts(force: Bool = false) {
-        guard !countsInFlight else { return }
-        guard force || Date().timeIntervalSince(lastCountsAt) > 60 else { return }
-        countsInFlight = true
-        bgQueue.async { [weak self] in
+        dispatchMain { [weak self] in
             guard let self else { return }
-            var c = SidebarCounts()
-            c.review = self.review.reviewQueue().count
-            c.duplicates = self.cleanup.suggestDuplicates(limit: 50).count
-            c.failedJobs = self.index.failedJobCount()
-            c.trash = self.trash.trashList().count
-            c.docs = self.index.documentCount()
-            let s = self.storage.stats()
-            c.libraryMB = Double(s.libraryBytes) / 1_048_576
-            c.indexMB = Double(s.indexBytes) / 1_048_576
-            c.cacheMB = Double(s.cacheBytes) / 1_048_576
-            dispatchMain {
-                self.counts = c
-                self.countsInFlight = false
-                self.lastCountsAt = Date()
+            if self.countsInFlight {
+                if force { self.pendingForceRefresh = true }
+                return
+            }
+            guard force || Date().timeIntervalSince(self.lastCountsAt) > 60 else { return }
+            self.countsInFlight = true
+            self.bgQueue.async { [weak self] in
+                guard let self else { return }
+                var c = SidebarCounts()
+                c.review = self.review.reviewQueue().count
+                c.duplicates = self.cleanup.suggestDuplicates(limit: 50).count
+                c.failedJobs = self.index.failedJobCount()
+                c.trash = self.trash.trashList().count
+                c.docs = self.index.documentCount()
+                let s = self.storage.stats()
+                c.libraryMB = Double(s.libraryBytes) / 1_048_576
+                c.indexMB = Double(s.indexBytes) / 1_048_576
+                c.cacheMB = Double(s.cacheBytes) / 1_048_576
+                self.dispatchMain {
+                    self.counts = c
+                    self.countsInFlight = false
+                    self.lastCountsAt = Date()
+                    self.refreshRuns += 1
+                    if self.pendingForceRefresh {
+                        self.pendingForceRefresh = false
+                        self.refreshCounts(force: true)
+                    }
+                }
             }
         }
     }

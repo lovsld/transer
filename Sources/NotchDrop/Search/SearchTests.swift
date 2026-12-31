@@ -13,7 +13,7 @@ import Foundation
 /// 4b. relevance truncation: vector-only docs below search_min_cosine are
 ///    cut; FTS-hit docs never are
 /// Plus: query-vector LRU + usage accounting (spec §3.1).
-func runSearchtest() -> Int32 {
+func runSearchtest() throws -> Int32 {
     var fails = 0
     func check(_ name: String, _ cond: Bool) {
         print("\(cond ? "ok  " : "FAIL") \(name)")
@@ -135,7 +135,7 @@ func runSearchtest() -> Int32 {
     addDoc("url", title: "UrlDoc", body: "语法 网页 收集", sourceType: "url")
     addDoc("gen", title: "GenDoc", body: "语法 生成 文档")
 
-    indexer.sweepInbox()
+    try indexer.sweepInbox()
     let r0 = indexer.run(limit: 500)
     check("pipeline processed all", r0.processed == ids.count)
 

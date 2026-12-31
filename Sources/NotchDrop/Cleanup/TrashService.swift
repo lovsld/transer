@@ -15,9 +15,16 @@ final class TrashService {
     /// it too, so vector search stops seeing them without a reload.
     private let vectors: ResidentVectorStore?
 
-    /// Default 30 (spec §3.5); 0 disables auto-clean.
-    var retentionDays: Int
+    /// Default 30 (spec §3.5); 0 disables auto-clean. S1 review#4: live-
+    /// updated by applySettings while background passes read it — locked.
+    private let settingsLock = NSLock()
+    private var _retentionDays: Int
+    var retentionDays: Int {
+        get { settingsLock.lock(); defer { settingsLock.unlock() }; return _retentionDays }
+        set { settingsLock.lock(); _retentionDays = newValue; settingsLock.unlock() }
+    }
     /// Injectable clock (spec §5.1 cleanuptest: retention without waiting).
+    /// Set once before any thread starts (tests); not live-updated.
     var now: () -> Date = { Date() }
 
     init(store: LibraryStore, index: IndexStore, vectors: ResidentVectorStore? = nil,
@@ -25,7 +32,7 @@ final class TrashService {
         self.store = store
         self.index = index
         self.vectors = vectors
-        self.retentionDays = retentionDays
+        self._retentionDays = retentionDays
     }
 
     struct TrashedItem {
@@ -135,7 +142,19 @@ final class TrashService {
             try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
             try FileManager.default.moveItem(at: url, to: dest)
         } catch { return false }
-        index.enqueueJob(docId: docId, stage: "process", payload: dest.path)
+        // S1 review#3 应改 3: a jobs-table write failure must not leave the
+        // document outside BOTH the trash and the index. The old comment
+        // claimed "the next sweepAll re-enqueues it" — that never happens:
+        // nothing calls sweepAll, and sweepAll only picks up files whose
+        // body hash changed. So move the file back to its trash location
+        // (the frontmatter carries trashed_from/trashed_at with it) and let
+        // the user retry from the trash list.
+        do { try index.enqueueJob(docId: docId, stage: "process", payload: dest.path) }
+        catch {
+            debugLog("TrashService: restore enqueue failed for \(docId): \(error)")
+            if dest != url { try? FileManager.default.moveItem(at: dest, to: url) }
+            return false
+        }
         return true
     }
 

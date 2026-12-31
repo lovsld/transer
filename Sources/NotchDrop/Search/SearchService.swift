@@ -79,8 +79,20 @@ final class SearchService {
     /// back to the conservative AppSettings defaults.
     private let calibrationStore: CalibrationStore
     /// Step 2d.6 B: broad-query planner settings — see Settings + ftsPlan.
-    private let maxTokenDF: Double
-    private let ftsHitBudget: Double
+    /// S1: user-settable (AppServices passes the saved settings; the
+    /// settings page's applySettings updates them live). S1 review#4:
+    /// locked — background searches read them while applySettings writes.
+    private let settingsLock = NSLock()
+    private var _maxTokenDF: Double
+    private var _ftsHitBudget: Double
+    var maxTokenDF: Double {
+        get { settingsLock.lock(); defer { settingsLock.unlock() }; return _maxTokenDF }
+        set { settingsLock.lock(); _maxTokenDF = newValue; settingsLock.unlock() }
+    }
+    var ftsHitBudget: Double {
+        get { settingsLock.lock(); defer { settingsLock.unlock() }; return _ftsHitBudget }
+        set { settingsLock.lock(); _ftsHitBudget = newValue; settingsLock.unlock() }
+    }
 
     /// True when the filter carries no selection predicate (zone defaults
     /// included). The masked-scan safety net only matters for strict
@@ -176,8 +188,8 @@ final class SearchService {
         self.gateway = gateway
         self.calibrationStore = calibrationStore
         self.libraryRoot = libraryRoot
-        self.maxTokenDF = maxTokenDF
-        self.ftsHitBudget = ftsHitBudget
+        self._maxTokenDF = maxTokenDF
+        self._ftsHitBudget = ftsHitBudget
     }
 
     // MARK: public
@@ -232,15 +244,20 @@ final class SearchService {
         var vecBestChunk: [String: Int] = [:]
         var mode = "fts"
         var degraded = false
-        let embModel = gateway.provider("embedding").model
+        let embedProvider = gateway.provider("embedding")
+        let embModel = embedProvider.model
         if gateway.isConfigured("embedding"), index.hasVectors(model: embModel) {
-            switch queryVector(trimmed, model: embModel) {
+            switch queryVector(trimmed, model: embModel, provider: embedProvider) {
             case .success(let qv):
                 mode = "hybrid"
                 // Step 2d.6 C: floor for the CURRENT model's calibration.
                 let minCosine = calibrationStore.thresholds(for: embModel).searchMinCosine
                 var docBest: [String: (score: Float, chunk: Int)] = [:]
-                for (cid, score) in vectors.topK(query: qv, k: Self.vectorCandidateCap)
+                // S1 review#3-3d: the query vector was embedded with embModel;
+                // topK/scores are model-guarded so a mid-search matrix switch
+                // can't compare it against the new model's rows.
+                for (cid, score) in vectors.topK(query: qv, k: Self.vectorCandidateCap,
+                                                 expectedModel: embModel)
                 where chunkToDoc[cid] != nil {
                     let docId = chunkToDoc[cid]!
                     if docBest[docId] == nil || score > docBest[docId]!.score {
@@ -253,7 +270,8 @@ final class SearchService {
                 if !Self.isDefaultFilters(filters),
                    docBest.count < Self.vectorCandidateCap, !chunkToDoc.isEmpty {
                     for (cid, score) in vectors.scores(chunkIds: Array(chunkToDoc.keys),
-                                                       query: qv, k: Self.vectorCandidateCap * 4)
+                                                       query: qv, k: Self.vectorCandidateCap * 4,
+                                                       expectedModel: embModel)
                     where chunkToDoc[cid] != nil {
                         let docId = chunkToDoc[cid]!
                         if docBest[docId] == nil || score > docBest[docId]!.score {
@@ -396,23 +414,24 @@ final class SearchService {
         var bestVecScore: Float?
         var mode = "fts"
         var degraded = false
-        let embModel = gateway.provider("embedding").model
+        let embedProvider = gateway.provider("embedding")
+        let embModel = embedProvider.model
         if gateway.isConfigured("embedding"), index.hasVectors(model: embModel) {
-            switch queryVector(trimmed, model: embModel) {
+            switch queryVector(trimmed, model: embModel, provider: embedProvider) {
             case .success(let qv):
                 mode = "hybrid"
                 // Step 2d.6 C: floor for the CURRENT model's calibration.
                 let minCosine = calibrationStore.thresholds(for: embModel).searchMinCosine
                 var perDoc: [String: Int] = [:]
                 var pool: [(chunkId: Int, score: Float)] = vectors
-                    .topK(query: qv, k: Self.vectorCandidateCap * 2)
+                    .topK(query: qv, k: Self.vectorCandidateCap * 2, expectedModel: embModel)
                     .filter { chunkToDoc[$0.chunkId] != nil }
                 // Masked-scan safety net — strict filters only (step 2d.5 C,
                 // same rationale as search()).
                 if !Self.isDefaultFilters(filters),
                    pool.count < Self.vectorCandidateCap, !chunkToDoc.isEmpty {
                     pool += vectors.scores(chunkIds: Array(chunkToDoc.keys), query: qv,
-                                           k: Self.vectorCandidateCap * 4)
+                                           k: Self.vectorCandidateCap * 4, expectedModel: embModel)
                         .filter { chunkToDoc[$0.chunkId] != nil }
                 }
                 // Per-doc best from the pool — drives the step 2d.5 C floor
@@ -500,7 +519,8 @@ final class SearchService {
     /// Query vector with LRU + budget + usage accounting. Internal (not
     /// private) so AskService shares the exact same cache/ledger — one
     /// query string is embedded once per model across search AND ask.
-    func queryVector(_ query: String, model: String) -> Result<[Float], VecError> {
+    func queryVector(_ query: String, model: String,
+                     provider: ModelProvider? = nil) -> Result<[Float], VecError> {
         let key = query + "\u{0}" + model
         vecCacheLock.lock()
         if let i = queryVecCache.firstIndex(where: { $0.key == key }) {
@@ -514,7 +534,7 @@ final class SearchService {
         if gateway.budgetExceeded() { return .failure(.budget) }
         var out: Result<[Float], VecError>?
         let sem = DispatchSemaphore(value: 0)
-        gateway.provider("embedding").embed(texts: [query]) { r in
+        (provider ?? gateway.provider("embedding")).embed(texts: [query]) { r in
             defer { sem.signal() }
             switch r {
             case .success(let vs):

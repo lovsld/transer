@@ -70,7 +70,7 @@ private final class ReviewUnconfiguredEmbed: ModelProvider {
     }
 }
 
-func runReviewtest() -> Int32 {
+func runReviewtest() throws -> Int32 {
     var fails = 0
     func check(_ name: String, _ cond: Bool) {
         print("\(cond ? "ok  " : "FAIL") \(name)")
@@ -115,7 +115,7 @@ func runReviewtest() -> Int32 {
     addDoc("c", title: "RevEmpty", body: "未分类 杂项 文档 内容")
     addDoc("d", title: "RevNoConf", body: "日语 五十音 学习 计划")
 
-    indexer.sweepInbox()
+    try indexer.sweepInbox()
     let r0 = indexer.run(limit: 100)
     check("pipeline processed all", r0.processed == 4)
 
@@ -205,7 +205,7 @@ func runReviewtest() -> Int32 {
     // MARK: 4. next enrich prompt carries the correction
 
     addDoc("e", title: "RevPrompt", body: "提示 纠正 测试 文档 样本")
-    indexer.sweepInbox()
+    try indexer.sweepInbox()
     let r4 = indexer.run(limit: 10)
     check("4 new doc processed", r4.processed == 1)
     check("4 prompt contains correction hint",
@@ -216,8 +216,8 @@ func runReviewtest() -> Int32 {
 
     let calls5 = chat.chatCalls
     indexer.forceReclassify = true
-    idx.enqueueJob(docId: ids["b"]!, stage: "process", payload: dbPath(ids["b"]!))
-    idx.enqueueJob(docId: ids["c"]!, stage: "process", payload: dbPath(ids["c"]!))
+    try idx.enqueueJob(docId: ids["b"]!, stage: "process", payload: dbPath(ids["b"]!))
+    try idx.enqueueJob(docId: ids["c"]!, stage: "process", payload: dbPath(ids["c"]!))
     let r5 = indexer.run(limit: 10)
     check("5 both reprocessed", r5.processed == 2)
     // B bypassed the cache (forceReclassify) → live enrich; C hit the cache.
@@ -236,7 +236,7 @@ func runReviewtest() -> Int32 {
     addDoc("r1", title: "RevR1", body: "旧 分类 文档 一")
     addDoc("r2", title: "RevR2", body: "旧 分类 文档 二")
     addDoc("r3", title: "RevR3", body: "旧 分类 文档 三")
-    indexer.sweepInbox()
+    try indexer.sweepInbox()
     let r6a = indexer.run(limit: 10)
     check("6 rename docs processed", r6a.processed == 3)
     check("6 rename docs queued (no confidence)",
@@ -279,7 +279,7 @@ func runReviewtest() -> Int32 {
     // member (everything else is user-pinned or confidently classified).
     chat.categories["RevNoConf2"] = "生活/杂项"
     addDoc("f", title: "RevNoConf2", body: "生活 缴费 记录 单据 汇总")
-    indexer.sweepInbox()
+    try indexer.sweepInbox()
     check("8 fresh doc processed", indexer.run(limit: 10).processed == 1)
     check("8 fresh doc queued", queueIds() == [ids["f"]!])
 
@@ -291,7 +291,7 @@ func runReviewtest() -> Int32 {
         for case let f as URL in e where f.pathExtension == "md" {
             guard let data = try? Data(contentsOf: f), let fm = Frontmatter.parse(data),
                   let id = fm.string("id") else { continue }
-            idx.enqueueJob(docId: id, stage: "process", payload: f.path)
+            try idx.enqueueJob(docId: id, stage: "process", payload: f.path)
         }
     }
     let r8 = indexer.run(limit: 100)
