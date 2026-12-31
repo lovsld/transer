@@ -28,6 +28,10 @@ final class EngineClient {
         /// Signalled by the terminationHandler, so stopAndWait can tell a
         /// graceful exit from one that needs a kill.
         let terminated = DispatchSemaphore(value: 0)
+        /// Signalled when stdout has been read to EOF. The terminationHandler
+        /// waits on it before reporting the exit, so the last lines are never
+        /// overtaken by the crash notice.
+        let drained = DispatchSemaphore(value: 0)
 
         init(generation: Int, process: Process) {
             self.generation = generation
@@ -55,6 +59,11 @@ final class EngineClient {
     /// Ignored once per process; `send` then uses the throwing write, which
     /// turns the EPIPE into a catchable error.
     private static let ignoreSIGPIPE: Void = { signal(SIGPIPE, SIG_IGN) }()
+
+    /// 应改 5: how long the terminationHandler waits for stdout to reach EOF
+    /// before reporting the exit anyway. A pipe whose writer died without
+    /// closing it would otherwise hang the callback forever.
+    static let exitDrainTimeout: TimeInterval = 2
 
     /// Called on the reader queue for each complete line the engine writes.
     var onLine: ((String) -> Void)?
@@ -155,6 +164,7 @@ final class EngineClient {
             if chunk.isEmpty {
                 handle.readabilityHandler = nil // EOF — stop the fd source
                 cur.stdoutDrained = true
+                cur.drained.signal()
                 return
             }
             cur.lineBuffer.append(chunk)
@@ -180,6 +190,14 @@ final class EngineClient {
             cur.exited = true
             cur.exitStatus = proc.terminationStatus
             cur.terminated.signal()
+            // 应改 5: the process is gone, but its last lines may still be in
+            // the pipe. Firing the exit callback here used to reach the queue
+            // before the result line did, so a task that had already answered
+            // was marked crashed and re-run. Wait for stdout to read to EOF
+            // first; the timeout is the fallback for a pipe that never closes.
+            if !cur.intentionalStop && !cur.stdoutDrained {
+                _ = cur.drained.wait(timeout: .now() + Self.exitDrainTimeout)
+            }
             self.onExit?(proc.terminationStatus)
             // Step S2: unexpected termination (no matching stop()) → the
             // supervisor decides: backoff restart or a user retry prompt.
@@ -227,8 +245,12 @@ final class EngineClient {
         s.process.terminate()
         if s.terminated.wait(timeout: .now() + timeout) == .timedOut {
             // Process has no kill(); SIGKILL by pid is the only thing that
-            // ends an engine trapping the stop signal.
-            kill(s.process.processIdentifier, SIGKILL)
+            // ends an engine trapping the stop signal. Only while it is
+            // actually alive — a pid that already exited can be reused, and
+            // the kill would land on whatever took it.
+            if s.process.isRunning {
+                kill(s.process.processIdentifier, SIGKILL)
+            }
             _ = s.terminated.wait(timeout: .now() + timeout)
         }
         s.close()
