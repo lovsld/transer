@@ -86,6 +86,14 @@ final class KnowledgeBaseModel {
     /// Review #3: the indexer stopped on a write failure / no-progress round
     /// — the window shows the reason until the next successful pass.
     var indexerError: String?
+    /// Review #7: countsInFlight/lastCountsAt/pendingForceRefresh are only
+    /// ever touched on the main thread (the entry hops through
+    /// dispatchMain); a forced request arriving during an in-flight refresh
+    /// is remembered and re-run when it completes — never dropped.
+    private var pendingForceRefresh = false
+    /// Test seam (review #7): completed refresh assemblies — a forced
+    /// refresh dropped during flight would never increment it twice.
+    var refreshRuns = 0
     /// Written by selectDoc BEFORE the async load; consumed by applyDetail
     /// when the blocks land (queue dispatch orders the write first, so the
     /// test seam's synchronous dispatcher can't race it).
@@ -469,13 +477,35 @@ final class KnowledgeBaseModel {
     /// loadSection goes through dispatchMain so `section`/`listGen` are
     /// only ever written on the main thread (the view writes them there
     /// too — a direct call would race the two writers).
-    func refreshAfterIndexing() {
+    /// Review #5: a pass that moved nothing refreshes NOTHING (a scheduled
+    /// retry wake must not yank the user's browse list back to page 1);
+    /// a browse reload keeps the pages the user already loaded; a search
+    /// state re-runs its query instead.
+    func refreshAfterIndexing(moved: Int) {
+        guard moved > 0 else { return }
         refreshCounts(force: true)
         dispatchMain { [weak self] in
             guard let self else { return }
             self.indexerError = nil
-            self.loadSection(self.section)
+            if self.section == .browse {
+                if !self.query.trimmingCharacters(in: .whitespaces).isEmpty {
+                    self.queryChanged(self.query)
+                } else {
+                    self.reloadBrowsePreservingPages()
+                }
+            } else {
+                self.loadSection(self.section)
+            }
         }
+    }
+
+    /// Review #5: reload the browse list keeping the loaded page count —
+    /// page 0 replaces the list, pages 1… append (loadBrowsePage's own
+    /// semantics), so the user's scroll depth survives an indexing pass.
+    private func reloadBrowsePreservingPages() {
+        let pages = max(1, browseLoaded)
+        loadBrowsePage(0)
+        for p in 1..<pages { loadBrowsePage(p) }
     }
 
     /// The view asks for confirmation first (double confirm, spec §3.5);
@@ -499,49 +529,69 @@ final class KnowledgeBaseModel {
     }
 
     private func reloadReview() {
-        let gen = listGen
-        bgQueue.async { [weak self] in
+        // Review #7: listGen is main-thread state — capture it there, then
+        // hop to bgQueue for the work and back for the assignment.
+        dispatchMain { [weak self] in
             guard let self else { return }
-            let items = self.review.reviewQueue()
-            dispatchMain {
-                guard gen == self.listGen else { return }
-                self.reviewItems = items
+            let gen = self.listGen
+            self.bgQueue.async { [weak self] in
+                guard let self else { return }
+                let items = self.review.reviewQueue()
+                self.dispatchMain {
+                    guard gen == self.listGen else { return }
+                    self.reviewItems = items
+                }
             }
         }
     }
 
     private func reloadDuplicates() {
-        let gen = listGen
-        bgQueue.async { [weak self] in
+        // Review #7: listGen is main-thread state — capture it there, then
+        // hop to bgQueue for the work and back for the assignment.
+        dispatchMain { [weak self] in
             guard let self else { return }
-            let pairs = self.cleanup.suggestDuplicates(limit: 50)
-            dispatchMain {
-                guard gen == self.listGen else { return }
-                self.dupPairs = pairs
+            let gen = self.listGen
+            self.bgQueue.async { [weak self] in
+                guard let self else { return }
+                let pairs = self.cleanup.suggestDuplicates(limit: 50)
+                self.dispatchMain {
+                    guard gen == self.listGen else { return }
+                    self.dupPairs = pairs
+                }
             }
         }
     }
 
     private func reloadFailed() {
-        let gen = listGen
-        bgQueue.async { [weak self] in
+        // Review #7: listGen is main-thread state — capture it there, then
+        // hop to bgQueue for the work and back for the assignment.
+        dispatchMain { [weak self] in
             guard let self else { return }
-            let jobs = self.index.failedJobs()
-            dispatchMain {
-                guard gen == self.listGen else { return }
-                self.failedJobs = jobs
+            let gen = self.listGen
+            self.bgQueue.async { [weak self] in
+                guard let self else { return }
+                let jobs = self.index.failedJobs()
+                self.dispatchMain {
+                    guard gen == self.listGen else { return }
+                    self.failedJobs = jobs
+                }
             }
         }
     }
 
     private func reloadTrash() {
-        let gen = listGen
-        bgQueue.async { [weak self] in
+        // Review #7: listGen is main-thread state — capture it there, then
+        // hop to bgQueue for the work and back for the assignment.
+        dispatchMain { [weak self] in
             guard let self else { return }
-            let items = self.trash.trashList()
-            dispatchMain {
-                guard gen == self.listGen else { return }
-                self.trashItems = items
+            let gen = self.listGen
+            self.bgQueue.async { [weak self] in
+                guard let self else { return }
+                let items = self.trash.trashList()
+                self.dispatchMain {
+                    guard gen == self.listGen else { return }
+                    self.trashItems = items
+                }
             }
         }
     }
@@ -602,25 +652,36 @@ final class KnowledgeBaseModel {
     /// queue; the heavy blocked-sgemm build happens once (first open /
     /// invalidation), also off the main thread.
     func refreshCounts(force: Bool = false) {
-        guard !countsInFlight else { return }
-        guard force || Date().timeIntervalSince(lastCountsAt) > 60 else { return }
-        countsInFlight = true
-        bgQueue.async { [weak self] in
+        dispatchMain { [weak self] in
             guard let self else { return }
-            var c = SidebarCounts()
-            c.review = self.review.reviewQueue().count
-            c.duplicates = self.cleanup.suggestDuplicates(limit: 50).count
-            c.failedJobs = self.index.failedJobCount()
-            c.trash = self.trash.trashList().count
-            c.docs = self.index.documentCount()
-            let s = self.storage.stats()
-            c.libraryMB = Double(s.libraryBytes) / 1_048_576
-            c.indexMB = Double(s.indexBytes) / 1_048_576
-            c.cacheMB = Double(s.cacheBytes) / 1_048_576
-            dispatchMain {
-                self.counts = c
-                self.countsInFlight = false
-                self.lastCountsAt = Date()
+            if self.countsInFlight {
+                if force { self.pendingForceRefresh = true }
+                return
+            }
+            guard force || Date().timeIntervalSince(self.lastCountsAt) > 60 else { return }
+            self.countsInFlight = true
+            self.bgQueue.async { [weak self] in
+                guard let self else { return }
+                var c = SidebarCounts()
+                c.review = self.review.reviewQueue().count
+                c.duplicates = self.cleanup.suggestDuplicates(limit: 50).count
+                c.failedJobs = self.index.failedJobCount()
+                c.trash = self.trash.trashList().count
+                c.docs = self.index.documentCount()
+                let s = self.storage.stats()
+                c.libraryMB = Double(s.libraryBytes) / 1_048_576
+                c.indexMB = Double(s.indexBytes) / 1_048_576
+                c.cacheMB = Double(s.cacheBytes) / 1_048_576
+                self.dispatchMain {
+                    self.counts = c
+                    self.countsInFlight = false
+                    self.lastCountsAt = Date()
+                    self.refreshRuns += 1
+                    if self.pendingForceRefresh {
+                        self.pendingForceRefresh = false
+                        self.refreshCounts(force: true)
+                    }
+                }
             }
         }
     }

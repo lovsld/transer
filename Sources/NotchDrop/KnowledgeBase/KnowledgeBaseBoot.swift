@@ -37,6 +37,22 @@ func makeIndexFailureModel(_ reason: String) -> KnowledgeBaseModel {
     return model
 }
 
+/// S1 review#6: the indexing↔KB wiring in one testable place — onPass
+/// refreshes the window after a pass that moved something, onError shows
+/// the stopped-loop reason, onReindex routes retry/restore through the
+/// scheduler. main.swift calls this BEFORE the scheduler's first trigger
+/// (controller.run() → wireLibrary → trigger), so no pass can complete
+/// before the window is listening.
+func wireIndexingToKB(services: AppServices, model: KnowledgeBaseModel) {
+    services.scheduler?.onPass = { [weak model] r in
+        model?.refreshAfterIndexing(moved: r.processed + r.skipped + r.failed + r.canceled)
+    }
+    services.scheduler?.onError = { [weak model] msg in
+        model?.dispatchMain { model?.indexerError = msg }
+    }
+    model.onReindex = { [weak services] in services?.scheduler?.trigger() }
+}
+
 /// Calibration context for the settings entry: the gateway, the index, and
 /// the resident matrix for the CURRENT embedding model — the same trio
 /// `NotchDrop calibrate` uses, now straight from the shared assembly.

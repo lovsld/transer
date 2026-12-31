@@ -95,10 +95,13 @@ final class ServicesTests: XCTestCase {
     // MARK: C. AppServices production assembly
 
     /// The acceptance flow, through the PRODUCTION assembly (AppServices —
-    /// no second wiring in the test): empty library → index a document →
-    /// vector search hits WITHOUT a restart (same matrix instance) → delete
-    /// → not found + no residue in the vectors table (direct chunk-id
-    /// query) and in the matrix → restore → re-index → searchable again.
+    /// no second wiring in the test) and driven ONLY through the scheduler
+    /// and the KnowledgeBaseModel actions (review #6): empty library →
+    /// trigger → onPass refreshes the window → vector search hits WITHOUT a
+    /// restart (same matrix instance) → delete → not found + no residue in
+    /// the vectors table (direct chunk-id query) and in the matrix →
+    /// restoreTrashed (model action → onReindex → scheduler) → auto
+    /// re-index → searchable again.
     func testAppServicesAssemblyFlow() throws {
         var s = AppSettings()
         s.library_dir = root.path
@@ -106,14 +109,17 @@ final class ServicesTests: XCTestCase {
         let services = try AppServices(settings: s)
         services.gateway.setProvider(StubEmbed())
         XCTAssertNotNil(services.indexer)
+        let model = makeKnowledgeBaseModel(services: services)
+        model.dispatchMain = { $0() }   // test seam: synchronous main
+        wireIndexingToKB(services: services, model: model)
+        let sched = try XCTUnwrap(services.scheduler)
 
         let url = try services.lib.writeNew(id: "d1", title: "苹果栽培",
                                             sourceType: "file", source: "/src/d1",
                                             body: Data("苹果 水果 清单".utf8))
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
-        services.indexer!.sweepInbox()   // writeNew doesn't enqueue; the drop path sweeps
-        let r = services.indexer!.run()
-        XCTAssertEqual(r.processed, 1)
+        sched.trigger()
+        waitUntil({ model.counts.docs == 1 }, "the scheduler's pass indexed the doc (onPass refresh)")
 
         // Vector-only hit: "zzq" has no FTS tokens, so the hit can only
         // come from the resident matrix — proving new documents enter
@@ -139,13 +145,93 @@ final class ServicesTests: XCTestCase {
         XCTAssertFalse(services.vectors.contains(chunkId: chunkIds[0]))
         XCTAssertEqual(services.vectors.stats().loaded, 0)
 
-        XCTAssertTrue(services.trash.restore(docId: "d1"))
-        let r2 = services.indexer!.run()   // restore re-enqueued; the scheduler auto-triggers this in S1d
-        XCTAssertEqual(r2.processed, 1)
+        // Restore through the MODEL action → onReindex → scheduler → the
+        // re-enqueued job runs automatically (no manual run() anywhere).
+        model.restoreTrashed("d1")
+        // Wait on the MATRIX (the pass's own write), not the sidebar count —
+        // restoreTrashed's refreshCounts runs concurrently with the
+        // scheduler's pass and could land first.
+        waitUntil({ services.vectors.stats().loaded == 1 },
+                  "restore re-indexed automatically via the scheduler")
         hits = services.search.search(query: "zzq", limit: 50, offset: 0).hits
         XCTAssertTrue(hits.contains { $0.docId == "d1" }, "restored doc not vector-searchable")
         hits = services.search.search(query: "苹果", limit: 50, offset: 0).hits
         XCTAssertTrue(hits.contains { $0.docId == "d1" })
+    }
+
+    /// Review #7: a forced refresh arriving while another is in flight is
+    /// remembered and re-run after it completes — never dropped.
+    func testForcedRefreshDuringInFlightReruns() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        let services = try AppServices(settings: s)
+        let model = makeKnowledgeBaseModel(services: services)
+        model.dispatchMain = { $0() }
+        // Seed enough docs that the first assembly is still in flight when
+        // the second forced request lands.
+        let now = Int(Date().timeIntervalSince1970)
+        try services.index.db.transaction { db in
+            for i in 0..<3000 {
+                try db.stmt("""
+                    INSERT INTO documents(id,path,title,source_type,source,created,content_hash,
+                        language,category,status,generated,kind,enriched_by,embedding_model,indexed_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """)
+                    .bind(1, "f\(i)").bind(2, "/tmp/f\(i).md").bind(3, "F\(i)")
+                    .bind(4, "file").bind(5, "/s").bind(6, now).bind(7, "h\(i)")
+                    .bind(8, "zh").bind(9, "misc").bind(10, "indexed").bind(11, 0)
+                    .bind(12, "original").bind(13, "").bind(14, "").bind(15, now).run()
+            }
+        }
+        model.refreshCounts(force: true)     // in flight on bgQueue
+        model.refreshCounts(force: true)     // must be remembered, not dropped
+        waitUntil({ model.refreshRuns >= 2 }, "the forced refresh during flight re-ran")
+        waitUntil({ model.counts.docs == 3000 }, "counts reflect the seeded library")
+    }
+
+    /// Review #5: a no-op pass refreshes nothing; a moving pass keeps the
+    /// user's loaded browse pages and re-runs a search state's query.
+    func testRefreshAfterIndexingKeepsBrowsePages() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        let services = try AppServices(settings: s)
+        let model = makeKnowledgeBaseModel(services: services)
+        model.dispatchMain = { $0() }
+        let now = Int(Date().timeIntervalSince1970)
+        try services.index.db.transaction { db in
+            for i in 0..<120 {
+                try db.stmt("""
+                    INSERT INTO documents(id,path,title,source_type,source,created,content_hash,
+                        language,category,status,generated,kind,enriched_by,embedding_model,indexed_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """)
+                    .bind(1, "b\(i)").bind(2, "/tmp/b\(i).md").bind(3, "B\(i)")
+                    .bind(4, "file").bind(5, "/s").bind(6, now).bind(7, "h\(i)")
+                    .bind(8, "zh").bind(9, "misc").bind(10, "indexed").bind(11, 0)
+                    .bind(12, "original").bind(13, "").bind(14, "").bind(15, now).run()
+            }
+        }
+        model.loadSection(.browse)
+        waitUntil({ model.browseDocs.count == 50 }, "page 0 loaded")
+        model.loadBrowsePage(1)
+        waitUntil({ model.browseDocs.count == 100 }, "page 1 loaded")
+
+        // No-op pass: nothing refreshes — the list keeps its pages.
+        model.refreshAfterIndexing(moved: 0)
+        XCTAssertEqual(model.browseDocs.count, 100)
+        XCTAssertEqual(model.browseLoaded, 2)
+
+        // Moving pass: reloads but KEEPS the loaded page count.
+        model.refreshAfterIndexing(moved: 1)
+        waitUntil({ model.browseDocs.count == 100 && model.browseLoaded == 2 },
+                  "browse pages preserved across the refresh")
+
+        // Search state: the query re-runs instead of resetting to browse.
+        model.queryChanged("苹果")
+        waitUntil({ model.searching == false }, "search settled")
+        model.refreshAfterIndexing(moved: 1)
+        waitUntil({ model.searching == false && model.query == "苹果" },
+                  "query re-ran after the indexing pass")
     }
 
     /// Task 10: the user's saved settings reach every service (the old
@@ -701,6 +787,13 @@ final class ServicesTests: XCTestCase {
     }
 
     // MARK: fixtures
+
+    private func waitUntil(_ cond: () -> Bool, _ message: String,
+                           timeout: TimeInterval = 10) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !cond() && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        XCTAssertTrue(cond(), message)
+    }
 
     /// Deterministic 8-dim embedding stub (offline; distinct texts →
     /// distinct vectors, unrelated pairs ≈ orthogonal).

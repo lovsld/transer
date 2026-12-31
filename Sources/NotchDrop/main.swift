@@ -1755,9 +1755,6 @@ do {
     indexFailureReason = error.localizedDescription
     debugLog("AppServices: index open failed — \(error.localizedDescription)")
 }
-let controller = NotchController()
-controller.run()
-
 // Step 2e: knowledge-base window + menu-bar entry ("打开知识库…"). The app
 // is LSUIElement, so the entry is an NSStatusItem. Automation hooks
 // (NOTCH_OPEN_KB / NOTCH_KB_QUERY / NOTCH_KB_SELECT / NOTCH_KB_SCROLL /
@@ -1766,13 +1763,14 @@ controller.run()
 // fix 4; the hook code itself is inside #if DEBUG in KnowledgeBaseWindow).
 let kbModel = AppServices.shared.map { makeKnowledgeBaseModel(services: $0) }
     ?? makeIndexFailureModel(indexFailureReason ?? "unknown error")
-// S1: indexing passes refresh the KB window; retry/restore route through
-// the ONE scheduler entry.
-AppServices.shared?.scheduler?.onPass = { _ in kbModel.refreshAfterIndexing() }
-AppServices.shared?.scheduler?.onError = { msg in
-    kbModel.dispatchMain { kbModel.indexerError = msg }
+// S1 review#6: the indexing↔KB wiring happens BEFORE the scheduler's first
+// trigger (controller.run() → wireLibrary → trigger) — no pass can complete
+// before the window is listening.
+if let services = AppServices.shared {
+    wireIndexingToKB(services: services, model: kbModel)
 }
-kbModel.onReindex = { AppServices.shared?.scheduler?.trigger() }
+let controller = NotchController()
+controller.run()
 let kbWindow = KnowledgeBaseWindowController(model: kbModel)
 KnowledgeBaseWindowController.shared = kbWindow
 KnowledgeBaseMenu.install { kbWindow.show() }
