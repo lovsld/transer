@@ -43,8 +43,12 @@ final class NoteService {
         do {
             try fm.serialize().write(to: URL(fileURLWithPath: path), options: [.atomic])
             // S1 review#2 小问题: surface a jobs-table write failure instead of
-            // swallowing it — the edit reports failure and the next sweepAll
-            // re-enqueues the document.
+            // swallowing it — the edit reports failure. S1 review#3 应改 3:
+            // the body is already rewritten when this throws, so the document
+            // keeps its NEW content_hash with no queued job. Nothing
+            // re-enqueues it automatically: the app never calls sweepAll, and
+            // a scheduled pass only runs the jobs table. The edit is lost
+            // until the user edits again or a sweepAll happens to run.
             try index.enqueueJob(docId: docId, stage: "process", payload: path)
             return true
         } catch {

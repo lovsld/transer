@@ -315,18 +315,26 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
     /// stale failed rows would otherwise process the same doc twice.
     @discardableResult
     func retryFailedJob(_ id: Int) -> Bool {
-        var busy = false
-        _ = try? db.stmt("""
-            SELECT EXISTS(SELECT 1 FROM jobs
-                          WHERE doc_id=(SELECT doc_id FROM jobs WHERE id=?)
-                            AND state IN ('pending','running') AND id<>?)
-            """).bind(1, id).bind(2, id).each { busy = $0.int(0) != 0 }
-        guard !busy else { return false }
-        let n = (try? db.stmt("""
-        UPDATE jobs SET state='pending', attempts=0, next_at=?, last_error=''
-        WHERE id=? AND state='failed'
-        """).bind(1, nowEpoch()).bind(2, id).run()) ?? 0
-        return n > 0
+        // S1 review#3 小问题: the busy-check and the UPDATE are ONE critical
+        // section. As two separate statements another thread could insert a
+        // pending/running job for the same document in between, and the
+        // retry would then process that document twice.
+        var ok = false
+        db.critical {
+            var busy = false
+            _ = try? db.stmt("""
+                SELECT EXISTS(SELECT 1 FROM jobs
+                              WHERE doc_id=(SELECT doc_id FROM jobs WHERE id=?)
+                                AND state IN ('pending','running') AND id<>?)
+                """).bind(1, id).bind(2, id).each { busy = $0.int(0) != 0 }
+            guard !busy else { return }
+            let n = (try? db.stmt("""
+            UPDATE jobs SET state='pending', attempts=0, next_at=?, last_error=''
+            WHERE id=? AND state='failed'
+            """).bind(1, nowEpoch()).bind(2, id).run()) ?? 0
+            ok = n > 0
+        }
+        return ok
     }
 
     // MARK: chunks + FTS

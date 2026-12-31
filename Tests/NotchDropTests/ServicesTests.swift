@@ -260,15 +260,43 @@ final class ServicesTests: XCTestCase {
                     && model.results.count == 50 && model.loadedPages == 1 },
                   "search refresh kept the results (应改 7)")
 
-        // A failures-only pass (processed == 0, failed > 0): the list content
-        // is NOT reloaded — only the counts / 失败 section refresh.
+        // The failures-only round (processed == 0, failed > 0) used to be
+        // asserted here, but before and after the refresh the list was the
+        // same 50 rows — the assertion held whether or not the reload ran,
+        // and nothing waited for the async result. It moved to
+        // testFailedPassDoesNotReloadBrowse, which changes the database
+        // underneath and then looks at the list.
+    }
+
+    /// S1 review#3 应改 6: a failures-only pass must not reload the browse
+    /// list. Delete the document BEHIND the model's back, run a failures-only
+    /// round, and check the list still shows it; then run a processed round
+    /// and check the list really does drop it — so the assertion cannot pass
+    /// by comparing two identical lists.
+    func testFailedPassDoesNotReloadBrowse() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        let services = try AppServices(settings: s)
+        services.gateway.setProvider(StubEmbed())
+        let model = makeKnowledgeBaseModel(services: services)
+        model.dispatchMain = { $0() }
+        try services.lib.writeNew(id: "d1", title: "t", sourceType: "file",
+                                  source: "/src/d1", body: Data("内容".utf8))
+        try services.indexer!.sweepInbox()
+        _ = services.indexer!.run()
         model.loadSection(.browse)
-        waitUntil({ model.browseDocs.count == 50 }, "browse reloaded for the fail-only check")
-        let beforeFail = model.browseDocs.count
+        waitUntil({ model.browseDocs.count == 1 }, "browse loaded")
+        // change the database underneath the model
+        try services.index.deleteDocument(id: "d1")
         var failed = IndexerService.Result(); failed.failed = 1
         model.refreshAfterIndexing(failed)
-        XCTAssertEqual(model.browseDocs.count, beforeFail,
+        Thread.sleep(forTimeInterval: 0.3)
+        XCTAssertEqual(model.browseDocs.count, 1,
                        "a failures-only pass must not reload the browse list")
+        // and a processed round DOES reload it
+        var moved = IndexerService.Result(); moved.processed = 1
+        model.refreshAfterIndexing(moved)
+        waitUntil({ model.browseDocs.isEmpty }, "a processed pass reloads the browse list")
     }
 
     /// S1 review#2 应改 7: a search refresh KEEPS the loaded result pages.
@@ -702,21 +730,41 @@ final class ServicesTests: XCTestCase {
             if cap == "embedding" { let p = StubEmbed(); p.model = settings.model; return p }
             return OpenAICompatibleProvider(capability: cap, settings: settings)
         }
+        // S1 review#3 必改 1: AppServices.init already cached the REAL
+        // provider (base_url http://a.test) before the factory was set, so
+        // the first pass could dial out for real. Drop the cached provider.
+        services.gateway.updateSettings(services.settings)
         try services.lib.writeNew(id: "d1", title: "苹果", sourceType: "file",
                                   source: "/src/d1", body: Data("苹果 水果".utf8))
+        // S1 review#3 必改 1: index ONE document SYNCHRONOUSLY before the
+        // storm. The old test let the 200 searches race the first pass, so
+        // they could all finish while the library held no vectors — the
+        // matrix was empty, search ran full-text only, and "the vector side
+        // of search actually ran" failed about 1 run in 10.
+        try services.indexer!.sweepInbox()
+        XCTAssertEqual(services.indexer!.run().processed, 1)
+        XCTAssertGreaterThan(services.vectors.stats().loaded, 0,
+                             "precondition: the document is in the matrix")
         let sched = try XCTUnwrap(services.scheduler)
         sched.trigger()
         let queries = BumpCounter()
+        let firstHybrid = DispatchSemaphore(value: 0)
         let g = DispatchGroup()
         g.enter()
         DispatchQueue.global().async {
             for _ in 0..<200 {
                 if services.search.search(query: "苹果", limit: 10, offset: 0).mode == "hybrid" {
                     queries.bump()
+                    firstHybrid.signal()
                 }
             }
             g.leave()
         }
+        // S1 review#3 必改 1: let the first hybrid search land before the
+        // model switches start — the first switch resets the matrix to the
+        // empty m2, and a search that never saw the populated m1 matrix
+        // reports no vector side at all.
+        _ = firstHybrid.wait(timeout: .now() + 10)
         g.enter()
         DispatchQueue.global().async {
             for i in 0..<30 {
@@ -742,6 +790,11 @@ final class ServicesTests: XCTestCase {
         var dbIds = Set<Int>()
         _ = try? services.index.db.stmt("SELECT chunk_id FROM vectors WHERE model=?")
             .bind(1, curModel).each { dbIds.insert($0.int(0)) }
+        // S1 review#3 必改 1: the comparison must not be two empty sets — when
+        // the document ended up under the other model both sides were 0 and
+        // the assertion held vacuously (1 run in 30).
+        XCTAssertGreaterThan(dbIds.count, 0,
+                             "the matrix/DB comparison must compare real rows")
         XCTAssertEqual(services.vectors.stats().loaded, dbIds.count,
                        "matrix loaded == DB vectors for the current model")
         for id in dbIds { XCTAssertTrue(services.vectors.contains(chunkId: id)) }
@@ -997,14 +1050,18 @@ final class ServicesTests: XCTestCase {
     /// wireLibrary returned, so every write threw and the result was lost) and
     /// honours output_mode: library mode writes into the inbox, file mode into
     /// the legacy Output folder.
-    func testOfflineResultWriterLibraryModeGoesToInbox() throws {
-        let lib = LibraryStore(root: root)
-        try lib.ensureDirs()
-        let writer = NotchController.offlineResultWriter(lib: lib, outputMode: "library")
+    ///
+    /// S1 review#3 应改 6: NOBODY but the closure owns the store. The old
+    /// version kept `lib` in a local for the whole test, so a `[weak lib]`
+    /// capture never failed and the test stayed green against the defect.
+    func testOfflineWriterOwnsItsStore() throws {
+        try LibraryStore(root: root).ensureDirs()
+        let writer = NotchController.offlineResultWriter(lib: LibraryStore(root: root),
+                                                         outputMode: "library")
         let path = try writer("/src/note.md", "内容")
         XCTAssertTrue(FileManager.default.fileExists(atPath: path))
         let inbox = try FileManager.default.contentsOfDirectory(
-            at: lib.inbox, includingPropertiesForKeys: nil)
+            at: LibraryStore(root: root).inbox, includingPropertiesForKeys: nil)
         XCTAssertEqual(inbox.count, 1, "the converted file landed in the inbox")
     }
 
@@ -1028,7 +1085,12 @@ final class ServicesTests: XCTestCase {
     /// moved > 0, which a failed retryOrFail/completeJob/markFailed always is);
     /// the next clean round clears it. Driven through the real wireIndexingToKB
     /// wiring and the scheduler, not a hand-rolled callback.
-    func testWriteFailureBannerSurvivesPass() throws {
+    ///
+    /// S1 review#3 应改 6: the production callbacks are WRAPPED, not replaced.
+    /// The old version assigned its own onPass/onError after wireIndexingToKB,
+    /// so it tested the test's wiring and stayed green with the production
+    /// wiring broken.
+    func testBannerThroughProductionWiring() throws {
         var s = AppSettings()
         s.library_dir = root.path
         let services = try AppServices(settings: s)
@@ -1044,10 +1106,11 @@ final class ServicesTests: XCTestCase {
             CREATE TRIGGER fail_next_at BEFORE UPDATE OF next_at ON jobs
             BEGIN SELECT RAISE(ABORT, 'injected write failure'); END
             """)
+        let wiredPass = try XCTUnwrap(sched.onPass)
+        let wiredError = try XCTUnwrap(sched.onError)
         let done = DispatchSemaphore(value: 0)
-        sched.onPass = { [weak model] r in model?.refreshAfterIndexing(r); done.signal() }
-        sched.onError = { [weak model] m in
-            model?.dispatchMain { model?.indexerError = m }; done.signal() }
+        sched.onPass = { r in wiredPass(r); done.signal() }
+        sched.onError = { m in wiredError(m); done.signal() }
         sched.trigger()
         _ = done.wait(timeout: .now() + 10)   // onError
         _ = done.wait(timeout: .now() + 10)   // onPass (writeError round)
@@ -1056,7 +1119,7 @@ final class ServicesTests: XCTestCase {
         try services.index.db.exec("DROP TRIGGER fail_next_at")
         services.gateway.setProvider(StubEmbed())
         let done2 = DispatchSemaphore(value: 0)
-        sched.onPass = { [weak model] r in model?.refreshAfterIndexing(r); done2.signal() }
+        sched.onPass = { r in wiredPass(r); done2.signal() }
         sched.trigger()
         _ = done2.wait(timeout: .now() + 10)
         XCTAssertNil(model.indexerError, "a round without a write error clears the banner")

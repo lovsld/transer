@@ -142,12 +142,17 @@ final class TrashService {
             try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
             try FileManager.default.moveItem(at: url, to: dest)
         } catch { return false }
-        // S1 review#2 小问题: a jobs-table write failure here must not be
-        // swallowed — log it and report the restore as failed (the doc stays
-        // in library/ and the next sweepAll re-enqueues it).
+        // S1 review#3 应改 3: a jobs-table write failure must not leave the
+        // document outside BOTH the trash and the index. The old comment
+        // claimed "the next sweepAll re-enqueues it" — that never happens:
+        // nothing calls sweepAll, and sweepAll only picks up files whose
+        // body hash changed. So move the file back to its trash location
+        // (the frontmatter carries trashed_from/trashed_at with it) and let
+        // the user retry from the trash list.
         do { try index.enqueueJob(docId: docId, stage: "process", payload: dest.path) }
         catch {
             debugLog("TrashService: restore enqueue failed for \(docId): \(error)")
+            if dest != url { try? FileManager.default.moveItem(at: dest, to: url) }
             return false
         }
         return true

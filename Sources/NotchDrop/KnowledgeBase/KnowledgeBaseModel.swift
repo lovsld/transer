@@ -309,9 +309,16 @@ final class KnowledgeBaseModel {
             }
             // Step 2e fix 2: the selection may have moved on while this read
             // was in flight — a stale read must never overwrite the newer
-            // document's detail.
-            guard self.selectedDocId == id else { return }
-            self.applyDetail(id: id, path: path, title: title, body: body)
+            // document's detail. S1 review#3 应改 5: the check AND the write
+            // both happen on the main thread. applyDetail writes
+            // detailTitle/detailPath/detailTruncated/detailFullBody/
+            // detailBlocks/detailScrollRange, which the view reads on main;
+            // running it here wrote them from bgQueue (the s1.md claim that
+            // the TSan warnings were test artifacts did not hold for these).
+            self.dispatchMain {
+                guard self.selectedDocId == id else { return }
+                self.applyDetail(id: id, path: path, title: title, body: body)
+            }
         }
     }
 
@@ -464,9 +471,17 @@ final class KnowledgeBaseModel {
     func restoreTrashed(_ docId: String) {
         bgQueue.async { [weak self] in
             guard let self else { return }
-            _ = self.trash.restore(docId: docId)
+            let title = self.trash.trashList().first { $0.docId == docId }?.title ?? docId
+            let ok = self.trash.restore(docId: docId)
             self.reloadTrash()
             self.refreshCounts(force: true)
+            // S1 review#3 应改 3: a restore whose jobs-table write failed
+            // leaves the document in the trash — surface it instead of
+            // discarding the false.
+            if !ok {
+                let msg = Strings.trashRestoreFailed(title)
+                self.dispatchMain { self.indexerError = msg }
+            }
             self.onReindex?()
         }
     }
@@ -523,7 +538,7 @@ final class KnowledgeBaseModel {
     /// S1 review#2 应改 7: re-run the current search query but KEEP the
     /// loaded page count — page 0 replaces, pages 1… append, so an indexing
     /// pass never collapses "加载更多" results back to the first page.
-    private func reloadSearchPreservingPages() {
+    private func reloadSearchPreservingPages(retry: Int = 0) {
         let pages = max(1, loadedPages)
         let q = query
         let gen = generation
@@ -538,6 +553,16 @@ final class KnowledgeBaseModel {
             }
             self.dispatchMain {
                 guard gen == self.generation else { return }
+                // S1 review#3 小问题: a "加载更多" that landed while this
+                // reload was in flight raised loadedPages — writing the stale
+                // `pages` back would collapse the list to the old depth.
+                // Re-fetch against the new count instead (bounded, so a
+                // continuously growing list cannot livelock; the last
+                // attempt lands whatever happened).
+                guard self.loadedPages == pages || retry >= 3 else {
+                    self.reloadSearchPreservingPages(retry: retry + 1)
+                    return
+                }
                 self.searching = false
                 self.results = all
                 self.total = first.total

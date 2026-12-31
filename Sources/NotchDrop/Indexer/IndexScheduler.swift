@@ -20,8 +20,14 @@ final class IndexScheduler {
     var now: () -> Int = { Int(Date().timeIntervalSince1970) }
     /// Injectable: schedule a wake at `epoch`, calling `fire` when due.
     var wakeScheduler: (_ epoch: Int, _ fire: @escaping () -> Void) -> Void = { epoch, fire in
-        let delay = max(0, Double(epoch - Int(Date().timeIntervalSince1970)))
-        DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: fire)
+        // S1 review#3 应改 4: a WALL deadline, not a monotonic one. The old
+        // `.now() + delay` timer does not advance while the machine sleeps,
+        // so a wake still in the future when sleep started lost the slept
+        // time: budget exhausted at 18:00 → wake at 00:00, sleep 19:00–23:00,
+        // and the 00:00 wake fired at 04:00 instead.
+        DispatchQueue.global().asyncAfter(
+            wallDeadline: DispatchWallTime(timespec: timespec(tv_sec: time_t(epoch), tv_nsec: 0)),
+            execute: fire)
     }
     /// Injectable: the next day boundary — where a budget-paused scheduler
     /// wakes instead of spinning (usageToday resets per calendar day).

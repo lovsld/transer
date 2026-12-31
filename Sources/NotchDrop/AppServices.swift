@@ -20,6 +20,12 @@ final class AppServices {
     /// instances and never touch this.
     static var shared: AppServices?
 
+    /// S1 review#3 小问题: set by the wiring (wireIndexingToKB) so a matrix
+    /// reload whose DB read failed is surfaced to the user instead of only
+    /// landing in the debug log — the matrix stays empty and nothing retries
+    /// it until the next model switch or restart.
+    var onIndexError: ((String) -> Void)?
+
     private(set) var settings: AppSettings
     let lib: LibraryStore
     let index: IndexStore
@@ -55,6 +61,7 @@ final class AppServices {
     /// and loadAll was overwritten by the stale snapshot (gone until restart,
     /// or a deleted doc reappearing). Lock order stays database → matrix.
     func reloadMatrix(model: String) {
+        var loadError: Error?
         index.db.critical {
             vectors.reset(model: model)
             guard !model.isEmpty else { return }
@@ -66,10 +73,15 @@ final class AppServices {
                         loaded.append((row.int(0), EmbeddingCache.decode(blob, dim: blob.count / 4)))
                     }
             } catch {
+                loadError = error
                 debugLog("AppServices: matrix reload failed for \(model): \(error)")
             }
             if !loaded.isEmpty { vectors.loadAll(vectors: loaded) }
         }
+        // S1 review#3 小问题: report the failure OUTSIDE db.critical (the
+        // handler may touch the database) — otherwise the matrix sits empty
+        // with nothing but a debug log to show for it.
+        if let loadError { onIndexError?(Strings.matrixReloadFailed(loadError.localizedDescription)) }
     }
 
     /// The one directory resolution: NOTCH_LIBRARY_DIR env → settings
@@ -168,6 +180,14 @@ final class AppServices {
     /// once at launch — documented in the handoff).
     func applySettings(_ s: AppSettings) {
         settings = s
+        // S1 review#3 必改 2: capture the model the gateway had BEFORE the
+        // update. Comparing only against vectors.currentModel misses the
+        // clear-and-re-enter path: the user clears the embedding config
+        // (matrix emptied, currentModel ""), an in-flight document's
+        // adoptModelIfEmpty("m1") re-adopts the empty matrix, and filling
+        // m1 back in then looks like "no change" — the matrix keeps only
+        // that one document while the DB holds all of them.
+        let oldModel = gateway.provider("embedding").model
         gateway.updateSettings(s)
         trash.retentionDays = s.trash_retention_days
         cleanup.duplicateThreshold = s.duplicate_similarity_threshold
@@ -182,7 +202,7 @@ final class AppServices {
         // reads vectors.currentModel UNDER the matrix lock (was a bare
         // `vectors.model`, racing reset()).
         let newModel = gateway.provider("embedding").model
-        if newModel != vectors.currentModel {
+        if newModel != oldModel || newModel != vectors.currentModel {
             reloadMatrix(model: newModel)
         }
         // Review #2: a settings change is an explicit event — it resurrects

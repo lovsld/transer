@@ -53,6 +53,11 @@ func wireIndexingToKB(services: AppServices, model: KnowledgeBaseModel) {
     services.scheduler?.onError = { [weak model] msg in
         model?.dispatchMain { model?.indexerError = msg }
     }
+    // S1 review#3 小问题: a matrix reload whose DB read failed used to land
+    // only in the debug log — the matrix sat empty with nothing on screen.
+    services.onIndexError = { [weak model] msg in
+        model?.dispatchMain { model?.indexerError = msg }
+    }
     model.onReindex = { [weak services] in services?.scheduler?.trigger() }
 }
 
