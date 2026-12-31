@@ -451,6 +451,54 @@ final class ServicesTests: XCTestCase {
         XCTAssertEqual(passes, 3)
     }
 
+    /// Review #3: a jobs-table write failure stops the pass loop — one
+    /// delayed wake, the reason surfaced, and the model called at most once
+    /// per trigger (no spin, no storm).
+    func testSchedulerStopsOnWriteFailure() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        let services = try AppServices(settings: s)
+        let embed = FailingEmbed()
+        services.gateway.setProvider(embed)
+        let sched = try XCTUnwrap(services.scheduler)
+        var clock = 1000
+        sched.now = { clock }
+        services.index.nowEpoch = { clock }
+        var wakes: [(epoch: Int, fire: () -> Void)] = []
+        sched.wakeScheduler = { epoch, fire in wakes.append((epoch, fire)) }
+        let done = DispatchSemaphore(value: 0)
+        var errors: [String] = []
+        sched.onPass = { _ in done.signal() }
+        sched.onError = { errors.append($0); done.signal() }
+        try services.lib.writeNew(id: "d1", title: "t", sourceType: "file",
+                                  source: "/src/d1", body: Data("内容".utf8))
+        // Inject: any UPDATE of jobs.next_at aborts (retryOrFail's write).
+        try services.index.db.exec("""
+            CREATE TRIGGER fail_next_at BEFORE UPDATE OF next_at ON jobs
+            BEGIN SELECT RAISE(ABORT, 'injected write failure'); END
+            """)
+        sched.trigger()
+        _ = done.wait(timeout: .now() + 10)
+        XCTAssertEqual(errors.count, 1)
+        XCTAssertTrue(errors[0].contains("injected"))
+        XCTAssertEqual(wakes.last?.epoch, clock + 30, "delayed retry wake")
+        XCTAssertEqual(embed.calls, 1, "the job ran once — no retry storm")
+        var st = ""
+        _ = try services.index.db.stmt("SELECT state FROM jobs WHERE doc_id='d1'")
+            .each { st = $0.string(0) ?? "" }
+        // The claim succeeded (state=running); the failed write leaves it
+        // there — claimJobs re-claims running jobs whose next_at is past.
+        XCTAssertEqual(st, "running")
+        // A second trigger must not spin either: one more call, one more
+        // surfaced error. (Poll on errors — the first pass's onPass signal
+        // is still queued and would satisfy a bare semaphore wait early.)
+        sched.trigger()
+        let deadline = Date().addingTimeInterval(10)
+        while errors.count < 2 && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        XCTAssertEqual(embed.calls, 2)
+        XCTAssertEqual(errors.count, 2)
+    }
+
     /// Review #1 scenario 2: a budget-paused scheduler parks its wake at
     /// the day boundary; when a job fails afterwards (budget raised), the
     /// EARLIER wake must replace it — not be dropped behind the boundary.

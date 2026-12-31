@@ -7,6 +7,18 @@ import SQLite3
 /// and explicit migrations want raw SQL; see docs/DESIGN_RAG.md §5.1).
 enum DBError: Error { case open(String), prepare(String), step(String) }
 
+/// S1 review#3: the scheduler surfaces write failures to the user — the
+/// generic "DBError error 2" told them nothing, so carry the sqlite message.
+extension DBError: LocalizedError {
+    var errorDescription: String? {
+        switch self {
+        case .open(let m): return "database open failed: \(m)"
+        case .prepare(let m): return "database prepare failed: \(m)"
+        case .step(let m): return "database step failed: \(m)"
+        }
+    }
+}
+
 final class DB {
     private var handle: OpaquePointer?
 

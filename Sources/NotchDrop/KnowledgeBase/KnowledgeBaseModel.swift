@@ -83,6 +83,9 @@ final class KnowledgeBaseModel {
     /// scheduler so the re-enqueued job runs without waiting for the next
     /// external trigger.
     var onReindex: (() -> Void)?
+    /// Review #3: the indexer stopped on a write failure / no-progress round
+    /// — the window shows the reason until the next successful pass.
+    var indexerError: String?
     /// Written by selectDoc BEFORE the async load; consumed by applyDetail
     /// when the blocks land (queue dispatch orders the write first, so the
     /// test seam's synchronous dispatcher can't race it).
@@ -470,6 +473,7 @@ final class KnowledgeBaseModel {
         refreshCounts(force: true)
         dispatchMain { [weak self] in
             guard let self else { return }
+            self.indexerError = nil
             self.loadSection(self.section)
         }
     }

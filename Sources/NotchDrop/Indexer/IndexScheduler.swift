@@ -33,6 +33,10 @@ final class IndexScheduler {
     /// Called on the scheduler queue after each completed pass (the
     /// aggregated result) — the app wiring refreshes the KB window here.
     var onPass: ((IndexerService.Result) -> Void)?
+    /// Review #3: a jobs-table write failed (or a round made no progress) —
+    /// the loop stopped and a delayed wake is scheduled; the app wiring
+    /// surfaces the reason to the user.
+    var onError: ((String) -> Void)?
 
     private let lock = NSLock()
     private var running = false
@@ -87,8 +91,17 @@ final class IndexScheduler {
             agg.skipped += r.skipped
             agg.failed += r.failed
             agg.canceled += r.canceled
+            if let we = r.writeError { agg.writeError = we; break }
             if gateway.budgetExceeded() { break }   // pause — wake at day boundary
-        } while (index.earliestNextAt(stage: "process") ?? Int.max) <= now()
+            let due = (index.earliestNextAt(stage: "process") ?? Int.max) <= now()
+            if !due { break }
+            // Review #3: jobs are due but the round moved nothing — the loop
+            // would spin without a pause; stop and delay like a write error.
+            if r.processed + r.skipped + r.failed + r.canceled == 0 {
+                agg.writeError = Strings.indexerNoProgress
+                break
+            }
+        } while true
 
         lock.lock()
         running = false
@@ -102,7 +115,10 @@ final class IndexScheduler {
         }
         // Wake scheduling BEFORE the callback: onPass consumers (tests, the
         // KB refresh) may inspect the scheduler's state right after it.
-        if gateway.budgetExceeded() {
+        if let we = agg.writeError {
+            scheduleWake(at: now() + 30)   // delay, then try again
+            onError?(we)
+        } else if gateway.budgetExceeded() {
             scheduleWake(at: dayBoundary())
         } else if let next = index.earliestNextAt(stage: "process"), next > now() {
             scheduleWake(at: next)

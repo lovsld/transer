@@ -57,17 +57,28 @@ struct KnowledgeBaseView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(24)
             } else {
-                HStack(spacing: 0) {
-                    sidebarColumn
-                        .frame(width: 220)
-                    Divider()
-                    listColumn
-                        .frame(width: 380)
-                    Divider()
-                    detailColumn
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 0) {
+                    if let err = model.indexerError {
+                        // Review #3: the indexer stopped on a write failure —
+                        // the reason stays visible until the next good pass.
+                        Text(err)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4)
+                    }
+                    HStack(spacing: 0) {
+                        sidebarColumn
+                            .frame(width: 220)
+                        Divider()
+                        listColumn
+                            .frame(width: 380)
+                        Divider()
+                        detailColumn
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .frame(minWidth: 860, minHeight: 520)
                 }
-                .frame(minWidth: 860, minHeight: 520)
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))

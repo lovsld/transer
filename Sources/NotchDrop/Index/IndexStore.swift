@@ -394,10 +394,14 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
             .bind(4, nowEpoch()).bind(5, payload).run()
     }
 
-    func claimJobs(stage: String, limit: Int) -> [Job] {
+    /// S1 review#3: throws instead of swallowing — a failed transaction
+    /// returns NO jobs (the old `try?` handed back the SELECT-phase rows
+    /// even when the claim UPDATE rolled back, so the same job ran again
+    /// with next_at untouched: an unpaced spin).
+    func claimJobs(stage: String, limit: Int) throws -> [Job] {
         var out: [Job] = []
         let now = nowEpoch()
-        try? db.transaction { db in
+        try db.transaction { db in
             try db.stmt("""
             SELECT id,doc_id,stage,payload FROM jobs
             WHERE stage=? AND state IN ('pending','running') AND next_at<=?
@@ -414,8 +418,8 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
         return out
     }
 
-    func completeJob(_ id: Int) {
-        _ = try? db.transaction { db in
+    func completeJob(_ id: Int) throws {
+        try db.transaction { db in
             try db.stmt("UPDATE jobs SET state='done' WHERE id=?").bind(1, id).run()
             // Review #2: a successful run clears the doc's older failed
             // records — they must not linger in the failure list.
@@ -455,15 +459,16 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
     /// Failure with exponential backoff; after `maxAttempts` → 'failed'
     /// (user decides; never an infinite retry loop). The reason lands in
     /// jobs.last_error for the failure UI (fix 4).
-    func retryOrFail(_ id: Int, reason: String = "", maxAttempts: Int = IndexStore.defaultMaxAttempts) {
+    func retryOrFail(_ id: Int, reason: String = "",
+                     maxAttempts: Int = IndexStore.defaultMaxAttempts) throws {
         var attempts = 0
-        _ = try? db.stmt("SELECT attempts FROM jobs WHERE id=?").bind(1, id).each { attempts = $0.int(0) }
+        try db.stmt("SELECT attempts FROM jobs WHERE id=?").bind(1, id).each { attempts = $0.int(0) }
         if attempts >= maxAttempts {
-            _ = try? db.stmt("UPDATE jobs SET state='failed', last_error=? WHERE id=?")
+            try db.stmt("UPDATE jobs SET state='failed', last_error=? WHERE id=?")
                 .bind(1, reason).bind(2, id).run()
         } else {
             let delay = min(3600, 30 * (1 << min(attempts, 6)))
-            _ = try? db.stmt("UPDATE jobs SET state='pending', next_at=?, last_error=? WHERE id=?")
+            try db.stmt("UPDATE jobs SET state='pending', next_at=?, last_error=? WHERE id=?")
                 .bind(1, nowEpoch() + delay).bind(2, reason).bind(3, id).run()
         }
     }
@@ -471,8 +476,8 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
     /// Final failure WITHOUT backoff: the work is already finished in its
     /// degraded form (step 0) and the job stays 'failed' with the reason so
     /// the failure UI shows it and a later sweepInbox can re-enqueue it.
-    func markFailed(_ id: Int, reason: String = "") {
-        _ = try? db.stmt("UPDATE jobs SET state='failed', last_error=? WHERE id=?")
+    func markFailed(_ id: Int, reason: String = "") throws {
+        try db.stmt("UPDATE jobs SET state='failed', last_error=? WHERE id=?")
             .bind(1, reason).bind(2, id).run()
     }
 

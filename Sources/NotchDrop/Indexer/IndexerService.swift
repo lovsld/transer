@@ -36,7 +36,12 @@ final class IndexerService {
 
     // MARK: pipeline
 
-    struct Result { var processed = 0; var skipped = 0; var failed = 0; var canceled = 0 }
+    struct Result {
+        var processed = 0; var skipped = 0; var failed = 0; var canceled = 0
+        /// S1 review#3: a jobs-table write failed mid-run (disk full etc.) —
+        /// the scheduler stops the loop, delays, and surfaces the reason.
+        var writeError: String?
+    }
 
     /// Process pending jobs until the queue drains or a failure/backoff
     /// blocks it. Returns counts for the caller (CLI / UI).
@@ -44,11 +49,24 @@ final class IndexerService {
         var r = Result()
         for _ in 0..<limit {
             guard !gateway.budgetExceeded() else { break } // daily limit → pause
-            let jobs = index.claimJobs(stage: "process", limit: 1)
+            let jobs: [IndexStore.Job]
+            do {
+                jobs = try index.claimJobs(stage: "process", limit: 1)
+            } catch {
+                r.writeError = "claimJobs: \(error.localizedDescription)"
+                break
+            }
             guard let job = jobs.first else { break }
+            var stop = false
             switch process(docId: job.docId, payload: job.payload, jobId: job.id) {
-            case .processed: r.processed += 1; index.completeJob(job.id)
-            case .skipped: r.skipped += 1; index.completeJob(job.id)
+            case .processed:
+                r.processed += 1
+                do { try index.completeJob(job.id) }
+                catch { r.writeError = "completeJob: \(error.localizedDescription)"; stop = true }
+            case .skipped:
+                r.skipped += 1
+                do { try index.completeJob(job.id) }
+                catch { r.writeError = "completeJob: \(error.localizedDescription)"; stop = true }
             case .canceled:
                 // Step 2d.6 A: the user deleted this document while it was
                 // being processed. The job is already 'canceled' (TrashService
@@ -56,14 +74,17 @@ final class IndexerService {
                 r.canceled += 1
             case .retry(let reason):
                 r.failed += 1
-                index.retryOrFail(job.id, reason: reason)
+                do { try index.retryOrFail(job.id, reason: reason) }
+                catch { r.writeError = "retryOrFail: \(error.localizedDescription)"; stop = true }
             case .degraded(let reason):
                 // Enrich failed AND the attempt budget is exhausted: the
                 // document already landed in the library degraded (step 0),
                 // the job stays failed so a later sweep can retry it.
                 r.failed += 1
-                index.markFailed(job.id, reason: reason)
+                do { try index.markFailed(job.id, reason: reason) }
+                catch { r.writeError = "markFailed: \(error.localizedDescription)"; stop = true }
             }
+            if stop { break }
         }
         return r
     }

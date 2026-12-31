@@ -187,13 +187,13 @@ if args.contains("indextest") {
 
     // jobs: enqueue → claim → complete; retry backoff → failed after max
     store.enqueueJob(docId: "d1", stage: "enrich")
-    let jobs = store.claimJobs(stage: "enrich", limit: 5)
+    let jobs = try! store.claimJobs(stage: "enrich", limit: 5)
     check("job claimed", jobs.count == 1 && jobs[0].docId == "d1")
-    store.completeJob(jobs[0].id)
+    try! store.completeJob(jobs[0].id)
     check("job done", store.jobState(docId: "d1", stage: "enrich") == "done")
     store.enqueueJob(docId: "d2", stage: "embed")
-    let j2 = store.claimJobs(stage: "embed", limit: 5)
-    store.retryOrFail(j2[0].id, maxAttempts: 1)
+    let j2 = try! store.claimJobs(stage: "embed", limit: 5)
+    try! store.retryOrFail(j2[0].id, maxAttempts: 1)
     check("job failed after max attempts", store.jobState(docId: "d2", stage: "embed") == "failed")
 
     // corrections + usage
@@ -1769,6 +1769,9 @@ let kbModel = AppServices.shared.map { makeKnowledgeBaseModel(services: $0) }
 // S1: indexing passes refresh the KB window; retry/restore route through
 // the ONE scheduler entry.
 AppServices.shared?.scheduler?.onPass = { _ in kbModel.refreshAfterIndexing() }
+AppServices.shared?.scheduler?.onError = { msg in
+    kbModel.dispatchMain { kbModel.indexerError = msg }
+}
 kbModel.onReindex = { AppServices.shared?.scheduler?.trigger() }
 let kbWindow = KnowledgeBaseWindowController(model: kbModel)
 KnowledgeBaseWindowController.shared = kbWindow

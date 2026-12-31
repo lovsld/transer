@@ -98,6 +98,10 @@ enum Strings {
     static var indexOpenFailedTitle: String {
         pick("知识库索引打不开", "Knowledge base index could not be opened")
     }
+    static var indexerNoProgress: String {
+        pick("入库没有进展（数据库写入失败？），30 秒后重试",
+             "Indexing made no progress (database write failure?); retrying in 30s")
+    }
     static func indexOpenFailed(_ reason: String) -> String {
         lang == .en
             ? "The index file could not be opened: \(reason). Your documents are still in the library folder — nothing was deleted."
