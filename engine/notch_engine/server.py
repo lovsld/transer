@@ -4,9 +4,9 @@ Concurrency (DESIGN_RAG.md §4): the main loop only reads lines and dispatches;
 each task runs on a worker thread (converters are blocking subprocess/HTTP
 calls). stdout writes are lock-guarded so lines stay intact. Requests may be
 in flight concurrently; `cancel` sets an event the workers check between
-steps. Model usage inside converters is accumulated in providers.USAGE and
-drained as `usage` events after each task, so Swift's Gateway stays the one
-budget ledger.
+steps. Model usage inside converters is accumulated per worker thread in
+providers and drained as `usage` events just before each task's end message,
+so Swift's Gateway stays the one budget ledger.
 """
 import sys
 import threading
@@ -34,6 +34,14 @@ def _drain_usage(mid) -> None:
                "calls": calls, "tokens": tokens})
 
 
+def _end(mid, obj: dict) -> None:
+    """Emit a task's final message. Usage goes out first: Swift's Gateway books
+    the tokens before it sees the task finish, so a task that fails or is
+    cancelled still costs what it spent."""
+    _drain_usage(mid)
+    _emit(obj)
+
+
 def _convert(mid: str, msg: dict, cancel: threading.Event) -> None:
     target = msg.get("target", "")
     opts = dict(msg.get("options") or {})
@@ -48,24 +56,25 @@ def _convert(mid: str, msg: dict, cancel: threading.Event) -> None:
         # Checked before any work: the cancel may have arrived while this task
         # sat in the pool's queue, before a worker ever picked it up.
         if cancel.is_set():
-            _emit({"id": mid, "kind": "cancelled"})
+            _end(mid, {"id": mid, "kind": "cancelled"})
             return
         text = fn(target, opts, lambda frac: _emit({"kind": "progress", "id": mid, "frac": frac}))
         if cancel.is_set():
-            _emit({"id": mid, "kind": "cancelled"})
+            _end(mid, {"id": mid, "kind": "cancelled"})
             return
         if opts.get("summarize"):
             text += "\n\n## 总结\n" + providers.summary_provider().chat(
                 [{"role": "user", "content": "用中文用三五句话总结以下内容:\n" + text[:6000]}],
                 max_tokens=400)
-        _emit({"id": mid, "kind": "result", "text": text})
+        _end(mid, {"id": mid, "kind": "result", "text": text})
     except Cancelled:
-        _emit({"id": mid, "kind": "cancelled"})
+        _end(mid, {"id": mid, "kind": "cancelled"})
     except ConverterError as e:
-        _emit({"id": mid, "kind": "error", "reason": str(e)})
+        _end(mid, {"id": mid, "kind": "error", "reason": str(e)})
     except Exception as e:  # noqa: BLE001 — report, never crash the loop
-        _emit({"id": mid, "kind": "error", "reason": f"{type(e).__name__}: {e}"})
+        _end(mid, {"id": mid, "kind": "error", "reason": f"{type(e).__name__}: {e}"})
     finally:
+        # Usually empty — _end already drained. Catches a raise inside _end.
         _drain_usage(mid)
         _cancels.pop(mid, None)
 

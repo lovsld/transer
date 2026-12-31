@@ -26,21 +26,35 @@ def keychain_get(account: str):
 
 """Usage accumulator: converters call chat() deep inside; the server drains
 this after each task and emits `usage` events so Swift's Gateway remains the
-single budget ledger (DESIGN_RAG.md §4). Thread-safe; tokens estimated when
-the server omits usage fields."""
-USAGE: list = []
+single budget ledger (DESIGN_RAG.md §4). Tokens estimated when the server
+omits usage fields.
+
+Per-thread, not one global list: tasks run concurrently on the pool's worker
+threads, and a shared list lets whichever task finishes first book the other's
+spend. Each worker accumulates into its own bucket and drains only that.
+"""
+_local = threading.local()
 _usage_lock = threading.Lock()
+
+
+def _bucket() -> list:
+    b = getattr(_local, "usage", None)
+    if b is None:
+        b = []
+        _local.usage = b
+    return b
 
 
 def _record_usage(capability: str, model: str, tokens: int) -> None:
     with _usage_lock:
-        USAGE.append((capability, model, 1, tokens))
+        _bucket().append((capability, model, 1, tokens))
 
 
 def drain_usage():
     with _usage_lock:
-        out = list(USAGE)
-        USAGE.clear()
+        b = _bucket()
+        out = list(b)
+        b.clear()
         return out
 
 
