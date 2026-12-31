@@ -372,6 +372,47 @@ final class ServicesTests: XCTestCase {
                   "search refresh preserved both pages (应改 7)")
     }
 
+    /// S1 遗留 (PLAN S2 建议并入): parked on a NO-RESULT search page, every
+    /// indexing round re-searched four times. `reloadSearchPreservingPages`
+    /// compared the post-reload count against `max(1, loadedPages)`, which is
+    /// 1 when the page is empty, so `0 == 1` never held and the retry budget
+    /// burned out before landing. Compare against the value at dispatch time.
+    func testNoResultSearchPageIsNotReSearchedFourTimes() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        s.embedding.model = "stub-embed"
+        s.embedding.base_url = "http://stub.test/v1"
+        let services = try AppServices(settings: s)
+        services.gateway.setProvider(StubEmbed())
+        let model = KnowledgeBaseModel(
+            lib: services.lib, index: services.index, search: services.search,
+            review: services.review, cleanup: services.cleanup, trash: services.trash,
+            storage: services.storage, gateway: services.gateway,
+            debouncer: QueryDebouncer(delay: 0) { _, body in body() })
+        // Count the reload attempts: refreshAfterIndexing dispatches once, then
+        // reloadSearchPreservingPages dispatches once per attempt.
+        let box = DispatchCounter()
+        model.dispatchMain = { box.bump(); $0() }
+        model.queryChanged("zzz-no-such-term")
+        waitUntil({ model.searching == false && model.results.isEmpty },
+                  "an empty search page")
+        XCTAssertEqual(model.loadedPages, 0, "a no-result page loads no pages")
+        box.reset()
+        var moved = IndexerService.Result(); moved.processed = 1
+        model.refreshAfterIndexing(moved)
+        waitUntil({ model.searching == false }, "the reload landed")
+        // The retry chain runs on searchQueue and leaves no trace on an empty
+        // result set, so wait for the count to stop moving.
+        let drain = Date().addingTimeInterval(3)
+        var last = -1
+        while Date() < drain && box.value != last { last = box.value; usleep(20_000) }
+        // 3 of these are the model's own refresh dispatches (refreshCounts and
+        // refreshAfterIndexing); the 4th is the reload's single attempt. Before
+        // the fix the reload burned its whole retry budget and this was 7.
+        XCTAssertEqual(box.value, 4,
+                       "the no-result page re-searched instead of landing once")
+    }
+
     /// Task 10: the user's saved settings reach every service (the old
     /// assemblies passed none — everything ran on AppSettings() defaults).
     func testAppServicesPassesUserSettings() throws {
@@ -1279,6 +1320,15 @@ final class ServicesTests: XCTestCase {
 
     /// Deterministic 8-dim embedding stub (offline; distinct texts →
     /// distinct vectors, unrelated pairs ≈ orthogonal).
+    /// Counts dispatchMain calls from whichever thread the model uses.
+    private final class DispatchCounter {
+        private let lock = NSLock()
+        private var n = 0
+        func bump() { lock.lock(); n += 1; lock.unlock() }
+        func reset() { lock.lock(); n = 0; lock.unlock() }
+        var value: Int { lock.lock(); defer { lock.unlock() }; return n }
+    }
+
     private final class StubEmbed: ModelProvider {
         let capability = "embedding"
         var baseURL = "stub"
