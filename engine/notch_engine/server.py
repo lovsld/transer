@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from . import converters  # noqa: F401 — populates REGISTRY
 from . import providers
-from .protocol import emit, read_line
+from .protocol import BLANK, EOF, BadLine, emit, read_line
 from .registry import REGISTRY, ConverterError
 
 MAX_WORKERS = 4
@@ -68,8 +68,15 @@ def _convert(mid: str, msg: dict) -> None:
 def main() -> None:
     while True:
         msg = read_line()
-        if msg is None:
+        if isinstance(msg, EOF):
             break
+        if isinstance(msg, BLANK):
+            continue
+        if isinstance(msg, BadLine):
+            # Length only — never the content (log rule).
+            sys.stderr.write(f"bad request line, {msg.length} bytes\n")
+            sys.stderr.flush()
+            continue
         kind = msg.get("kind")
         mid = msg.get("id")
         if kind == "ping":
