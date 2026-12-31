@@ -7,12 +7,12 @@
 - 仓库：git@github.com:lovsld/transer.git（公开）
 - 产品：拖文件到 Mac 刘海 → 转成 Markdown → 进入本地知识库 → 搜索和提问。详见 README.md
 - 现在做的事：S1–S6 修复阶段。全部完成前不加新功能
-- 当前位置：S1，第 2 轮 review 意见待处理
+- 当前位置：S1 已合并到 main，下一阶段 S2
 
-| 分支 | 提交 | 说明 |
-|---|---|---|
-| main | 17889bb | 修复阶段的基线，不含 S1 |
-| stage/s1-services | c8ff53f | S1 及第 1 轮修改，未合并 |
+| 分支 | 说明 |
+|---|---|
+| main | 含 S1（通过版本 6e7dac1） |
+| stage/s2-engine | S2 工作分支，从最新 main 建立 |
 
 开始前先 `git fetch`，确认远端是否已有更新的提交。有的话，以仓库里最新的 `docs/handoff/` 记录为准。
 
@@ -21,10 +21,9 @@
 1. 本文件
 2. README.md
 3. docs/WORK_GUIDE.md：任务、验收标准、编码要求、禁止事项
-4. docs/handoff/s1.md：S1 做了什么，以及第 1 轮的回应
-5. docs/DESIGN_RAG.md：按需查阅，部分内容已过时
-
-第 2 轮 review 的全文在本文附录（另存为 docs/handoff/s1-review-2.md）。
+4. docs/PLAN_S2_S6.md：各阶段的做法、顺序、风险和新发现
+5. docs/handoff/：已完成阶段的交接与 review 记录
+6. docs/DESIGN_RAG.md：按需查阅，部分内容已过时
 
 ## 3. 协作方式
 
@@ -54,30 +53,16 @@
 
 如果你是开发会话
 
-1. 切到 stage/s1-services，确认工作区干净。
-2. 如果仓库里还没有，把 README.md、docs/HANDOFF.md 和第 2 轮意见提交进去。第 2 轮意见可以从附录取出，存为 docs/handoff/s1-review-2.md。
-3. 跑一次 ./scripts/test_all.sh 作为基线。
-4. 按附录逐条处理。每个必改项先写会失败的测试。
-5. 跑完整测试和 TSan，在 docs/handoff/s1.md 追加「第 2 轮 review 回应」。
-6. 推送，报告提交号，停下。
-
-4 个必改项概要：
-
-| # | 问题 | 位置 |
-|---|---|---|
-| 1 | 索引打不开时，写文件的对象被提前释放，转换结果丢失 | NotchController.wireLibrary |
-| 2 | 写入失败的提示刚显示就被清掉 | IndexScheduler.pass、refreshAfterIndexing |
-| 3 | 换嵌入模型的切换不是原子的，并发测试也没覆盖到 | AppServices、ModelGateway、VectorStore、IndexerService |
-| 4 | 睡眠后，过期的唤醒会挡住新的重试 | IndexScheduler.scheduleWake |
+1. 从最新 main 建 `stage/s2-engine`，跑一次 ./scripts/test_all.sh 作为基线。
+2. 按 WORK_GUIDE 的 S2 和 PLAN_S2_S6 第 3 节做。每个缺陷先写会失败的测试。
+3. 修完把旧缺陷放回去，确认测试变红，输出写进交接文件。
+4. 写 docs/handoff/s2.md，推送，报告提交号，停下。
 
 如果你是 review 会话
 
-1. 拉取最新提交，用 `git diff c8ff53f..origin/stage/s1-services` 只看新增改动。
-2. 逐条对照附录，既看是否修好，也看修复有没有带来新问题。
-3. 重点检查测试是否真的走到目标路径。前两轮都出现过「测试通过，但没有测到」的情况。
-4. 给出明确结论：通过，或修改清单。清单分「必改」「应改」「小问题」，每条写清位置、现象、要求和测试方法。
-
-S1 通过的条件：4 个必改项都修好，应改项已处理或有合理说明，没有新的严重问题。
+1. 用 `git diff origin/main..origin/stage/s2-engine` 审查。
+2. 对照验收标准，检查测试是否真的走到目标路径。
+3. 给出结论：通过，或「必改」「应改」「小问题」清单。
 
 ## 5. S1 已确认没问题的部分
 
@@ -99,7 +84,7 @@ S1 通过的条件：4 个必改项都修好，应改项已处理或有合理说
 S2 队列与引擎
 
 - 引擎崩溃后 Queue.running 不会复位，整个队列会卡住。
-- EngineClient 重启时复用旧 Pipe，是否会出错需要先在本机验证。
+- EngineClient 重启时复用旧 Pipe，已实测会抛 NSFileHandleOperationException，应用直接崩溃。
 
 S3 数据安全
 
@@ -141,11 +126,7 @@ S6 收尾
 
 ## 8. 证据的可信程度
 
-前两轮 review 在 Linux 上进行，没有编译或运行过 Swift。
-
-- 实际运行复现：压缩包深度和大小限制失效；引擎遇到空行或坏 JSON 退出；取消排队任务无效。
-- 移植成脚本模拟：唤醒被漏掉、无限重试、写入失败死循环、睡眠后延迟重试；删除顺序导致的残留向量用 SQLite 验证过。
-- 只读代码得出：第 2 轮必改 1、2、3，以及 S2–S4 的大部分问题。
-- 开发会话的报告：swift test 42/42、test_all.sh 全绿、TSan 零告警。review 会话没有独立验证。
+- S1 第 3、4 轮 review 在 Apple Silicon 本机编译、运行过，记录见 docs/handoff/。
+- S2–S6 的结论分「已实测」和「读代码」两种，见 PLAN_S2_S6。读代码的部分动手前先用失败测试确认。
 
 任何一条与实际不符时，以实际运行结果为准，并记录证据。

@@ -7,7 +7,7 @@
 - Swift 侧不使用第三方依赖
 - 状态：**开发中，尚未达到日常可用**。请先看[当前状态与已知问题](#当前状态与已知问题)
 
-> 本文按 `stage/s1-services` 分支（`c8ff53f`）编写。`main` 还停在 S1 之前的 `17889bb`。
+> 本文按 S1 合并后的 `main` 编写。
 
 ## 目录
 
@@ -60,15 +60,13 @@
 
 阶段 1（转换与索引）和阶段 2（知识库窗口）的功能代码已经写完。目前在做 S1–S6 修复，目标是让各模块真正接通，再开始剪贴板等新功能。
 
-**S1 正在修改中，第 2 轮 review 尚有 4 个必改项。** 详情见 `docs/HANDOFF.md`。
+**S1 已完成并合并，当前在做 S2。** 详情见 `docs/HANDOFF.md`。
 
 ### 影响使用的问题
 
 | 问题 | 计划 |
 |---|---|
-| 索引打不开时，拖入文件的转换结果会丢失 | S1 |
-| 换嵌入模型的过程中，新旧向量可能混用 | S1 |
-| 引擎中途崩溃后，转换队列会卡住 | S2 |
+| 引擎中途退出后，应用在重启引擎时崩溃 | S2 |
 | `rebuild-index` 会清掉分类纠正记录 | S3 |
 | 在 Finder 里删掉的文档，再次拖入会被当成重复项 | S3 |
 | 回收站的到期自动清理没有启用 | S3 |
@@ -94,7 +92,6 @@
 ```bash
 git clone git@github.com:lovsld/transer.git
 cd transer
-git switch stage/s1-services   # S1 合并后改用 main
 ```
 
 ### 3. 安装引擎依赖
@@ -417,8 +414,8 @@ swift build --sanitize=thread --scratch-path .build-tsan
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| S1 | 共用服务与入库调度 | 第 2 轮修改中 |
-| S2 | 队列恢复、引擎重启与取消 | 未开始 |
+| S1 | 共用服务与入库调度 | 已完成 |
+| S2 | 队列恢复、引擎重启与取消 | 进行中 |
 | S3 | 重建、去重、回收站的数据安全 | 未开始 |
 | S4 | 设置入口、打包依赖、PATH | 未开始 |
 | S5 | 压缩包限制、OCR 截断、转写语言 | 未开始 |
@@ -438,6 +435,7 @@ swift build --sanitize=thread --scratch-path .build-tsan
 | `docs/HANDOFF.md` | 当前进度和接手方法，**接手先读** |
 | `docs/WORK_GUIDE.md` | S1–S6 的任务、验收标准和编码要求 |
 | `docs/handoff/` | 各阶段的交接与 review 记录 |
+| `docs/PLAN_S2_S6.md` | S2–S6 的做法、顺序和风险 |
 | `docs/DESIGN_RAG.md` | 整体设计，部分内容已落后于实现 |
 | `docs/PROTOCOL.md` | 引擎协议，尚未包含 `cancel` 和 `usage`（S2 更新） |
 | `docs/COMPARE.md` | markitdown 与 pandoc 的对比 |
