@@ -50,6 +50,10 @@ def _convert(mid: str, msg: dict, cancel: threading.Event) -> None:
     if fn is None:
         _emit({"id": mid, "kind": "error",
                "reason": f"no converter for {ckind!r} (registered: {sorted(REGISTRY)})"})
+        # The main loop registered a cancel flag for this id; without this pop
+        # it stays in _cancels forever, and a later id that reuses the number
+        # inherits a stale event.
+        _cancels.pop(mid, None)
         return
     opts["_cancel"] = cancel
     try:

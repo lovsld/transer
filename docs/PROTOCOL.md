@@ -17,7 +17,7 @@ Swift shell ⇄ Python engine over subprocess stdio. One JSON object per line, U
 | `pong` | `id` | ping reply |
 | `result` | `id`, `text` | conversion succeeded; `text` is the markdown body |
 | `progress` | `id`, `frac` | 0..1 overall progress hint (optional, any number of them) |
-| `usage` | `id`, `capability`, `model`, `calls`, `tokens` | model spend inside a converter; one per capability, any number |
+| `usage` | `id`, `capability`, `model`, `calls`, `tokens` | model spend inside a converter; one per model call, any number |
 | `error` | `id`, `reason` | human-readable failure reason; no retry |
 | `cancelled` | `id` | the task was cancelled; no `text`, no `reason` |
 
