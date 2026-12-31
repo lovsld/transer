@@ -125,6 +125,30 @@ final class NotchController {
 
     // MARK: library wiring
 
+    /// S1 review#2-1: the index-offline result writer, extracted so it can be
+    /// tested without a running controller. `library` mode writes the
+    /// conversion into the Library inbox (the next launch's startup sweep
+    /// indexes it once the index is reachable); `file` mode keeps the legacy
+    /// Output folder. The closure captures `lib` STRONGLY — the old `[weak lib]`
+    /// let the store dealloc the moment wireLibrary returned, so every write
+    /// hit `guard let lib else { throw }` and the conversion result was lost.
+    static func offlineResultWriter(lib: LibraryStore,
+                                    outputMode: String) -> (String, String) throws -> String {
+        let idGen = { ULID.make() }
+        return { target, text in
+            if outputMode == "file" {
+                return try Output.write(baseName: target, text: text).path
+            }
+            let isURL = target.hasPrefix("http://") || target.hasPrefix("https://")
+            let url = try lib.writeNew(
+                id: idGen(), title: (target as NSString).lastPathComponent,
+                sourceType: isURL ? "url" : "file", source: target,
+                body: Data(text.utf8))
+            debugLog("library: wrote inbox/\(url.lastPathComponent) (index offline)")
+            return url.path
+        }
+    }
+
     /// output_mode = "library" (default): conversion results go into the
     /// Library inbox and the Indexer internalizes them; "file" keeps the
     /// legacy Output folder (Queue default). Indexing runs on the
@@ -140,20 +164,11 @@ final class NotchController {
             // once the index is reachable. The KB window shows the reason
             // (indexError banner).
             debugLog("wireLibrary: no AppServices (index open failed) — drops go to inbox")
-            let lib = LibraryStore(root: AppServices.resolveRoot(
-                settings: SettingsStore.load()))
+            let settings = SettingsStore.load()
+            let lib = LibraryStore(root: AppServices.resolveRoot(settings: settings))
             try? lib.ensureDirs()
-            let idGen = { ULID.make() }
-            queue.resultWriter = { [weak lib] target, text in
-                guard let lib else { throw NSError(domain: "NotchDrop", code: 9) }
-                let isURL = target.hasPrefix("http://") || target.hasPrefix("https://")
-                let url = try lib.writeNew(
-                    id: idGen(), title: (target as NSString).lastPathComponent,
-                    sourceType: isURL ? "url" : "file", source: target,
-                    body: Data(text.utf8))
-                debugLog("library: wrote inbox/\(url.lastPathComponent) (index offline)")
-                return url.path
-            }
+            queue.resultWriter = NotchController.offlineResultWriter(
+                lib: lib, outputMode: settings.output_mode)
             return
         }
         // "file" mode: no auto-indexing, but everything else stays wired

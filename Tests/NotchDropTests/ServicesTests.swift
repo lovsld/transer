@@ -191,13 +191,26 @@ final class ServicesTests: XCTestCase {
         waitUntil({ model.counts.docs == 3000 }, "counts reflect the seeded library")
     }
 
-    /// Review #5: a no-op pass refreshes nothing; a moving pass keeps the
-    /// user's loaded browse pages and re-runs a search state's query.
+    /// Review #5 + S1 review#2 应改 7: a no-op pass refreshes nothing; a
+    /// PROCESSED pass keeps the user's loaded browse AND search pages; a
+    /// failures-only pass refreshes the counts / 失败 section but never
+    /// reloads the list content. The old test only checked the search query
+    /// text survived — now it also checks the result PAGE count does.
     func testRefreshAfterIndexingKeepsBrowsePages() throws {
         var s = AppSettings()
         s.library_dir = root.path
         let services = try AppServices(settings: s)
-        let model = makeKnowledgeBaseModel(services: services)
+        // A SYNCHRONOUS debouncer: the default fires on DispatchQueue.main,
+        // which never runs while waitUntil blocks the main thread in a sleep
+        // loop — the search would never start and results stayed empty (the
+        // old test's `searching == false` was a false positive on the initial
+        // value). delay 0 + immediate body() makes queryChanged run the search
+        // inline, exactly like the browse path already does.
+        let model = KnowledgeBaseModel(
+            lib: services.lib, index: services.index, search: services.search,
+            review: services.review, cleanup: services.cleanup, trash: services.trash,
+            storage: services.storage, gateway: services.gateway,
+            debouncer: QueryDebouncer(delay: 0) { _, body in body() })
         model.dispatchMain = { $0() }
         let now = Int(Date().timeIntervalSince1970)
         try services.index.db.transaction { db in
@@ -211,6 +224,12 @@ final class ServicesTests: XCTestCase {
                     .bind(4, "file").bind(5, "/s").bind(6, now).bind(7, "h\(i)")
                     .bind(8, "zh").bind(9, "misc").bind(10, "indexed").bind(11, 0)
                     .bind(12, "original").bind(13, "").bind(14, "").bind(15, now).run()
+                // a chunk + FTS row so search("苹果") matches this document
+                try db.stmt("INSERT INTO chunks(doc_id,ordinal,text,dim) VALUES(?,?,?,?)")
+                    .bind(1, "b\(i)").bind(2, 0).bind(3, "苹果 水果 清单 \(i)").bind(4, 0).run()
+                let cid = db.lastInsertRowId
+                try db.stmt("INSERT INTO chunks_fts(tokens,doc_id,chunk_id) VALUES(?,?,?)")
+                    .bind(1, Tokenizer.ftsValue("苹果 水果 清单")).bind(2, "b\(i)").bind(3, cid).run()
             }
         }
         model.loadSection(.browse)
@@ -218,22 +237,111 @@ final class ServicesTests: XCTestCase {
         model.loadBrowsePage(1)
         waitUntil({ model.browseDocs.count == 100 }, "page 1 loaded")
 
-        // No-op pass: nothing refreshes — the list keeps its pages.
-        model.refreshAfterIndexing(moved: 0)
+        // No-op pass (moved == 0): nothing refreshes — the list keeps its pages.
+        model.refreshAfterIndexing(IndexerService.Result())
         XCTAssertEqual(model.browseDocs.count, 100)
         XCTAssertEqual(model.browseLoaded, 2)
 
-        // Moving pass: reloads but KEEPS the loaded page count.
-        model.refreshAfterIndexing(moved: 1)
+        // A processed pass: reloads but KEEPS the loaded browse page count.
+        var moved = IndexerService.Result(); moved.processed = 1
+        model.refreshAfterIndexing(moved)
         waitUntil({ model.browseDocs.count == 100 && model.browseLoaded == 2 },
                   "browse pages preserved across the refresh")
 
-        // Search state: the query re-runs instead of resetting to browse.
+        // Search state: a processed pass re-runs the query and does NOT clear
+        // the loaded results (the old queryChanged reset them to empty first).
+        // The multi-page preservation claim is covered by
+        // testRefreshAfterIndexingPreservesSearchPages below — search()'s FTS
+        // candidate cap (50) means a single corpus can't exceed one page.
         model.queryChanged("苹果")
-        waitUntil({ model.searching == false }, "search settled")
-        model.refreshAfterIndexing(moved: 1)
-        waitUntil({ model.searching == false && model.query == "苹果" },
-                  "query re-ran after the indexing pass")
+        waitUntil({ model.searching == false && model.results.count == 50 }, "search page 0")
+        model.refreshAfterIndexing(moved)
+        waitUntil({ model.searching == false && model.query == "苹果"
+                    && model.results.count == 50 && model.loadedPages == 1 },
+                  "search refresh kept the results (应改 7)")
+
+        // A failures-only pass (processed == 0, failed > 0): the list content
+        // is NOT reloaded — only the counts / 失败 section refresh.
+        model.loadSection(.browse)
+        waitUntil({ model.browseDocs.count == 50 }, "browse reloaded for the fail-only check")
+        let beforeFail = model.browseDocs.count
+        var failed = IndexerService.Result(); failed.failed = 1
+        model.refreshAfterIndexing(failed)
+        XCTAssertEqual(model.browseDocs.count, beforeFail,
+                       "a failures-only pass must not reload the browse list")
+    }
+
+    /// S1 review#2 应改 7: a search refresh KEEPS the loaded result pages.
+    /// The corpus is two disjoint sets — 60 FTS-only docs ("苹果") and 60
+    /// vector-only docs — so search("苹果") fuses 50 + 50 = 100 hits (two
+    /// pages of 50). After loadMore reaches page 2, a processed pass re-runs
+    /// BOTH pages and leaves loadedPages at 2 (the old queryChanged collapsed
+    /// the results back to page 1).
+    func testRefreshAfterIndexingPreservesSearchPages() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        s.embedding.model = "stub-embed"
+        s.embedding.base_url = "http://stub.test/v1"
+        let services = try AppServices(settings: s)
+        services.gateway.setProvider(StubEmbed())
+        let model = KnowledgeBaseModel(
+            lib: services.lib, index: services.index, search: services.search,
+            review: services.review, cleanup: services.cleanup, trash: services.trash,
+            storage: services.storage, gateway: services.gateway,
+            debouncer: QueryDebouncer(delay: 0) { _, body in body() })
+        model.dispatchMain = { $0() }
+        let now = Int(Date().timeIntervalSince1970)
+        try services.index.db.transaction { db in
+            for i in 0..<60 {
+                // FTS-only document: matches "苹果", carries no vector.
+                try db.stmt("""
+                    INSERT INTO documents(id,path,title,source_type,source,created,content_hash,
+                        language,category,status,generated,kind,enriched_by,embedding_model,indexed_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """)
+                    .bind(1, "f\(i)").bind(2, "/tmp/f\(i).md").bind(3, "F\(i)")
+                    .bind(4, "file").bind(5, "/s").bind(6, now).bind(7, "hf\(i)")
+                    .bind(8, "zh").bind(9, "misc").bind(10, "indexed").bind(11, 0)
+                    .bind(12, "original").bind(13, "").bind(14, "").bind(15, now).run()
+                try db.stmt("INSERT INTO chunks(doc_id,ordinal,text,dim) VALUES(?,?,?,?)")
+                    .bind(1, "f\(i)").bind(2, 0).bind(3, "苹果 水果 清单 \(i)").bind(4, 0).run()
+                let fcid = db.lastInsertRowId
+                try db.stmt("INSERT INTO chunks_fts(tokens,doc_id,chunk_id) VALUES(?,?,?)")
+                    .bind(1, Tokenizer.ftsValue("苹果 水果 清单")).bind(2, "f\(i)").bind(3, fcid).run()
+                // Vector-only document: no "苹果" FTS match, has a stub-embed vector.
+                try db.stmt("""
+                    INSERT INTO documents(id,path,title,source_type,source,created,content_hash,
+                        language,category,status,generated,kind,enriched_by,embedding_model,indexed_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """)
+                    .bind(1, "v\(i)").bind(2, "/tmp/v\(i).md").bind(3, "V\(i)")
+                    .bind(4, "file").bind(5, "/s").bind(6, now).bind(7, "hv\(i)")
+                    .bind(8, "zh").bind(9, "misc").bind(10, "indexed").bind(11, 0)
+                    .bind(12, "original").bind(13, "").bind(14, "stub-embed").bind(15, now).run()
+                try db.stmt("INSERT INTO chunks(doc_id,ordinal,text,dim) VALUES(?,?,?,?)")
+                    .bind(1, "v\(i)").bind(2, 0).bind(3, "无关文本 \(i)").bind(4, 0).run()
+                let vcid = db.lastInsertRowId
+                try db.stmt("INSERT INTO chunks_fts(tokens,doc_id,chunk_id) VALUES(?,?,?)")
+                    .bind(1, Tokenizer.ftsValue("无关文本")).bind(2, "v\(i)").bind(3, vcid).run()
+                try db.stmt("INSERT INTO vectors(chunk_id,model,vec) VALUES(?,?,?)")
+                    .bind(1, vcid).bind(2, "stub-embed")
+                    .bind(3, EmbeddingCache.encode([1, 0, 0, 0, 0, 0, 0, 0])).run()
+            }
+        }
+        // The vectors were seeded AFTER AppServices.init loaded the (empty)
+        // matrix — reload it so the vector side of the search can hit them.
+        services.reloadMatrix(model: "stub-embed")
+        XCTAssertEqual(services.vectors.stats().loaded, 60, "matrix reloaded the stub-embed vectors")
+        model.queryChanged("苹果")
+        waitUntil({ model.searching == false && model.results.count == 50 && model.total == 100 },
+                  "search page 0 of a 100-hit corpus")
+        model.loadMore()
+        waitUntil({ model.results.count == 100 && model.loadedPages == 2 }, "search page 1 loaded")
+        var moved = IndexerService.Result(); moved.processed = 1
+        model.refreshAfterIndexing(moved)
+        waitUntil({ model.searching == false && model.query == "苹果"
+                    && model.results.count == 100 && model.loadedPages == 2 },
+                  "search refresh preserved both pages (应改 7)")
     }
 
     /// Task 10: the user's saved settings reach every service (the old
@@ -420,8 +528,8 @@ final class ServicesTests: XCTestCase {
         services.gateway.setProvider(StubEmbed())
         try services.lib.writeNew(id: "d1", title: "t", sourceType: "file",
                                   source: "/src/d1", body: Data("内容".utf8))
-        services.indexer!.sweepInbox()
-        services.indexer!.sweepInbox()     // pending → no second row
+        try services.indexer!.sweepInbox()
+        try services.indexer!.sweepInbox()     // pending → no second row
         var n = -1
         _ = try services.index.db.stmt("SELECT COUNT(*) FROM jobs WHERE doc_id='d1'")
             .each { n = $0.int(0) }
@@ -429,7 +537,7 @@ final class ServicesTests: XCTestCase {
         // Drive it to failed, then sweep again — still no resurrection.
         services.gateway.setProvider(FailingEmbed())
         _ = services.indexer!.run()
-        services.indexer!.sweepInbox()
+        try services.indexer!.sweepInbox()
         _ = try services.index.db.stmt("SELECT COUNT(*) FROM jobs WHERE doc_id='d1'")
             .each { n = $0.int(0) }
         XCTAssertEqual(n, 1, "a failed job is resurrected only by user retry / settings change")
@@ -451,7 +559,7 @@ final class ServicesTests: XCTestCase {
         XCTAssertEqual(inboxFiles.count, 1, "inbox listing empty though file exists at \(wroteURL.path); inbox=\(services.lib.inbox.path)")
         var clock = 1000
         services.index.nowEpoch = { clock }   // BEFORE the sweep: the job's next_at follows the fake clock
-        services.indexer!.sweepInbox()
+        try services.indexer!.sweepInbox()
         var jobRows = -1
         _ = try services.index.db.stmt("SELECT COUNT(*) FROM jobs").each { jobRows = $0.int(0) }
         XCTAssertEqual(jobRows, 1, "sweepInbox must enqueue the inbox doc")
@@ -573,19 +681,39 @@ final class ServicesTests: XCTestCase {
     /// Review #4a: applySettings hammered while indexing and searching run
     /// — race-free under Thread Sanitizer (gateway lock + service property
     /// locks + matrix rwlock). The doc ends up indexed and FTS-searchable.
+    /// 必改 3e: applySettings hammered while indexing and searching run — with
+    /// the provider factory injectable, embeddings stay configured across every
+    /// model switch. The old test setProvider(StubEmbed()) once, then the first
+    /// applySettings dropped it and the rebuilt provider had no base_url, so
+    /// embeddings were UNCONFIGURED for the rest of the loop — the matrix
+    /// writes, the vectors.model guard and topK barely ran, and its TSan-clean
+    /// result proved nothing. Now: assert the vector side actually ran and the
+    /// final matrix matches the DB's current-model vectors exactly.
     func testApplySettingsConcurrentWithIndexingAndSearch() throws {
         var s = AppSettings()
         s.library_dir = root.path
+        s.embedding.model = "m1"
+        s.embedding.base_url = "http://a.test/v1"
         let services = try AppServices(settings: s)
-        services.gateway.setProvider(StubEmbed())
-        try services.lib.writeNew(id: "d1", title: "t", sourceType: "file",
+        services.gateway.providerFactory = { cap, settings in
+            // only the embedding capability gets the fake; chat stays on the
+            // real (unconfigured) provider so enrich is skipped and the doc
+            // actually indexes.
+            if cap == "embedding" { let p = StubEmbed(); p.model = settings.model; return p }
+            return OpenAICompatibleProvider(capability: cap, settings: settings)
+        }
+        try services.lib.writeNew(id: "d1", title: "苹果", sourceType: "file",
                                   source: "/src/d1", body: Data("苹果 水果".utf8))
-        services.scheduler!.trigger()
+        let sched = try XCTUnwrap(services.scheduler)
+        sched.trigger()
+        let queries = BumpCounter()
         let g = DispatchGroup()
         g.enter()
         DispatchQueue.global().async {
             for _ in 0..<200 {
-                _ = services.search.search(query: "苹果", limit: 10, offset: 0)
+                if services.search.search(query: "苹果", limit: 10, offset: 0).mode == "hybrid" {
+                    queries.bump()
+                }
             }
             g.leave()
         }
@@ -595,7 +723,7 @@ final class ServicesTests: XCTestCase {
                 var s2 = services.settings
                 s2.embedding.model = i % 2 == 0 ? "m2" : "m1"
                 services.applySettings(s2)
-                services.scheduler!.trigger()
+                sched.trigger()
             }
             g.leave()
         }
@@ -606,8 +734,82 @@ final class ServicesTests: XCTestCase {
               st == "running" || st == "pending", Date() < deadline {
             Thread.sleep(forTimeInterval: 0.02)
         }
+        XCTAssertGreaterThan(queries.value, 0, "the vector side of search actually ran")
         let hits = services.search.search(query: "苹果", limit: 10, offset: 0).hits
         XCTAssertTrue(hits.contains { $0.docId == "d1" })
+        // the final matrix holds exactly the DB's current-model vectors
+        let curModel = services.gateway.provider("embedding").model
+        var dbIds = Set<Int>()
+        _ = try? services.index.db.stmt("SELECT chunk_id FROM vectors WHERE model=?")
+            .bind(1, curModel).each { dbIds.insert($0.int(0)) }
+        XCTAssertEqual(services.vectors.stats().loaded, dbIds.count,
+                       "matrix loaded == DB vectors for the current model")
+        for id in dbIds { XCTAssertTrue(services.vectors.contains(chunkId: id)) }
+    }
+
+    /// 必改 3b/3d: "check model + write" and "check model + query" are atomic
+    /// inside the matrix — a set/topK/scores whose expectedModel no longer
+    /// matches is rejected, so an in-flight old model's vector never lands in
+    /// the new matrix and a search never compares the old query vector against
+    /// the new rows. currentModel reads under the lock (no data race).
+    func testMatrixModelGuardIsAtomic() throws {
+        let vs = ResidentVectorStore(model: "m1", dim: 3)
+        XCTAssertTrue(vs.set(chunkId: 1, vector: [1, 0, 0], expectedModel: "m1"))
+        vs.reset(model: "m2")                       // the embedding model switched
+        vs.loadAll(vectors: [(2, [0, 1, 0])])
+        XCTAssertFalse(vs.set(chunkId: 3, vector: [0, 0, 1], expectedModel: "m1"),
+                       "a stale m1 write must be rejected")
+        XCTAssertFalse(vs.contains(chunkId: 3))
+        XCTAssertTrue(vs.topK(query: [1, 0, 0], k: 5, expectedModel: "m1").isEmpty,
+                      "a wrong-model query must return nothing")
+        XCTAssertEqual(vs.topK(query: [0, 1, 0], k: 5, expectedModel: "m2").first?.chunkId, 2)
+        XCTAssertTrue(vs.scores(chunkIds: [2], query: [0, 1, 0], k: 5,
+                                expectedModel: "m1").isEmpty)
+        XCTAssertEqual(vs.currentModel, "m2")
+    }
+
+    /// 必改 4: after a sleep that outran a scheduled wake, the stale (past)
+    /// wakeEpoch must not block the new retry time — scheduleWake invalidates
+    /// an expired wake and schedules fresh. Fake clock reproduces the review's
+    /// 14:00-budget → midnight-wake → next-day-08:00-wake → 08:01-retry case.
+    func testSchedulerExpiredWakeDoesNotBlockRetry() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        s.daily_call_limit = 1
+        let services = try AppServices(settings: s)
+        services.gateway.setProvider(FailingEmbed())
+        let sched = try XCTUnwrap(services.scheduler)
+        var clock = 50400                           // 14:00 — budget exhausted
+        sched.now = { clock }
+        services.index.nowEpoch = { clock }
+        sched.dayBoundary = { 86400 }               // wake parked at midnight
+        var wakes: [(epoch: Int, fire: () -> Void)] = []
+        sched.wakeScheduler = { epoch, fire in wakes.append((epoch, fire)) }
+        let done = DispatchSemaphore(value: 0)
+        var passes = 0
+        sched.onPass = { _ in passes += 1; done.signal() }
+        try services.lib.writeNew(id: "d1", title: "t", sourceType: "file",
+                                  source: "/src/d1", body: Data("内容".utf8))
+        services.gateway.recordUsage(capability: "embedding", calls: 5, tokens: 0)
+        sched.trigger()
+        _ = done.wait(timeout: .now() + 10)
+        XCTAssertEqual(wakes.last?.epoch, 86400, "budget pause parks at the boundary")
+        let midnightFire = try XCTUnwrap(wakes.last).fire
+        // 15:00 → next-day 08:00: the machine slept; the midnight timer never fired.
+        clock = 115200
+        // budget raised → the pending job runs, fails, and retries at 08:01.
+        var s2 = s; s2.daily_call_limit = 0
+        services.applySettings(s2)
+        services.gateway.setProvider(FailingEmbed())
+        _ = done.wait(timeout: .now() + 10)
+        let retry = try XCTUnwrap(wakes.last)
+        XCTAssertEqual(retry.epoch, clock + 60,
+                       "the expired midnight wake must not block the 08:01 retry wake")
+        // the stale midnight timer firing late must not run an extra round
+        let passesBefore = passes
+        midnightFire()
+        Thread.sleep(forTimeInterval: 0.2)
+        XCTAssertEqual(passes, passesBefore, "a superseded wake fires no extra pass")
     }
 
     /// Review #3: a jobs-table write failure stops the pass loop — one
@@ -788,7 +990,199 @@ final class ServicesTests: XCTestCase {
         XCTAssertEqual(attempts, 0, "a budget-paused job must not burn attempts")
     }
 
+    // MARK: S1 review#2 必改
+
+    /// 必改 1: the index-offline result writer keeps the conversion (strong
+    /// lib capture — the old `[weak lib]` let the store dealloc the moment
+    /// wireLibrary returned, so every write threw and the result was lost) and
+    /// honours output_mode: library mode writes into the inbox, file mode into
+    /// the legacy Output folder.
+    func testOfflineResultWriterLibraryModeGoesToInbox() throws {
+        let lib = LibraryStore(root: root)
+        try lib.ensureDirs()
+        let writer = NotchController.offlineResultWriter(lib: lib, outputMode: "library")
+        let path = try writer("/src/note.md", "内容")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        let inbox = try FileManager.default.contentsOfDirectory(
+            at: lib.inbox, includingPropertiesForKeys: nil)
+        XCTAssertEqual(inbox.count, 1, "the converted file landed in the inbox")
+    }
+
+    func testOfflineResultWriterFileModeGoesToOutputDir() throws {
+        let outDir = root.appendingPathComponent("legacy-output")
+        setenv("NOTCH_OUTPUT_DIR", outDir.path, 1)
+        defer { unsetenv("NOTCH_OUTPUT_DIR") }
+        let lib = LibraryStore(root: root)
+        try lib.ensureDirs()
+        let writer = NotchController.offlineResultWriter(lib: lib, outputMode: "file")
+        let path = try writer("/src/note.md", "内容")
+        XCTAssertTrue(path.hasPrefix(outDir.path), "file mode wrote to the output dir")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        let inbox = try FileManager.default.contentsOfDirectory(
+            at: lib.inbox, includingPropertiesForKeys: nil)
+        XCTAssertEqual(inbox.count, 0, "inbox stayed empty in file mode")
+    }
+
+    /// 必改 2: a round that ended in a jobs-table write failure keeps the
+    /// user-visible banner (the old refreshAfterIndexing cleared it whenever
+    /// moved > 0, which a failed retryOrFail/completeJob/markFailed always is);
+    /// the next clean round clears it. Driven through the real wireIndexingToKB
+    /// wiring and the scheduler, not a hand-rolled callback.
+    func testWriteFailureBannerSurvivesPass() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        let services = try AppServices(settings: s)
+        services.gateway.setProvider(FailingEmbed())
+        let model = makeKnowledgeBaseModel(services: services)
+        model.dispatchMain = { $0() }
+        wireIndexingToKB(services: services, model: model)
+        let sched = try XCTUnwrap(services.scheduler)
+        try services.lib.writeNew(id: "d1", title: "t", sourceType: "file",
+                                  source: "/src/d1", body: Data("内容".utf8))
+        // inject: any UPDATE of jobs.next_at aborts (retryOrFail's write fails)
+        try services.index.db.exec("""
+            CREATE TRIGGER fail_next_at BEFORE UPDATE OF next_at ON jobs
+            BEGIN SELECT RAISE(ABORT, 'injected write failure'); END
+            """)
+        let done = DispatchSemaphore(value: 0)
+        sched.onPass = { [weak model] r in model?.refreshAfterIndexing(r); done.signal() }
+        sched.onError = { [weak model] m in
+            model?.dispatchMain { model?.indexerError = m }; done.signal() }
+        sched.trigger()
+        _ = done.wait(timeout: .now() + 10)   // onError
+        _ = done.wait(timeout: .now() + 10)   // onPass (writeError round)
+        XCTAssertNotNil(model.indexerError, "the write-failure banner must survive the round")
+        // restore writes + a working embed → a clean processed round clears it
+        try services.index.db.exec("DROP TRIGGER fail_next_at")
+        services.gateway.setProvider(StubEmbed())
+        let done2 = DispatchSemaphore(value: 0)
+        sched.onPass = { [weak model] r in model?.refreshAfterIndexing(r); done2.signal() }
+        sched.trigger()
+        _ = done2.wait(timeout: .now() + 10)
+        XCTAssertNil(model.indexerError, "a round without a write error clears the banner")
+    }
+
+    /// 应改 6: a settings-change resurrection picks AT MOST ONE failed row per
+    /// document and skips a document that already has an unfinished job — the
+    /// old version resurrected every stale failed row, so a doc left two old
+    /// failed rows by an earlier build was processed twice.
+    func testResurrectFailedJobsDedupsPerDocument() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        let services = try AppServices(settings: s)
+        services.index.nowEpoch = { 1000 }
+        try services.index.db.transaction { db in
+            for (doc, state) in [("d1", "failed"), ("d1", "failed"),
+                                 ("d2", "failed"), ("d3", "pending")] {
+                try db.stmt("""
+                    INSERT INTO jobs(doc_id,stage,state,attempts,next_at,payload,last_error)
+                    VALUES(?,?,?,?,?,?,?)
+                    """)
+                    .bind(1, doc).bind(2, "process").bind(3, state).bind(4, 5)
+                    .bind(5, 1000).bind(6, "/p").bind(7, "old").run()
+            }
+        }
+        let n = services.index.resurrectFailedJobs()
+        XCTAssertEqual(n, 2, "one row per failed document (d1 + d2)")
+        var d1: [String: Int] = [:]
+        _ = try? services.index.db.stmt(
+            "SELECT state, COUNT(*) FROM jobs WHERE doc_id='d1' GROUP BY state")
+            .each { d1[$0.string(0) ?? "?"] = $0.int(1) }
+        XCTAssertEqual(d1["pending"] ?? 0, 1, "exactly one d1 row resurrected")
+        XCTAssertEqual(d1["failed"] ?? 0, 1, "the other d1 row stays failed")
+        // retryFailedJob skips a doc that already has an unfinished (pending) job
+        var d1FailedId = -1
+        _ = try? services.index.db.stmt(
+            "SELECT id FROM jobs WHERE doc_id='d1' AND state='failed'")
+            .each { d1FailedId = $0.int(0) }
+        XCTAssertFalse(services.index.retryFailedJob(d1FailedId),
+                       "a doc with an unfinished job is not retried again")
+    }
+
+    /// 应改 8: the frontmatter records the SAME embedding model the vectors
+    /// were written with (captured once at flow start), not a re-fetched
+    /// provider that a mid-run settings save may have swapped.
+    func testFrontmatterRecordsTheEmbedModelUsedForVectors() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        s.embedding.model = "stub-embed"
+        s.embedding.base_url = "http://stub.test/v1"
+        let services = try AppServices(settings: s)
+        services.gateway.setProvider(StubEmbed())   // StubEmbed.model = "stub-embed"
+        try services.lib.writeNew(id: "d1", title: "苹果", sourceType: "file",
+                                  source: "/src/d1", body: Data("苹果 水果".utf8))
+        try services.indexer!.sweepInbox()
+        let r = services.indexer!.run()
+        XCTAssertEqual(r.processed, 1, "the doc indexed under the captured embed model")
+        let doc = try XCTUnwrap(services.indexer!.findDocument("d1"))
+        let fm = try XCTUnwrap(Frontmatter.parse(try Data(contentsOf: doc.url)))
+        XCTAssertEqual(fm.string("embedding_model"), "stub-embed",
+                       "frontmatter uses the captured embed model")
+        var vecModel = ""
+        _ = try? services.index.db.stmt("""
+            SELECT v.model FROM vectors v JOIN chunks c ON c.id = v.chunk_id
+            WHERE c.doc_id='d1'
+            """).each { vecModel = $0.string(0) ?? "" }
+        XCTAssertEqual(vecModel, "stub-embed", "vectors written under the same model")
+        XCTAssertEqual(services.index.embeddingModel, "stub-embed")
+    }
+
+    /// 小问题: enqueueJob throws instead of swallowing a jobs-table write
+    /// failure (disk full), so the scheduler can surface it and retry later.
+    func testEnqueueJobSurfacesWriteFailure() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        let services = try AppServices(settings: s)
+        try services.index.db.exec("""
+            CREATE TRIGGER fail_ins BEFORE INSERT ON jobs
+            BEGIN SELECT RAISE(ABORT, 'disk full'); END
+            """)
+        XCTAssertThrowsError(try services.index.enqueueJob(docId: "d1", stage: "process",
+                                                           payload: "/p"))
+    }
+
+    /// 小问题: only a CONFIRMED-corrupt open is rebuilt — a permission/IO error
+    /// must leave the user's file alone.
+    func testIsCorruptionDistinguishesOpenErrors() {
+        let corrupt = NSError(domain: "sqlite", code: 26,
+                              userInfo: [NSLocalizedDescriptionKey: "file is not a database"])
+        let denied = NSError(domain: "sqlite", code: 14,
+                             userInfo: [NSLocalizedDescriptionKey: "unable to open database file"])
+        XCTAssertTrue(AppServices.isCorruption(corrupt))
+        XCTAssertFalse(AppServices.isCorruption(denied))
+    }
+
+    /// 小问题: a corrupt embedding cache is backed up AND its -wal/-shm
+    /// sidecars move with it, so a stale WAL never re-poisons the rebuild.
+    func testCorruptCacheRebuildMovesSidecars() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        let lib = LibraryStore(root: root)
+        try lib.ensureDirs()
+        let cachePath = lib.indexDir.appendingPathComponent("embcache.sqlite").path
+        try Data("this is not a sqlite database".utf8).write(to: URL(fileURLWithPath: cachePath))
+        try Data("wal".utf8).write(to: URL(fileURLWithPath: cachePath + "-wal"))
+        // AppServices must not throw — the cache is rebuilt, the index is fine
+        _ = try AppServices(settings: s)
+        let names = try FileManager.default.contentsOfDirectory(
+            at: lib.indexDir, includingPropertiesForKeys: nil).map { $0.lastPathComponent }
+        XCTAssertTrue(names.contains { $0.hasPrefix("embcache.sqlite.corrupt-") },
+                      "the corrupt main file was backed up")
+        XCTAssertTrue(names.contains { $0.hasPrefix("embcache.sqlite.corrupt-") && $0.hasSuffix("-wal") },
+                      "the -wal sidecar moved with it")
+    }
+
     // MARK: fixtures
+
+    /// Thread-safe increment counter (the concurrency test's vector-query
+    /// counter is bumped from a background queue and read after the group
+    /// settles — a plain Int would be a TSan data race).
+    private final class BumpCounter {
+        private let lock = NSLock()
+        private var n = 0
+        func bump() { lock.lock(); n += 1; lock.unlock() }
+        var value: Int { lock.lock(); defer { lock.unlock() }; return n }
+    }
 
     private func waitUntil(_ cond: () -> Bool, _ message: String,
                            timeout: TimeInterval = 10) {

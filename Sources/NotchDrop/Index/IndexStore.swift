@@ -309,8 +309,19 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
     /// Retry a failed job: back to pending with a fresh attempt budget.
     /// next_at follows the injectable clock (review: it used Date() while
     /// the scheduler ran on a fake clock — the job never came due).
+    ///
+    /// S1 review#2 应改 6: a doc that already has an unfinished (pending /
+    /// running) job is NOT resurrected here either — retrying one of its two
+    /// stale failed rows would otherwise process the same doc twice.
     @discardableResult
     func retryFailedJob(_ id: Int) -> Bool {
+        var busy = false
+        _ = try? db.stmt("""
+            SELECT EXISTS(SELECT 1 FROM jobs
+                          WHERE doc_id=(SELECT doc_id FROM jobs WHERE id=?)
+                            AND state IN ('pending','running') AND id<>?)
+            """).bind(1, id).bind(2, id).each { busy = $0.int(0) != 0 }
+        guard !busy else { return false }
         let n = (try? db.stmt("""
         UPDATE jobs SET state='pending', attempts=0, next_at=?, last_error=''
         WHERE id=? AND state='failed'
@@ -388,8 +399,11 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
 
     struct Job { var id: Int; var docId: String; var stage: String; var payload: String? }
 
-    func enqueueJob(docId: String, stage: String, payload: String? = nil) {
-        _ = try? db.stmt("INSERT INTO jobs(doc_id,stage,state,attempts,next_at,payload) VALUES(?,?,?,0,?,?)")
+    /// S1 review#2 小问题: throws instead of swallowing — when the disk is
+    /// full the new file must surface the failure (and get a delayed retry),
+    /// not vanish silently.
+    func enqueueJob(docId: String, stage: String, payload: String? = nil) throws {
+        try db.stmt("INSERT INTO jobs(doc_id,stage,state,attempts,next_at,payload) VALUES(?,?,?,0,?,?)")
             .bind(1, docId).bind(2, stage).bind(3, "pending")
             .bind(4, nowEpoch()).bind(5, payload).run()
     }
@@ -432,11 +446,22 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
 
     /// Review #2: the settings-change event resurrects failed jobs ONCE
     /// (the user's per-job retry stays retryFailedJob). Returns the count.
+    ///
+    /// S1 review#2 应改 6: the old version resurrected EVERY failed row, so a
+    /// doc left two stale failed rows by an older build was processed twice.
+    /// Now at most one row per doc (the newest failure, MAX(id)), and only
+    /// when the doc has no unfinished (pending/running) job already.
     @discardableResult
     func resurrectFailedJobs() -> Int {
         (try? db.stmt("""
             UPDATE jobs SET state='pending', attempts=0, next_at=?, last_error=''
-            WHERE state='failed'
+            WHERE id IN (
+                SELECT MAX(id) FROM jobs
+                WHERE state='failed'
+                  AND doc_id NOT IN (
+                      SELECT doc_id FROM jobs WHERE state IN ('pending','running'))
+                GROUP BY doc_id
+            )
             """).bind(1, nowEpoch()).run()) ?? 0
     }
 

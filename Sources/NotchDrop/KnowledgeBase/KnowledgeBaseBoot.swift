@@ -44,8 +44,11 @@ func makeIndexFailureModel(_ reason: String) -> KnowledgeBaseModel {
 /// (controller.run() → wireLibrary → trigger), so no pass can complete
 /// before the window is listening.
 func wireIndexingToKB(services: AppServices, model: KnowledgeBaseModel) {
+    // S1 review#2 必改 2: hand the WHOLE result to refreshAfterIndexing so it
+    // can tell "this round had a write error" (keep the banner) from "a round
+    // moved nothing" (refresh nothing) — the old moved:Int sum lost both.
     services.scheduler?.onPass = { [weak model] r in
-        model?.refreshAfterIndexing(moved: r.processed + r.skipped + r.failed + r.canceled)
+        model?.refreshAfterIndexing(r)
     }
     services.scheduler?.onError = { [weak model] msg in
         model?.dispatchMain { model?.indexerError = msg }

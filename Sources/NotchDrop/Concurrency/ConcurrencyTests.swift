@@ -109,7 +109,7 @@ private final class IdBox {
     func all() -> [String] { lock.lock(); defer { lock.unlock() }; return xs }
 }
 
-func runConcurrencytest() -> Int32 {
+func runConcurrencytest() throws -> Int32 {
     var fails = 0
     func check(_ name: String, _ cond: Bool) {
         print("\(cond ? "ok  " : "FAIL") \(name)")
@@ -160,7 +160,7 @@ func runConcurrencytest() -> Int32 {
     var revIds: [String] = []
     for i in 0..<60 { opIds.append(addDoc(title: "ConcOp\(i)", body: "回收 操作 测试 opnum\(i) 文档", source: "/src/op\(i)")) }
     for i in 0..<20 { revIds.append(addDoc(title: "ConcRev\(i)", body: "待整理 复核 测试 revnum\(i) 文档", source: "/src/rev\(i)")) }
-    indexer.sweepInbox()
+    try indexer.sweepInbox()
     let rPre = indexer.run(limit: 200)
     check("0 pre-corpus processed 80", rPre.processed == 80)
     check("0 review queue non-empty", !review.reviewQueue().isEmpty)
@@ -187,11 +187,11 @@ func runConcurrencytest() -> Int32 {
             let id = addDoc(title: "ConcDoc\(i)", body: "并发入库 测试 docnum\(i) 文档", source: "/src/conc\(i)")
             ingestBox.append(id)
             if i % 10 == 9 {
-                indexer.sweepInbox()
+                try? indexer.sweepInbox()
                 _ = indexer.run(limit: 30)
             }
         }
-        indexer.sweepInbox()
+        try? indexer.sweepInbox()
         _ = indexer.run(limit: 500)
         ingestSem.signal()
     }
@@ -265,7 +265,7 @@ func runConcurrencytest() -> Int32 {
         for i in 0..<RACE_DEL {
             let id = addDoc(title: "ConcDel\(i)", body: "并发竞赛 racenum\(i) 文档", source: "/src/race\(i)")
             // enqueue directly (no sweep needed), then delete immediately.
-            if let p = raceFilePath(id) { idx.enqueueJob(docId: id, stage: "process", payload: p) }
+            if let p = raceFilePath(id) { try? idx.enqueueJob(docId: id, stage: "process", payload: p) }
             if trash.delete(docId: id) { raceBox.append(id) } else { raceFailBox.append(id) }
         }
         // (2) cancel-running: wait until the job is claimed and enrich is
@@ -273,7 +273,7 @@ func runConcurrencytest() -> Int32 {
         for i in 0..<RACE_SLOW {
             let n = RACE_DEL + i
             let id = addDoc(title: "ConcSlow\(i)", body: "并发慢跑 racenum\(n) 文档", source: "/src/race\(n)")
-            if let p = raceFilePath(id) { idx.enqueueJob(docId: id, stage: "process", payload: p) }
+            if let p = raceFilePath(id) { try? idx.enqueueJob(docId: id, stage: "process", payload: p) }
             // Wait for the ingest thread's run() to claim the job (≤500ms;
             // on timeout the delete cancels a pending job — still valid).
             for _ in 0..<500 {
@@ -303,7 +303,7 @@ func runConcurrencytest() -> Int32 {
 
     // Drain anything left (restore jobs enqueued near the end).
     for _ in 0..<10 {
-        indexer.sweepInbox()
+        try indexer.sweepInbox()
         let r = indexer.run(limit: 300)
         if r.processed == 0 && r.failed == 0 && r.skipped == 0 { break }
     }
@@ -385,7 +385,7 @@ func runConcurrencytest() -> Int32 {
     for id in restoreBatch { if trash.restore(docId: id) { restored += 1 } }
     check("3 restore batch ok", restored == restoreBatch.count)
     for _ in 0..<10 {
-        indexer.sweepInbox()
+        try indexer.sweepInbox()
         let r = indexer.run(limit: 300)
         if r.processed == 0 && r.failed == 0 && r.skipped == 0 { break }
     }
@@ -405,7 +405,7 @@ func runConcurrencytest() -> Int32 {
         for case let f as URL in en where f.pathExtension == "md" {
             guard let data = try? Data(contentsOf: f), let fm = Frontmatter.parse(data),
                   let id = fm.string("id") else { continue }
-            idx.enqueueJob(docId: id, stage: "process", payload: f.path)
+            try idx.enqueueJob(docId: id, stage: "process", payload: f.path)
         }
     }
     let rRe = indexer.run(limit: 500)

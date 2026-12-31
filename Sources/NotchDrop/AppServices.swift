@@ -43,23 +43,33 @@ final class AppServices {
     /// "file" mode together with the indexer.
     let scheduler: IndexScheduler?
 
-    /// Load the matrix for `model` from the index (batched reads, no long
-    /// lock) — used at init and when the embedding model changes (review
-    /// #4: the matrix switches WITH the gateway, old-model rows cleared).
+    /// Load the matrix for `model` from the index — used at init and when the
+    /// embedding model changes (review #4: the matrix switches WITH the
+    /// gateway, old-model rows cleared).
+    ///
+    /// S1 review#3-3a: the WHOLE switch (reset → query → loadAll) runs inside
+    /// ONE `index.db.critical`. The old code did it lock-free, so an indexer
+    /// thread that had just checked `vectors.model == model` could have the
+    /// matrix cleared and swapped underneath it, writing the old model's
+    /// vectors into the new matrix; and a document written between the query
+    /// and loadAll was overwritten by the stale snapshot (gone until restart,
+    /// or a deleted doc reappearing). Lock order stays database → matrix.
     func reloadMatrix(model: String) {
-        vectors.reset(model: model)
-        guard !model.isEmpty else { return }
-        var loaded: [(id: Int, vec: [Float])] = []
-        do {
-            try index.db.stmt("SELECT chunk_id, vec FROM vectors WHERE model=?")
-                .bind(1, model).each { row in
-                    guard let blob = row.data(1) else { return }
-                    loaded.append((row.int(0), EmbeddingCache.decode(blob, dim: blob.count / 4)))
-                }
-        } catch {
-            debugLog("AppServices: matrix reload failed for \(model): \(error)")
+        index.db.critical {
+            vectors.reset(model: model)
+            guard !model.isEmpty else { return }
+            var loaded: [(id: Int, vec: [Float])] = []
+            do {
+                try index.db.stmt("SELECT chunk_id, vec FROM vectors WHERE model=?")
+                    .bind(1, model).each { row in
+                        guard let blob = row.data(1) else { return }
+                        loaded.append((row.int(0), EmbeddingCache.decode(blob, dim: blob.count / 4)))
+                    }
+            } catch {
+                debugLog("AppServices: matrix reload failed for \(model): \(error)")
+            }
+            if !loaded.isEmpty { vectors.loadAll(vectors: loaded) }
         }
-        if !loaded.isEmpty { vectors.loadAll(vectors: loaded) }
     }
 
     /// The one directory resolution: NOTCH_LIBRARY_DIR env → settings
@@ -85,13 +95,23 @@ final class AppServices {
         index.libraryRoot = lib.root
         // Review (小问题): a CORRUPT embedding cache is rebuildable — back
         // it up and start fresh instead of failing the whole assembly (the
-        // index is user data; the cache is not).
+        // index is user data; the cache is not). S1 review#2 小问题: only a
+        // CONFIRMED-corrupt open is rebuilt — a permission/IO error must not
+        // move the user's file aside. The -wal/-shm sidecars go with it so a
+        // stale WAL never re-poisons the fresh rebuild.
         let cachePath = lib.indexDir.appendingPathComponent("embcache.sqlite").path
         do {
             self.embCache = try EmbeddingCache(path: cachePath)
         } catch {
+            guard Self.isCorruption(error) else { throw error }
             let backup = cachePath + ".corrupt-\(Int(Date().timeIntervalSince1970))"
             try? FileManager.default.moveItem(atPath: cachePath, toPath: backup)
+            for suffix in ["-wal", "-shm"] {
+                let p = cachePath + suffix
+                if FileManager.default.fileExists(atPath: p) {
+                    try? FileManager.default.moveItem(atPath: p, toPath: backup + suffix)
+                }
+            }
             debugLog("AppServices: embedding cache corrupted — backed up to \(backup), rebuilding")
             self.embCache = try EmbeddingCache(path: cachePath)
         }
@@ -158,14 +178,36 @@ final class AppServices {
         // Review #4: an embedding-model change switches the matrix with
         // the gateway — cleared and reloaded for the new model. In-flight
         // indexing is model-guarded (IndexerService), so old-model results
-        // never land in the new matrix.
+        // never land in the new matrix. S1 review#3-3b: the model comparison
+        // reads vectors.currentModel UNDER the matrix lock (was a bare
+        // `vectors.model`, racing reset()).
         let newModel = gateway.provider("embedding").model
-        if newModel != vectors.model {
+        if newModel != vectors.currentModel {
             reloadMatrix(model: newModel)
         }
         // Review #2: a settings change is an explicit event — it resurrects
         // failed jobs once (the user's per-job retry stays retryFailedJob).
         _ = index.resurrectFailedJobs()
         scheduler?.trigger()
+    }
+
+    /// S1 review#2 应改 5: saveAll used to call applySettings ON THE MAIN
+    /// THREAD — and applySettings runs resurrectFailedJobs() (a DB write) and,
+    /// on a model change, reloadMatrix() (reads EVERY vector out of the DB).
+    /// While an indexing pass holds db.critical that froze the UI. Both now
+    /// run on ONE serial background queue, so consecutive saves are applied in
+    /// order and the last one wins.
+    private let settingsQueue = DispatchQueue(label: "io.lovsld.notchdrop.settings",
+                                              qos: .utility)
+    func applySettingsOnBackground(_ s: AppSettings) {
+        settingsQueue.async { [weak self] in self?.applySettings(s) }
+    }
+
+    /// True when an open error means the file is CORRUPT (vs. a permission /
+    /// IO problem that must leave the file alone).
+    static func isCorruption(_ error: Error) -> Bool {
+        let m = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        return m.contains("not a database") || m.contains("file is encrypted")
+            || m.contains("malformed")
     }
 }

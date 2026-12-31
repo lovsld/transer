@@ -255,6 +255,14 @@ final class ModelGateway {
     private var _settings: AppSettings
     private weak var usageStore: IndexStore?
 
+    /// S1 review#3-3e: injectable provider construction (tests). When set,
+    /// provider() builds through this factory instead of
+    /// OpenAICompatibleProvider — the concurrency test returns a same-dim
+    /// fake per model name so embeddings stay configured across every
+    /// applySettings switch (the old StubEmbed was cleared on the first
+    /// switch, leaving the matrix writes / topK unexercised).
+    var providerFactory: ((String, CapabilitySettings) -> ModelProvider)?
+
     var settings: AppSettings { lock.lock(); defer { lock.unlock() }; return _settings }
 
     init(settings: AppSettings = SettingsStore.load(), usageStore: IndexStore? = nil) {
@@ -273,14 +281,20 @@ final class ModelGateway {
 
     func provider(_ capability: String) -> ModelProvider {
         lock.lock()
+        // S1 review#3-3c: construct INSIDE the lock. The old code read the
+        // settings, unlocked, built, then relocked to install — a concurrent
+        // updateSettings in that window left `providers` empty, so the
+        // STALE-config provider got installed and stayed until the next save.
+        // OpenAICompatibleProvider's init is plain assignment (no I/O), so
+        // holding the lock across it is safe.
         if let p = providers[capability] { lock.unlock(); return p }
         let capSettings = Self.settings(for: capability, in: _settings)
-        lock.unlock()
-        let p = OpenAICompatibleProvider(capability: capability, settings: capSettings)
-        lock.lock()
-        // Double-check: a concurrent setProvider/updateSettings may have
-        // installed one while this thread was building.
-        if let existing = providers[capability] { lock.unlock(); return existing }
+        let p: ModelProvider
+        if let factory = providerFactory {
+            p = factory(capability, capSettings)
+        } else {
+            p = OpenAICompatibleProvider(capability: capability, settings: capSettings)
+        }
         providers[capability] = p
         lock.unlock()
         return p

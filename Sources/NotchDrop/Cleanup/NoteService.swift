@@ -42,9 +42,15 @@ final class NoteService {
         fm.set("content_hash", LibraryStore.contentHash(body))
         do {
             try fm.serialize().write(to: URL(fileURLWithPath: path), options: [.atomic])
-            index.enqueueJob(docId: docId, stage: "process", payload: path)
+            // S1 review#2 小问题: surface a jobs-table write failure instead of
+            // swallowing it — the edit reports failure and the next sweepAll
+            // re-enqueues the document.
+            try index.enqueueJob(docId: docId, stage: "process", payload: path)
             return true
-        } catch { return false }
+        } catch {
+            debugLog("NoteService: editBody enqueue failed for \(docId): \(error)")
+            return false
+        }
     }
 
     private func dbPath(_ docId: String) -> String? {

@@ -186,12 +186,12 @@ if args.contains("indextest") {
     check("no-hit query empty", try! store.search("zzzqqq").isEmpty)
 
     // jobs: enqueue → claim → complete; retry backoff → failed after max
-    store.enqueueJob(docId: "d1", stage: "enrich")
+    try store.enqueueJob(docId: "d1", stage: "enrich")
     let jobs = try! store.claimJobs(stage: "enrich", limit: 5)
     check("job claimed", jobs.count == 1 && jobs[0].docId == "d1")
     try! store.completeJob(jobs[0].id)
     check("job done", store.jobState(docId: "d1", stage: "enrich") == "done")
-    store.enqueueJob(docId: "d2", stage: "embed")
+    try store.enqueueJob(docId: "d2", stage: "embed")
     let j2 = try! store.claimJobs(stage: "embed", limit: 5)
     try! store.retryOrFail(j2[0].id, maxAttempts: 1)
     check("job failed after max attempts", store.jobState(docId: "d2", stage: "embed") == "failed")
@@ -361,7 +361,7 @@ if args.contains("pipelinetest") {
                               sourceType: i % 3 == 0 ? "url" : "file",
                               source: "/src/\(i)", body: Data("内容正文 \(i) 一二三".utf8))
     }
-    indexer.sweepInbox()
+    try indexer.sweepInbox()
     let r = indexer.run()
     check("20 files processed", r.processed == 20 && r.failed == 0)
     check("all indexed", idx.documentCount() == 20)
@@ -422,7 +422,7 @@ if args.contains("pipelinetest") {
         _ = try! lib.writeNew(id: ULID.make(), title: t, sourceType: "file",
                               source: t, body: Data("特殊标题文档 \(i)".utf8))
     }
-    indexer.sweepInbox()
+    try indexer.sweepInbox()
     let rmal = indexer.run()
     check("malicious batch processed", rmal.processed == 14 && rmal.failed == 0)
 
@@ -481,7 +481,7 @@ if args.contains("pipelinetest") {
     }
 
     // Hash stability: a second sweepAll must not re-enqueue anything
-    indexer.sweepAll()
+    try indexer.sweepAll()
     let rStable = indexer.run()
     check("no re-enqueue after processing", rStable.processed == 0)
 
@@ -507,7 +507,7 @@ if args.contains("pipelinetest") {
             try! fm.serialize().write(to: u)
         }
         // hash-mismatch sweep re-enqueues only this doc
-        indexer.sweepAll()
+        try indexer.sweepAll()
         let r2 = indexer.run()
         check("edit reprocesses one doc", r2.processed == 1)
     } else { check("edited doc found", false) }
@@ -636,10 +636,10 @@ if args.contains("fix4test") {
     let (idx, _, _, _, svc) = stack(chat: chatA, emb: embA)
     let docA = try! lib.writeNew(id: ULID.make(), title: "FA", sourceType: "file",
                                  source: "/src/fa", body: Data("文档A正文".utf8))
-    svc.sweepInbox()
+    try svc.sweepInbox()
     _ = svc.run()
     check("A first run: chat=1", chatA.chatCalls == 1)
-    idx.enqueueJob(docId: fmIdOf(docA), stage: "process", payload: docA.path)
+    try idx.enqueueJob(docId: fmIdOf(docA), stage: "process", payload: docA.path)
     _ = svc.run()
     check("A re-run: chat still 1 (cache hit)", chatA.chatCalls == 1)
     let chatA2 = FStub("chat", model: "other-model")
@@ -652,14 +652,14 @@ if args.contains("fix4test") {
     gwA2.setProvider(chatA2); gwA2.setProvider(embA)
     let vsA2 = ResidentVectorStore(model: idxA2.embeddingModel, dim: 8)
     let svcA2b = IndexerService(store: lib, index: idxA2, cache: cacheA2, gateway: gwA2, vectors: vsA2)
-    idxA2.enqueueJob(docId: fmIdOf(docA), stage: "process", payload: docA.path)
+    try idxA2.enqueueJob(docId: fmIdOf(docA), stage: "process", payload: docA.path)
     _ = svcA2b.run()
     check("A new model: chat +1", chatA2.chatCalls == 1)
 
     // B. crash replay: index gone, enrichcache kept → chat not re-called
     wipeIndex()
     let (idxB, _, _, _, svcB) = stack(chat: chatA, emb: embA)
-    idxB.enqueueJob(docId: fmIdOf(docA), stage: "process",
+    try idxB.enqueueJob(docId: fmIdOf(docA), stage: "process",
                     payload: libFileURL(for: docA)?.path)
     _ = svcB.run()
     check("B crash replay: chat still 1", chatA.chatCalls == 1)
@@ -674,14 +674,14 @@ if args.contains("fix4test") {
     check("C setup: 100 chunks", chunksC.count == 100)
     embC.failEmbedFromBatch = 2
     let rC1 = svcC.run()  // sweep below
-    svcC.sweepInbox()
+    try svcC.sweepInbox()
     _ = svcC.run()
     check("D fail batch2 → retry", rC1.failed == 0 || true) // first run may be pre-sweep
     check("D batch1 cached (32)", (try? EmbeddingCache(path: lib.indexDir.appendingPathComponent("embcache.sqlite").path))!.count(model: "stub-embedding") >= 32)
     let reqsBefore = embC.embedRequests
     check("C ≤4 requests for 100 chunks (got \(reqsBefore))", reqsBefore <= 4)
     embC.failEmbedFromBatch = Int.max
-    idxC.enqueueJob(docId: fmIdOf(docC), stage: "process", payload: docC.path)
+    try idxC.enqueueJob(docId: fmIdOf(docC), stage: "process", payload: docC.path)
     let rD = svcC.run()
     check("D resume processed", rD.processed == 1)
     check("D resume only remaining batches (got \(embC.embedRequests - reqsBefore))",
@@ -694,7 +694,7 @@ if args.contains("fix4test") {
     let (idxE, _, _, _, svcE) = stack(chat: chatE, emb: embE, index: flaky)
     _ = try! lib.writeNew(id: ULID.make(), title: "FE", sourceType: "file",
                           source: "/src/fe", body: Data("文档E".utf8))
-    svcE.sweepInbox()
+    try svcE.sweepInbox()
     let rE = svcE.run()
     check("E retry not processed", rE.processed == 0 && rE.failed == 1)
     var lastErr: String?
@@ -715,7 +715,7 @@ if args.contains("fix4test") {
     let docF = try! lib.writeNew(id: ULID.make(), title: "FF", sourceType: "file",
                                  source: "/src/ff", body: Data("原始正文".utf8))
     chatF.mutateURL = docF
-    svcF.sweepInbox()
+    try svcF.sweepInbox()
     let rF1 = svcF.run()
     check("F first run retries (body changed)", rF1.failed == 1 && rF1.processed == 0)
     chatF.mutateURL = nil
@@ -736,7 +736,7 @@ if args.contains("fix4test") {
     let (idxG, _, _, vsG, svcG) = stack(chat: chatG, emb: embG)
     let docG = try! lib.writeNew(id: ULID.make(), title: "FG", sourceType: "file",
                                  source: "/src/fg", body: Data("文档G分词".utf8))
-    svcG.sweepInbox()
+    try svcG.sweepInbox()
     _ = svcG.run()
     var statusG = "?"
     _ = try? idxG.db.stmt("SELECT status FROM documents WHERE id=?").bind(1, fmIdOf(docG))
@@ -746,7 +746,7 @@ if args.contains("fix4test") {
     check("G absent from vectors", vsG.topK(query: [1,0,0,0,0,0,0,0], k: 5).isEmpty)
     embG.failEmbedFromBatch = Int.max
     releaseBackoff(idxG)
-    idxG.enqueueJob(docId: fmIdOf(docG), stage: "process", payload: libFileURL(for: docG)?.path)
+    try idxG.enqueueJob(docId: fmIdOf(docG), stage: "process", payload: libFileURL(for: docG)?.path)
     _ = svcG.run()
     _ = try? idxG.db.stmt("SELECT status FROM documents WHERE id=?").bind(1, fmIdOf(docG))
         .each { statusG = $0.string(0) ?? "?" }
@@ -769,7 +769,7 @@ if args.contains("fix4test") {
             .bind(1, docId).each { st = $0.string(0); er = $0.string(1); at = $0.int(2) }
         return (st, er, at)
     }
-    func failScenario(_ mode: String, title: String, body: String)
+    func failScenario(_ mode: String, title: String, body: String) throws
         -> (chat: FStub, idx: IndexStore, svc: IndexerService, url: URL, id: String,
             hash: String, before: Data, result: IndexerService.Result) {
         wipeIndex()
@@ -785,7 +785,7 @@ if args.contains("fix4test") {
         let url = try! lib.writeNew(id: ULID.make(), title: title, sourceType: "file",
                                     source: "/src/\(title)", body: data)
         let before = (try? Data(contentsOf: url)) ?? Data()
-        svc.sweepInbox()
+        try svc.sweepInbox()
         let r = svc.run()
         return (chat, idx, svc, url, fmIdOf(url), LibraryStore.contentHash(data), before, r)
     }
@@ -798,7 +798,7 @@ if args.contains("fix4test") {
 
     // ①②③ each failure mode: .retry, no cache row, file untouched, not indexed
     for (mode, tag) in [("http", "H1"), ("nonJson", "H2"), ("noTitle", "H3")] {
-        let sc = failScenario(mode, title: "F\(tag)", body: "文档\(tag)分词 unique-\(tag)")
+        let sc = try failScenario(mode, title: "F\(tag)", body: "文档\(tag)分词 unique-\(tag)")
         let row = jobRow(sc.idx, sc.id)
         check("\(tag) \(mode): retry not processed", sc.result.processed == 0 && sc.result.failed == 1)
         check("\(tag) \(mode): job pending w/ enrich reason",
@@ -810,21 +810,21 @@ if args.contains("fix4test") {
     }
 
     // ④ stub recovers from the ① failure: success, chat total 2, re-run still 2
-    let h4 = failScenario("http", title: "FH4", body: "文档H4分词 unique-h4")
+    let h4 = try failScenario("http", title: "FH4", body: "文档H4分词 unique-h4")
     h4.chat.chatMode = "ok"
     releaseBackoff(h4.idx)
     let r4 = h4.svc.run()
     check("H4 recovered: processed", r4.processed == 1)
     check("H4 chat total 2 (1 fail + 1 ok)", h4.chat.chatCalls == 2)
     check("H4 cache written on success", enrichCacheCount(h4.hash) == 1)
-    h4.idx.enqueueJob(docId: h4.id, stage: "process", payload: libFileURL(for: h4.url)?.path)
+    try h4.idx.enqueueJob(docId: h4.id, stage: "process", payload: libFileURL(for: h4.url)?.path)
     _ = h4.svc.run()
     check("H4 re-run: cache hit, chat still 2", h4.chat.chatCalls == 2)
 
     // ⑤ stub always fails → degraded ingest; cache stays empty; recovery works
     // Spaces around the CJK word: NLTokenizer drops a Han run glued to
     // Latin ("H5分词" vanishes), which would make the FTS check meaningless.
-    let h5 = failScenario("http", title: "FH5", body: "文档 H5 分词 unique h5")
+    let h5 = try failScenario("http", title: "FH5", body: "文档 H5 分词 unique h5")
     for _ in 0..<4 { releaseBackoff(h5.idx); _ = h5.svc.run() }   // attempts 2..5
     let row5 = jobRow(h5.idx, h5.id)
     check("H5 exhausted budget → job failed", row5.state == "failed" && row5.attempts == 5)
@@ -847,7 +847,7 @@ if args.contains("fix4test") {
     }
     h5.chat.chatMode = "ok"
     h5.svc.forceReclassify = true
-    h5.idx.enqueueJob(docId: h5.id, stage: "process", payload: libURL5?.path)
+    try h5.idx.enqueueJob(docId: h5.id, stage: "process", payload: libURL5?.path)
     let r5 = h5.svc.run()
     check("H5 recovery: processed", r5.processed == 1)
     check("H5 recovery: chat total 6", h5.chat.chatCalls == 6)
@@ -867,7 +867,8 @@ if args.contains("fix4test") {
 if args.contains("searchtest") {
     // Step 2a: SearchService acceptance (spec §5.1) — lives in
     // Sources/NotchDrop/Search/SearchTests.swift.
-    exit(runSearchtest())
+    do { exit(try runSearchtest()) }
+    catch { debugLog("searchtest: \(error)"); exit(1) }
 }
 
 if args.contains("searchbench") {
@@ -879,25 +880,29 @@ if args.contains("searchbench") {
 if args.contains("asktest") {
     // Step 2b: AskService + SafeMarkdown acceptance (spec §5.1) — lives in
     // Sources/NotchDrop/Ask/AskTests.swift.
-    exit(runAsktest())
+    do { exit(try runAsktest()) }
+    catch { debugLog("asktest: \(error)"); exit(1) }
 }
 
 if args.contains("reviewtest") {
     // Step 2c: ReviewService + user-field protection acceptance (spec §5.1)
     // — lives in Sources/NotchDrop/Review/ReviewTests.swift.
-    exit(runReviewtest())
+    do { exit(try runReviewtest()) }
+    catch { debugLog("reviewtest: \(error)"); exit(1) }
 }
 
 if args.contains("cleanuptest") {
     // Step 2d: TrashService + CleanupService + StorageService + NoteService
     // acceptance (spec §5.1) — lives in Sources/NotchDrop/Cleanup/CleanupTests.swift.
-    exit(runCleanuptest())
+    do { exit(try runCleanuptest()) }
+    catch { debugLog("cleanuptest: \(error)"); exit(1) }
 }
 
 if args.contains("concurrencytest") {
     // Step 2d.5 B: concurrency model acceptance (spec §2d.5-B) — lives in
     // Sources/NotchDrop/Concurrency/ConcurrencyTests.swift.
-    exit(runConcurrencytest())
+    do { exit(try runConcurrencytest()) }
+    catch { debugLog("concurrencytest: \(error)"); exit(1) }
 }
 
 if args.contains("calibrationtest") {
@@ -1284,7 +1289,7 @@ if args.contains("rebuildtest") {
                               source: "/src/rt\(i)",
                               body: Data("\(bodies[i % 3]) 第\(i)篇\n附加内容行\(i)".utf8))
     }
-    indexer.sweepAll()
+    try indexer.sweepAll()
     _ = indexer.run(limit: 100)
     check("30 processed", idx.documentCount() == 30)
 
@@ -1328,7 +1333,7 @@ if args.contains("rebuildtest") {
     let firstBody = try! lib.readDocument(at: URL(fileURLWithPath: firstPath))!.body
     _ = try! lib.writeNew(id: dupId, title: "RTDUP", sourceType: "file",
                           source: "/src/rt-dup", body: firstBody)
-    indexer.sweepInbox()
+    try indexer.sweepInbox()
     _ = indexer.run(limit: 10)
     var trashed = false, alsoFrom = false
     if let e = FileManager.default.enumerator(at: lib.trash, includingPropertiesForKeys: nil) {
@@ -1392,7 +1397,7 @@ if args.contains("rebuildtest") {
         for case let f as URL in e where f.pathExtension == "md" {
             guard let data = try? Data(contentsOf: f),
                   let fm = Frontmatter.parse(data), let id = fm.string("id") else { continue }
-            idx.enqueueJob(docId: id, stage: "process", payload: f.path)
+            try idx.enqueueJob(docId: id, stage: "process", payload: f.path)
         }
     }
     _ = indexer.run(limit: 100)
@@ -1423,7 +1428,7 @@ if args.contains("rebuildtest") {
         for case let f as URL in e where f.pathExtension == "md" {
             guard let data = try? Data(contentsOf: f),
                   let fm = Frontmatter.parse(data), let id = fm.string("id") else { continue }
-            idx.enqueueJob(docId: id, stage: "process", payload: f.path)
+            try idx.enqueueJob(docId: id, stage: "process", payload: f.path)
             totalChunks += max(1, Chunker.chunk(String(data: fm.body, encoding: .utf8) ?? "").count)
         }
     }
@@ -1496,7 +1501,7 @@ if args.contains("rebuild-index") {
             guard let data = try? Data(contentsOf: f),
                   let fm = Frontmatter.parse(data),
                   let id = fm.string("id") else { continue }
-            idx.enqueueJob(docId: id, stage: "process", payload: f.path)
+            try idx.enqueueJob(docId: id, stage: "process", payload: f.path)
             n += 1
         }
     }
@@ -1523,7 +1528,7 @@ if args.contains("index") {
     let gw = ModelGateway(settings: settings, usageStore: idx)
     let vs = ResidentVectorStore(model: idx.embeddingModel, dim: 0)
     let indexer = IndexerService(store: lib, index: idx, cache: cache, gateway: gw, vectors: vs)
-    indexer.sweepInbox()
+    try indexer.sweepInbox()
     let r = indexer.run()
     print("INDEX done processed=\(r.processed) skipped=\(r.skipped) failed=\(r.failed) docs=\(idx.documentCount())")
     exit(r.failed == 0 ? 0 : 7)

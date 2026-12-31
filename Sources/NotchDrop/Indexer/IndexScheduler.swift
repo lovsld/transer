@@ -84,8 +84,14 @@ final class IndexScheduler {
         var agg = IndexerService.Result()
         repeat {
             // sweepInbox picks up files that landed without a trigger (the
-            // crash window between writeNew and the next trigger).
-            indexer.sweepInbox()
+            // crash window between writeNew and the next trigger). S1 review#2
+            // 小问题: a jobs-table write failure here stops the loop and is
+            // surfaced like any other writeError (delayed wake + banner).
+            do { try indexer.sweepInbox() }
+            catch {
+                agg.writeError = "sweepInbox: \(error.localizedDescription)"
+                break
+            }
             let r = indexer.run()
             agg.processed += r.processed
             agg.skipped += r.skipped
@@ -128,6 +134,18 @@ final class IndexScheduler {
 
     private func scheduleWake(at epoch: Int) {
         lock.lock()
+        // S1 review#2 必改 4: the timer uses DispatchTime, which does NOT run
+        // during system sleep. After a wake, wakeEpoch can be a past time that
+        // never fired; a NEWER retry time (always later than the stale one)
+        // was then dropped by the keep-the-earliest guard below, so the retry
+        // never happened until some much-later wake. Treat an expired wake
+        // (wakeEpoch <= now) as void: bump the generation so the late-firing
+        // timer is superseded, clear it, and schedule the new one.
+        let now = self.now()
+        if wakeEpoch <= now {
+            wakeGeneration += 1
+            wakeEpoch = Int.max
+        }
         guard epoch < wakeEpoch else { lock.unlock(); return }   // keep the EARLIEST
         wakeEpoch = epoch
         wakeGeneration += 1

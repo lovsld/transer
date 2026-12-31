@@ -481,20 +481,32 @@ final class KnowledgeBaseModel {
     /// retry wake must not yank the user's browse list back to page 1);
     /// a browse reload keeps the pages the user already loaded; a search
     /// state re-runs its query instead.
-    func refreshAfterIndexing(moved: Int) {
+    ///
+    /// S1 review#2 必改 2: the banner is cleared ONLY when this round had no
+    /// write error — a failed retryOrFail/completeJob/markFailed write must
+    /// not have its just-shown reason wiped by the same round's onPass.
+    /// S1 review#2 应改 7: list CONTENT refreshes only when something was
+    /// PROCESSED; a failures-only round updates the counts (above) and the
+    /// 失败 section, leaving the user's browse/search pages intact.
+    func refreshAfterIndexing(_ r: IndexerService.Result) {
+        let moved = r.processed + r.skipped + r.failed + r.canceled
         guard moved > 0 else { return }
         refreshCounts(force: true)
         dispatchMain { [weak self] in
             guard let self else { return }
-            self.indexerError = nil
-            if self.section == .browse {
-                if !self.query.trimmingCharacters(in: .whitespaces).isEmpty {
-                    self.queryChanged(self.query)
+            if r.writeError == nil { self.indexerError = nil }
+            if r.processed > 0 {
+                if self.section == .browse {
+                    if !self.query.trimmingCharacters(in: .whitespaces).isEmpty {
+                        self.reloadSearchPreservingPages()
+                    } else {
+                        self.reloadBrowsePreservingPages()
+                    }
                 } else {
-                    self.reloadBrowsePreservingPages()
+                    self.loadSection(self.section)
                 }
-            } else {
-                self.loadSection(self.section)
+            } else if self.section == .failed {
+                self.loadSection(.failed)
             }
         }
     }
@@ -506,6 +518,32 @@ final class KnowledgeBaseModel {
         let pages = max(1, browseLoaded)
         loadBrowsePage(0)
         for p in 1..<pages { loadBrowsePage(p) }
+    }
+
+    /// S1 review#2 应改 7: re-run the current search query but KEEP the
+    /// loaded page count — page 0 replaces, pages 1… append, so an indexing
+    /// pass never collapses "加载更多" results back to the first page.
+    private func reloadSearchPreservingPages() {
+        let pages = max(1, loadedPages)
+        let q = query
+        let gen = generation
+        searchQueue.async { [weak self] in
+            guard let self else { return }
+            let first = self.search.search(query: q, limit: KnowledgeBaseModel.pageSize, offset: 0)
+            var all = first.hits
+            for p in 1..<pages {
+                all.append(contentsOf: self.search.search(
+                    query: q, limit: KnowledgeBaseModel.pageSize,
+                    offset: p * KnowledgeBaseModel.pageSize).hits)
+            }
+            self.dispatchMain {
+                guard gen == self.generation else { return }
+                self.searching = false
+                self.results = all
+                self.total = first.total
+                self.loadedPages = pages
+            }
+        }
     }
 
     /// The view asks for confirmation first (double confirm, spec §3.5);

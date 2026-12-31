@@ -253,7 +253,11 @@ final class SearchService {
                 // Step 2d.6 C: floor for the CURRENT model's calibration.
                 let minCosine = calibrationStore.thresholds(for: embModel).searchMinCosine
                 var docBest: [String: (score: Float, chunk: Int)] = [:]
-                for (cid, score) in vectors.topK(query: qv, k: Self.vectorCandidateCap)
+                // S1 review#3-3d: the query vector was embedded with embModel;
+                // topK/scores are model-guarded so a mid-search matrix switch
+                // can't compare it against the new model's rows.
+                for (cid, score) in vectors.topK(query: qv, k: Self.vectorCandidateCap,
+                                                 expectedModel: embModel)
                 where chunkToDoc[cid] != nil {
                     let docId = chunkToDoc[cid]!
                     if docBest[docId] == nil || score > docBest[docId]!.score {
@@ -266,7 +270,8 @@ final class SearchService {
                 if !Self.isDefaultFilters(filters),
                    docBest.count < Self.vectorCandidateCap, !chunkToDoc.isEmpty {
                     for (cid, score) in vectors.scores(chunkIds: Array(chunkToDoc.keys),
-                                                       query: qv, k: Self.vectorCandidateCap * 4)
+                                                       query: qv, k: Self.vectorCandidateCap * 4,
+                                                       expectedModel: embModel)
                     where chunkToDoc[cid] != nil {
                         let docId = chunkToDoc[cid]!
                         if docBest[docId] == nil || score > docBest[docId]!.score {
@@ -419,14 +424,14 @@ final class SearchService {
                 let minCosine = calibrationStore.thresholds(for: embModel).searchMinCosine
                 var perDoc: [String: Int] = [:]
                 var pool: [(chunkId: Int, score: Float)] = vectors
-                    .topK(query: qv, k: Self.vectorCandidateCap * 2)
+                    .topK(query: qv, k: Self.vectorCandidateCap * 2, expectedModel: embModel)
                     .filter { chunkToDoc[$0.chunkId] != nil }
                 // Masked-scan safety net — strict filters only (step 2d.5 C,
                 // same rationale as search()).
                 if !Self.isDefaultFilters(filters),
                    pool.count < Self.vectorCandidateCap, !chunkToDoc.isEmpty {
                     pool += vectors.scores(chunkIds: Array(chunkToDoc.keys), query: qv,
-                                           k: Self.vectorCandidateCap * 4)
+                                           k: Self.vectorCandidateCap * 4, expectedModel: embModel)
                         .filter { chunkToDoc[$0.chunkId] != nil }
                 }
                 // Per-doc best from the pool — drives the step 2d.5 C floor

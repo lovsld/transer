@@ -174,6 +174,15 @@ final class IndexerService {
             if tagsSource == "user" { keptTags = fm.list("tags") }
         }
 
+        // S1 review#2 应改 8: capture the embedding config ONCE at the top of
+        // the flow and use it throughout. The old code re-fetched
+        // gateway.provider("embedding").model when writing the frontmatter, so
+        // a model switch mid-run wrote the NEW model's name onto vectors that
+        // were embedded with the OLD one. embedConfigured is judged from the
+        // same captured provider.
+        let embedProvider = gateway.provider("embedding")
+        let embedModel = embedProvider.model
+
         if gateway.isConfigured("chat") {
             switch enrichCached(doc: doc, hash: hash) {
             case .success(let enriched):
@@ -201,7 +210,7 @@ final class IndexerService {
         if tagsSource == "user" { tags = keptTags ?? [] }
 
         let chunks = Chunker.chunk(String(data: doc.body, encoding: .utf8) ?? "")
-        let embedConfigured = gateway.isConfigured("embedding") && !chunks.isEmpty
+        let embedConfigured = embedProvider.isConfigured && !chunks.isEmpty
 
         // Index the document + chunks. Provenance (source/source_type/
         // created) comes from the frontmatter so the index is fully
@@ -245,16 +254,11 @@ final class IndexerService {
         // the first uncached chunk. Incomplete embeds leave the document at
         // `embedding_pending` — FTS-searchable, absent from vector search.
         if embedConfigured {
-            // Review #4: ONE embedding config for the whole run — the
-            // provider is captured once, never re-fetched mid-run (a
-            // settings save must not swap it underneath the batches).
-            let embedProvider = gateway.provider("embedding")
-            let model = embedProvider.model
             var vecs: [[Float]?] = .init(repeating: nil, count: chunks.count)
             var pendingOrdinals: [Int] = []
             for (i, c) in chunks.enumerated() {
                 let h = EmbeddingCache.textHash(c)
-                if let v = cache.get(textHash: h, model: model) { vecs[i] = v }
+                if let v = cache.get(textHash: h, model: embedModel) { vecs[i] = v }
                 else { pendingOrdinals.append(i) }
             }
             var j = 0
@@ -267,7 +271,7 @@ final class IndexerService {
                 }
                 for (k, ordinal) in batchOrdinals.enumerated() {
                     vecs[ordinal] = out[k]
-                    cache.put(textHash: EmbeddingCache.textHash(texts[k]), model: model, vector: out[k])
+                    cache.put(textHash: EmbeddingCache.textHash(texts[k]), model: embedModel, vector: out[k])
                 }
                 j += embedBatchSize
             }
@@ -275,30 +279,32 @@ final class IndexerService {
             // section with a cancel check up front — a vector can never land
             // after a cancel (delete removes resident vectors inside its own
             // critical section, serialized against this one).
-            var dimMismatch = false
+            var rejected = false
             do {
                 try index.db.critical {
                     if isCanceled(jobId) { throw CancelledError() }
                     // Review #4: an empty matrix adopts this run's model
                     // before the writes (the guard below then matches).
-                    vectors.adoptModelIfEmpty(model)
+                    vectors.adoptModelIfEmpty(embedModel)
                     for (i, v) in vecs.enumerated() {
                         guard let v else { continue }
                         let chunkId = chunkIdAt(docId: docId, ordinal: i) ?? i
                         try index.db.stmt("INSERT OR REPLACE INTO vectors(chunk_id,model,vec) VALUES(?,?,?)")
-                            .bind(1, chunkId).bind(2, model).bind(3, EmbeddingCache.encode(v)).run()
-                        // Review #4: only the CURRENT model's vectors enter
-                        // the resident matrix; a rejected (dim-mismatched)
-                        // vector must not leave the doc marked indexed.
-                        if vectors.model == model, !vectors.set(chunkId: chunkId, vector: v) {
-                            dimMismatch = true
+                            .bind(1, chunkId).bind(2, embedModel).bind(3, EmbeddingCache.encode(v)).run()
+                        // S1 review#3-3b/3d: "check model + write" is ONE
+                        // atomic op inside the matrix lock — a vector whose
+                        // expectedModel no longer matches (the embedding model
+                        // switched mid-run, or a dim mismatch) is rejected and
+                        // must not leave the doc marked indexed.
+                        if !vectors.set(chunkId: chunkId, vector: v, expectedModel: embedModel) {
+                            rejected = true
                         }
                     }
                 }
             } catch is CancelledError { return .canceled }
             catch { return .retry("vector write: \(error.localizedDescription)") }
-            if dimMismatch {
-                return .retry("vector dim mismatch — matrix not updated")
+            if rejected {
+                return .retry("vector rejected — matrix model/dim changed mid-run")
             }
             // Step 2f fix §2: maintain this doc's mean-vector cache row right
             // after its vectors land — duplicate detection reads
@@ -306,9 +312,9 @@ final class IndexerService {
             // the updated_at watermark drives its incremental recomputes.
             // A failure here is not fatal: the next full build backfills
             // missing rows (meanRowsMissingFor).
-            do { try index.refreshMeanVector(docId: docId, model: model) }
+            do { try index.refreshMeanVector(docId: docId, model: embedModel) }
             catch { debugLog("indexer: mean vector refresh failed for \(docId): \(error)") }
-            index.embeddingModel = model
+            index.embeddingModel = embedModel
         }
 
         // Frontmatter: AI never touches the body; the guard compares the
@@ -319,7 +325,10 @@ final class IndexerService {
             ("summary", summary), ("category", category ?? ""),
             ("language", language ?? ""),
             ("enriched_by", degradedReason == nil ? gateway.provider("chat").model : ""),
-            ("embedding_model", gateway.provider("embedding").model),
+            // S1 review#2 应改 8: the SAME captured embedding model the vectors
+            // were written with — not a re-fetched provider that a mid-run
+            // settings save may have swapped.
+            ("embedding_model", embedModel),
             ("content_hash", hash), ("status", "indexed"),
             ("category_source", categorySource), ("tags_source", tagsSource),
         ]
@@ -592,8 +601,12 @@ final class IndexerService {
     /// Enqueue every un-indexed file under inbox/ AND every file whose
     /// body hash no longer matches its frontmatter (manual edits anywhere
     /// in library/ reprocess only that document).
-    func sweepAll() {
-        sweepInbox()
+    ///
+    /// S1 review#2 小问题: throws when a jobs-table write fails (disk full)
+    /// so the caller can surface it and schedule a delayed retry — the old
+    /// `try?` swallowed the error and the new file never entered the queue.
+    func sweepAll() throws {
+        try sweepInbox()
         let roots = [store.library, store.topics]
         for root in roots {
             guard let e = FileManager.default.enumerator(
@@ -604,14 +617,14 @@ final class IndexerService {
                       let fm = Frontmatter.parse(data) else { continue }
                 let actual = LibraryStore.contentHash(fm.body)
                 if fm.string("content_hash") != actual {
-                    index.enqueueJob(docId: id, stage: "process", payload: f.path)
+                    try index.enqueueJob(docId: id, stage: "process", payload: f.path)
                 }
             }
         }
     }
 
     /// Enqueue every un-indexed file under inbox/ (startup sweep + manual).
-    func sweepInbox() {
+    func sweepInbox() throws {
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: store.inbox, includingPropertiesForKeys: nil) else { return }
         for f in files where f.pathExtension == "md" {
@@ -624,7 +637,7 @@ final class IndexerService {
             // or another document's drop, which would otherwise burn the
             // attempt budget forever on a permanently failing document.
             if state == nil {
-                index.enqueueJob(docId: id, stage: "process", payload: f.path)
+                try index.enqueueJob(docId: id, stage: "process", payload: f.path)
             }
         }
     }

@@ -142,7 +142,14 @@ final class TrashService {
             try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
             try FileManager.default.moveItem(at: url, to: dest)
         } catch { return false }
-        index.enqueueJob(docId: docId, stage: "process", payload: dest.path)
+        // S1 review#2 小问题: a jobs-table write failure here must not be
+        // swallowed — log it and report the restore as failed (the doc stays
+        // in library/ and the next sweepAll re-enqueues it).
+        do { try index.enqueueJob(docId: docId, stage: "process", payload: dest.path) }
+        catch {
+            debugLog("TrashService: restore enqueue failed for \(docId): \(error)")
+            return false
+        }
         return true
     }
 
