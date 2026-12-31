@@ -25,16 +25,39 @@ final class Queue {
         /// because the supervisor's healthy-reset would otherwise let a file
         /// that crashes every 40 seconds restart the engine forever.
         var crashRetries = 0
+        /// 应改 3: the user asked for this task to stop. Recorded here because
+        /// the engine can die before its `cancelled` reply arrives — without
+        /// this the crash path re-sent the task and reported it as success.
+        var cancelRequested = false
+        /// 应改 6: the engine's end message arrived and the result is being
+        /// written off the main thread. The crash path must skip such a task —
+        /// it is no longer in flight, only its file write is. Without this the
+        /// crash landed on the task whose result was already in hand.
+        var writingResult = false
         var finished: Bool {
-            if case .failure = state { return true }
-            return state == .success
+            // 应改 4: a cancelled task is over. It used to be left out, so a
+            // queue that finished with one cancellation reported 1/2 done.
+            switch state {
+            case .failure, .success, .cancelled: return true
+            case .waiting, .processing: return false
+            }
         }
     }
 
     private(set) var tasks: [Task] = []
     private var nextId = 1
     private var running = false
-    private let engine = EngineClient()
+    private let engine: EngineClient
+    /// 应改 6: settings reads and result writes are file I/O. They run here so
+    /// the main thread stays free; every state change hops back to main.
+    private let io = DispatchQueue(label: "NotchDrop.queue.io", qos: .utility)
+
+    /// Step S2 review 必改 2: the engine log path is injectable so a test run
+    /// never appends to ~/Library/Logs/NotchDrop/engine.log. nil keeps the
+    /// real path.
+    init(engineLogURL: URL? = nil) {
+        engine = EngineClient(logURL: engineLogURL)
+    }
     /// Step S2: engine lifecycle supervisor — backoff restarts on unexpected
     /// exit, attempt budget, launch-failure surfacing, user retry.
     let supervisor = EngineSupervisor()
@@ -137,11 +160,16 @@ final class Queue {
             tasks[idx].state = .cancelled
             onDirty?()
         case .processing:
+            // 应改 3: record the request BEFORE asking. If the engine dies
+            // before its reply, the crash path finishes the task from this
+            // flag instead of re-running it.
+            tasks[idx].cancelRequested = true
             do {
                 try engine.send(["id": id, "kind": "cancel"])
             } catch {
-                // The engine is gone; the crash path retries or fails this
-                // task, so a cancel that never reached it is not an error.
+                // The engine is gone; the crash path finishes this task from
+                // the recorded request, so a cancel that never reached it is
+                // not an error.
                 debugLog("cancel send failed: \(error.localizedDescription)")
             }
         case .success, .failure, .cancelled:
@@ -160,28 +188,79 @@ final class Queue {
 
     private func dispatch(_ id: Int) {
         guard let idx = tasks.firstIndex(where: { $0.id == id }) else { running = false; return }
-        var opts = tasks[idx].options
-        opts["kind"] = Router.kind(for: tasks[idx].target)
-        opts["summarize"] = SettingsStore.load().summarize
-        do {
-            try engine.send(["id": id, "kind": "convert", "target": tasks[idx].target,
-                             "options": opts])
-        } catch {
-            // The engine died between the readiness check and the write.
-            // Treat it as a crash: retry once, then fail the task.
-            running = false
-            retryOrFail(idx, reason: "engine send failed: \(error.localizedDescription)")
-            onDirty?()
-            pump()
+        let target = tasks[idx].target
+        let opts = tasks[idx].options
+        // 应改 6: SettingsStore.load() is a disk read. On the main thread it
+        // stalls the UI and — worse — widens the window in which the engine
+        // can die between the readiness check and the write.
+        io.async { [weak self] in
+            guard let self else { return }
+            var o = opts
+            o["kind"] = Router.kind(for: target)
+            o["summarize"] = SettingsStore.load().summarize
+            // Back on main for the write itself. The task is marked
+            // .processing before its convert is actually sent, so a cancel
+            // can overtake it; sendConvert checks the recorded request and
+            // drops the task instead of sending something the user stopped.
+            DispatchQueue.main.async { self.sendConvert(id: id, target: target, options: o) }
         }
     }
 
-    /// The engine crashed while this task was in flight. One retry; a second
-    /// crash fails the task so the queue can move on.
-    private func engineCrashed() {
-        guard running, let idx = tasks.firstIndex(where: { $0.state == .processing }) else { return }
+    private func sendConvert(id: Int, target: String, options: [String: Any]) {
+        guard let idx = tasks.firstIndex(where: { $0.id == id }) else { running = false; return }
+        if tasks[idx].cancelRequested {
+            tasks[idx].state = .cancelled
+            running = false
+            onDirty?()
+            pump()
+            return
+        }
+        do {
+            try engine.send(["id": id, "kind": "convert", "target": target, "options": options])
+        } catch {
+            sendFailed(id: id, error: error)
+        }
+    }
+
+    /// 必改 1: the write failed. Two very different situations.
+    /// - The engine is still alive: the task itself is the problem, so it is
+    ///   retried once and then failed, and the queue moves on.
+    /// - The engine is already gone: the task goes back to `.waiting` and the
+    ///   queue stops here. The exit callback drives the supervisor, which
+    ///   restarts the engine and pumps again. Retrying inside this catch used
+    ///   to walk the whole queue in one synchronous pass — every task failed
+    ///   with "engine send failed" and none recovered after the restart.
+    private func sendFailed(id: Int, error: Error) {
+        guard let idx = tasks.firstIndex(where: { $0.id == id }) else { running = false; return }
         running = false
-        retryOrFail(idx, reason: "引擎崩溃，重试后仍未完成")
+        if tasks[idx].cancelRequested {
+            tasks[idx].state = .cancelled
+            onDirty?()
+            return
+        }
+        guard engine.isRunning else {
+            tasks[idx].state = .waiting
+            onDirty?()
+            return
+        }
+        retryOrFail(idx, reason: "engine send failed: \(error.localizedDescription)")
+        onDirty?()
+        pump()
+    }
+
+    /// The engine crashed while this task was in flight. One retry; a second
+    /// crash fails the task so the queue can move on. A task the user already
+    /// cancelled lands on `.cancelled` instead — 应改 3.
+    private func engineCrashed() {
+        guard running,
+              let idx = tasks.firstIndex(where: { $0.state == .processing && !$0.writingResult })
+        else { return }
+        running = false
+        if tasks[idx].cancelRequested {
+            tasks[idx].state = .cancelled
+        } else {
+            retryOrFail(idx, reason: "引擎崩溃，重试后仍未完成")
+        }
         onDirty?()
     }
 
@@ -207,18 +286,35 @@ final class Queue {
             return
         case "result":
             let text = (obj["text"] as? String) ?? ""
-            do {
+            let target = tasks[cur].target
+            let writer = resultWriter
+            tasks[cur].writingResult = true
+            // 应改 6: the write is file I/O. Off the main thread it stops
+            // stalling the UI, and it stops holding the queue in `.processing`
+            // while the engine may already be gone — that hold is what made
+            // 必改 1 reproducible. The engine is done with this task the
+            // moment the result arrives, so the slot is released here and the
+            // next task can go out while this file is still being written.
+            running = false
+            onDirty?()
+            pump()
+            io.async { [weak self] in
+                guard let self else { return }
                 let path: String
-                if let writer = resultWriter {
-                    path = try writer(tasks[cur].target, text)
-                } else {
-                    path = try Output.write(baseName: tasks[cur].target, text: text).path
+                var failure: Error?
+                do {
+                    if let writer {
+                        path = try writer(target, text)
+                    } else {
+                        path = try Output.write(baseName: target, text: text).path
+                    }
+                } catch {
+                    path = ""
+                    failure = error
                 }
-                tasks[cur].state = .success
-                lastOutput = path
-            } catch {
-                tasks[cur].state = .failure((error as NSError).localizedDescription)
+                DispatchQueue.main.async { self.finishWrite(id: id, path: path, failure: failure) }
             }
+            return
         case "error":
             failuresCleared = false
             tasks[cur].state = .failure((obj["reason"] as? String) ?? "unknown error")
@@ -228,6 +324,21 @@ final class Queue {
             return
         }
         running = false
+        onDirty?()
+        pump()
+    }
+
+    /// 应改 6: the off-main result write is done. The state change and the
+    /// pump happen back on main, where every other Queue field lives.
+    private func finishWrite(id: Int, path: String, failure: Error?) {
+        guard let idx = tasks.firstIndex(where: { $0.id == id }) else { return }
+        if let failure {
+            failuresCleared = false
+            tasks[idx].state = .failure((failure as NSError).localizedDescription)
+        } else {
+            tasks[idx].state = .success
+            lastOutput = path
+        }
         onDirty?()
         pump()
     }
