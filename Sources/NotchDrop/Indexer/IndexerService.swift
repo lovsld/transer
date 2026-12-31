@@ -580,7 +580,13 @@ final class IndexerService {
         for f in files where f.pathExtension == "md" {
             guard let id = fmId(f) else { continue }
             let state = index.jobState(docId: id, stage: "process")
-            if state == nil || state == "failed" {
+            // Review #2: automatic sweeps only pick up files with NO job
+            // record. A failed job is resurrected only by the user's retry
+            // (retryFailedJob) or the settings-change event
+            // (resurrectFailedJobs) — never by a timer wake, a sleep re-check
+            // or another document's drop, which would otherwise burn the
+            // attempt budget forever on a permanently failing document.
+            if state == nil {
                 index.enqueueJob(docId: id, stage: "process", payload: f.path)
             }
         }

@@ -307,12 +307,14 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
     }
 
     /// Retry a failed job: back to pending with a fresh attempt budget.
+    /// next_at follows the injectable clock (review: it used Date() while
+    /// the scheduler ran on a fake clock — the job never came due).
     @discardableResult
     func retryFailedJob(_ id: Int) -> Bool {
         let n = (try? db.stmt("""
         UPDATE jobs SET state='pending', attempts=0, next_at=?, last_error=''
         WHERE id=? AND state='failed'
-        """).bind(1, Int(Date().timeIntervalSince1970)).bind(2, id).run()) ?? 0
+        """).bind(1, nowEpoch()).bind(2, id).run()) ?? 0
         return n > 0
     }
 
@@ -413,7 +415,25 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
     }
 
     func completeJob(_ id: Int) {
-        _ = try? db.stmt("UPDATE jobs SET state='done' WHERE id=?").bind(1, id).run()
+        _ = try? db.transaction { db in
+            try db.stmt("UPDATE jobs SET state='done' WHERE id=?").bind(1, id).run()
+            // Review #2: a successful run clears the doc's older failed
+            // records — they must not linger in the failure list.
+            try db.stmt("""
+                DELETE FROM jobs WHERE state='failed' AND doc_id=
+                    (SELECT doc_id FROM jobs WHERE id=?)
+                """).bind(1, id).run()
+        }
+    }
+
+    /// Review #2: the settings-change event resurrects failed jobs ONCE
+    /// (the user's per-job retry stays retryFailedJob). Returns the count.
+    @discardableResult
+    func resurrectFailedJobs() -> Int {
+        (try? db.stmt("""
+            UPDATE jobs SET state='pending', attempts=0, next_at=?, last_error=''
+            WHERE state='failed'
+            """).bind(1, nowEpoch()).run()) ?? 0
     }
 
     /// S1: the earliest next_at among queued jobs for the stage — the

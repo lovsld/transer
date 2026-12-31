@@ -124,6 +124,9 @@ final class AppServices {
         review.confidenceThreshold = s.review_confidence_threshold
         search.maxTokenDF = s.search_max_token_df
         search.ftsHitBudget = s.search_fts_hit_budget
+        // Review #2: a settings change is an explicit event — it resurrects
+        // failed jobs once (the user's per-job retry stays retryFailedJob).
+        _ = index.resurrectFailedJobs()
         scheduler?.trigger()
     }
 }

@@ -253,16 +253,149 @@ final class ServicesTests: XCTestCase {
         var baseURL = "stub"
         var model = "stub-embed"
         var isConfigured = true
+        var calls = 0
         func chat(messages: [[String: Any]], maxTokens: Int,
                   completion: @escaping (Result<ChatReply, Error>) -> Void) {
             completion(.failure(GatewayError.notConfigured("chat")))
         }
         func embed(texts: [String], completion: @escaping (Result<[[Float]], Error>) -> Void) {
+            calls += 1
             completion(.failure(GatewayError.notConfigured("embedding")))
         }
         func testConnection(completion: @escaping (Result<String, Error>) -> Void) {
             completion(.success("stub"))
         }
+    }
+
+    /// Review #2: two permanently-failing docs with STAGGERED first failures
+    /// must not resurrect each other's failed jobs — over a fake 24h with no
+    /// user action, each document attempts exactly its 5-try budget and the
+    /// jobs table keeps one row per doc.
+    func testSchedulerDoesNotResurrectFailedJobs() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        let services = try AppServices(settings: s)
+        let embed = FailingEmbed()
+        services.gateway.setProvider(embed)
+        let sched = try XCTUnwrap(services.scheduler)
+        var clock = 1000
+        sched.now = { clock }
+        services.index.nowEpoch = { clock }
+        var wakes: [(epoch: Int, fire: () -> Void)] = []
+        sched.wakeScheduler = { epoch, fire in wakes.append((epoch, fire)) }
+        let done = DispatchSemaphore(value: 0)
+        sched.onPass = { _ in done.signal() }
+
+        try services.lib.writeNew(id: "d1", title: "t1", sourceType: "file",
+                                  source: "/src/d1", body: Data("内容一".utf8))
+        sched.trigger()
+        XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+        clock = 1030                       // d2 lands 30s later → staggered failures
+        try services.lib.writeNew(id: "d2", title: "t2", sourceType: "file",
+                                  source: "/src/d2", body: Data("内容二".utf8))
+        sched.trigger()
+        XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+
+        // Fire wakes in chronological order for 24 fake hours — no user action.
+        var rounds = 0
+        while rounds < 300, clock < 1000 + 86400 {
+            guard let idx = wakes.enumerated()
+                .filter({ $0.element.0 > clock })
+                .min(by: { $0.element.0 < $1.element.0 })?.offset else { break }
+            let (epoch, fire) = wakes.remove(at: idx)
+            clock = epoch
+            fire()
+            _ = done.wait(timeout: .now() + 10)
+            rounds += 1
+        }
+        // d1: attempts at 1000/1060/1180/1420/1900; d2: 1030/1090/1210/1450/1960.
+        XCTAssertEqual(rounds, 8)
+        XCTAssertEqual(embed.calls, 10, "5 attempts per doc — resurrection would burn more")
+        for doc in ["d1", "d2"] {
+            var attempts = -1; var state = ""
+            _ = try services.index.db.stmt("SELECT attempts,state FROM jobs WHERE doc_id=?")
+                .bind(1, doc).each { attempts = $0.int(0); state = $0.string(1) ?? "" }
+            XCTAssertEqual(attempts, 5)
+            XCTAssertEqual(state, "failed")
+        }
+        var rows = -1
+        _ = try services.index.db.stmt("SELECT COUNT(*) FROM jobs").each { rows = $0.int(0) }
+        XCTAssertEqual(rows, 2, "one job row per doc — no resurrection spam")
+    }
+
+    /// A doc with an unfinished (pending/running) job is never re-enqueued by
+    /// a sweep — and neither is a failed one (review #2).
+    func testSweepDoesNotDoubleEnqueue() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        let services = try AppServices(settings: s)
+        services.gateway.setProvider(StubEmbed())
+        try services.lib.writeNew(id: "d1", title: "t", sourceType: "file",
+                                  source: "/src/d1", body: Data("内容".utf8))
+        services.indexer!.sweepInbox()
+        services.indexer!.sweepInbox()     // pending → no second row
+        var n = -1
+        _ = try services.index.db.stmt("SELECT COUNT(*) FROM jobs WHERE doc_id='d1'")
+            .each { n = $0.int(0) }
+        XCTAssertEqual(n, 1)
+        // Drive it to failed, then sweep again — still no resurrection.
+        services.gateway.setProvider(FailingEmbed())
+        _ = services.indexer!.run()
+        services.indexer!.sweepInbox()
+        _ = try services.index.db.stmt("SELECT COUNT(*) FROM jobs WHERE doc_id='d1'")
+            .each { n = $0.int(0) }
+        XCTAssertEqual(n, 1, "a failed job is resurrected only by user retry / settings change")
+    }
+
+    /// After a successful user retry, the doc's OLD failed record must not
+    /// linger in the failure list.
+    func testFailedJobClearedAfterSuccessfulRetry() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        let services = try AppServices(settings: s)
+        services.gateway.setProvider(FailingEmbed())
+        let wroteURL = try services.lib.writeNew(id: "d1", title: "t", sourceType: "file",
+                                                 source: "/src/d1", body: Data("内容".utf8))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: wroteURL.path),
+                      "writeNew file missing at \(wroteURL.path)")
+        let inboxFiles = (try? FileManager.default.contentsOfDirectory(
+            at: services.lib.inbox, includingPropertiesForKeys: nil)) ?? []
+        XCTAssertEqual(inboxFiles.count, 1, "inbox listing empty though file exists at \(wroteURL.path); inbox=\(services.lib.inbox.path)")
+        var clock = 1000
+        services.index.nowEpoch = { clock }   // BEFORE the sweep: the job's next_at follows the fake clock
+        services.indexer!.sweepInbox()
+        var jobRows = -1
+        _ = try services.index.db.stmt("SELECT COUNT(*) FROM jobs").each { jobRows = $0.int(0) }
+        XCTAssertEqual(jobRows, 1, "sweepInbox must enqueue the inbox doc")
+        var st = ""; var na = -1; var pay = ""
+        _ = try services.index.db.stmt("SELECT state,next_at,payload FROM jobs WHERE doc_id='d1'")
+            .each { st = $0.string(0) ?? ""; na = $0.int(1); pay = $0.string(2) ?? "" }
+        XCTAssertEqual(st, "pending", "job state")
+        XCTAssertLessThanOrEqual(na, Int(Date().timeIntervalSince1970), "next_at must be due")
+        XCTAssertFalse(pay.isEmpty, "payload path")
+        // Burn the 5-attempt budget on the fake clock (each failure backs
+        // off; the job only lands in 'failed' after the last attempt).
+        for step in [0, 60, 180, 420, 900] {   // backoff 60/120/240/480 → clocks 1060/1180/1420/1900
+            clock = 1000 + step
+            let r = services.indexer!.run()
+            XCTAssertEqual(r.failed, 1, "attempt \(step): embed must fail")
+        }
+        var st2 = ""; var at2 = -1
+        _ = try services.index.db.stmt("SELECT state,attempts FROM jobs WHERE doc_id='d1'")
+            .each { st2 = $0.string(0) ?? ""; at2 = $0.int(1) }
+        XCTAssertEqual(st2, "failed", "job state after 5 attempts (attempts=\(at2))")
+        var manualFailed = -1
+        _ = try services.index.db.stmt("SELECT COUNT(*) FROM jobs WHERE state='failed'").each { manualFailed = $0.int(0) }
+        XCTAssertEqual(manualFailed, 1, "manual failed count")
+        let failedJobs = services.index.failedJobs()
+        XCTAssertEqual(failedJobs.count, 1, "failedJobs() returned \(failedJobs.count) despite manual=\(manualFailed)")
+        XCTAssertTrue(services.index.retryFailedJob(failedJobs[0].id))
+        services.gateway.setProvider(StubEmbed())   // the service recovers
+        clock = 2000
+        let r2 = services.indexer!.run()
+        XCTAssertEqual(r2.processed, 1)
+        XCTAssertTrue(services.index.failedJobs().isEmpty,
+                      "the old failed record must not linger after a successful retry")
     }
 
     /// Acceptance (fake clock): after the first failure, with NO new drop,
