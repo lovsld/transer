@@ -129,12 +129,18 @@ final class EngineLifecycleTests: XCTestCase {
     }
 
     /// Start a fake engine and hand back a client wired to collect lines.
-    private func makeClient(mode: String, log: Bool = true) throws -> (EngineClient, FakeEngine) {
+    /// `configure` runs BEFORE start(): the callbacks are read by the reader
+    /// and termination queues the moment the process is up, so assigning them
+    /// afterwards is a data race (TSan flagged exactly that).
+    private func makeClient(mode: String, log: Bool = true,
+                            configure: (EngineClient) -> Void = { _ in })
+        throws -> (EngineClient, FakeEngine) {
         let fe = try FakeEngine(mode: mode)
         engine = fe
         let logURL = URL(fileURLWithPath: "/tmp/notchdrop-s2-log-\(UUID().uuidString).log")
         let c = EngineClient(logURL: logURL)
         clients.append(c)
+        configure(c)
         try c.start()
         return (c, fe)
     }
@@ -157,25 +163,26 @@ final class EngineLifecycleTests: XCTestCase {
     /// — an Objective-C exception Swift's catch cannot trap — and took the
     /// whole process down.
     func testRestartAfterUnexpectedExitKeepsWorking() throws {
-        let (client, fe) = try makeClient(mode: "exit")
         let exited = DispatchSemaphore(value: 0)
-        var status: Int32 = -1
-        client.onExit = { s in status = s; exited.signal() }
+        let pong = DispatchSemaphore(value: 0)
+        let box = Box<Int32>()
+        let (client, fe) = try makeClient(mode: "exit") { c in
+            c.onExit = { s in box.value = s; exited.signal() }
+            c.onLine = { line in
+                guard let d = line.data(using: .utf8),
+                      let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                      o["kind"] as? String == "pong" else { return }
+                pong.signal()
+            }
+        }
         XCTAssertEqual(exited.wait(timeout: .now() + 10), .success, "engine never exited")
-        XCTAssertEqual(status, 3)
+        XCTAssertEqual(box.value, 3)
 
         // The restart itself: same client, fresh pipes, and this time the
         // engine lives — that is the whole point of restarting it.
         fe.setMode("ping")
         try client.start()
 
-        let pong = DispatchSemaphore(value: 0)
-        client.onLine = { line in
-            guard let d = line.data(using: .utf8),
-                  let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                  o["kind"] as? String == "pong" else { return }
-            pong.signal()
-        }
         try client.send(["id": 7, "kind": "ping"])
         XCTAssertEqual(pong.wait(timeout: .now() + 10), .success,
                        "the restarted engine did not answer")
@@ -185,9 +192,10 @@ final class EngineLifecycleTests: XCTestCase {
     /// a catchable error. `FileHandle.write(_:)` raises SIGPIPE, whose default
     /// action ends the process — the app died instead of reporting a failure.
     func testSendToDeadEngineThrowsInsteadOfKillingTheProcess() throws {
-        let (client, _) = try makeClient(mode: "exit")
         let exited = DispatchSemaphore(value: 0)
-        client.onExit = { _ in exited.signal() }
+        let (client, _) = try makeClient(mode: "exit") { c in
+            c.onExit = { _ in exited.signal() }
+        }
         XCTAssertEqual(exited.wait(timeout: .now() + 10), .success, "engine never exited")
 
         XCTAssertThrowsError(try client.send(["id": 1, "kind": "ping"]),
@@ -209,13 +217,14 @@ final class EngineLifecycleTests: XCTestCase {
     /// An engine that traps SIGTERM must still be ended — by a kill, after the
     /// timeout — and only the one this client started.
     func testStopAndWaitKillsAnEngineThatIgnoresSIGTERM() throws {
-        let (client, _) = try makeClient(mode: "ignoreterm")
+        let ready = DispatchSemaphore(value: 0)
+        let (client, _) = try makeClient(mode: "ignoreterm") { c in
+            c.onLine = { line in
+                if line.contains("\"ready\"") { ready.signal() }
+            }
+        }
         // Wait for the handler to exist: terminate() before that hits the
         // default action and the test would pass for the wrong reason.
-        let ready = DispatchSemaphore(value: 0)
-        client.onLine = { line in
-            if line.contains("\"ready\"") { ready.signal() }
-        }
         XCTAssertEqual(ready.wait(timeout: .now() + 10), .success,
                        "the engine never announced readiness")
         XCTAssertTrue(client.isRunning)
