@@ -3,11 +3,48 @@ import Foundation
 /// Owns the Python engine subprocess and the JSON-lines protocol over its stdio.
 /// One request in, one or more responses out, correlated by `id`.
 final class EngineClient {
-    private var process: Process?
-    private let stdinPipe = Pipe()
-    private let stdoutPipe = Pipe()
-    private let stderrPipe = Pipe()
-    private var lineBuffer = Data()
+    /// One engine process with its own three pipes and line buffer.
+    ///
+    /// Every `start()` builds a new session and the old one is closed, so a
+    /// restart never reuses a file descriptor the dead process already gave
+    /// back — that reuse is what raised NSFileHandleOperationException out of
+    /// `Process.run()` and took the whole app down. `generation` is the
+    /// session's identity token: every callback captures its own session and
+    /// drops the event unless it is still the current one, so late stdout from
+    /// a dying engine and its terminationHandler cannot reach the queue.
+    private final class Session {
+        let generation: Int
+        let process: Process
+        let stdin = Pipe()
+        let stdout = Pipe()
+        let stderr = Pipe()
+        var lineBuffer = Data()
+        /// Set once stdout has been read to EOF, so the caller can tell "the
+        /// process is gone" from "the process is gone AND we drained it".
+        var stdoutDrained = false
+        var exited = false
+        var exitStatus: Int32 = 0
+        var intentionalStop = false
+
+        init(generation: Int, process: Process) {
+            self.generation = generation
+            self.process = process
+        }
+
+        func close() {
+            for pipe in [stdin, stdout, stderr] {
+                pipe.fileHandleForReading.readabilityHandler = nil
+                try? pipe.fileHandleForReading.close()
+                try? pipe.fileHandleForWriting.close()
+            }
+        }
+    }
+
+    private var session: Session?
+    private var nextGeneration = 0
+    /// Set by stop(): the session stays referenced so its terminationHandler
+    /// can still report, but nothing may be written to it again.
+    private var stopped = false
     private let logURL: URL
 
     /// Called on the reader queue for each complete line the engine writes.
@@ -78,7 +115,16 @@ final class EngineClient {
                           userInfo: [NSLocalizedDescriptionKey:
                             "engine package missing at \(Self.engineDir().path) — dev setup: copy the repo's engine/ directory there; packaged app: reinstall"])
         }
-        intentionalStop = false
+        // Retire whatever is running before building the replacement: the old
+        // pipes must be closed, or the new Process inherits dead descriptors.
+        if let old = session {
+            old.intentionalStop = true
+            old.process.terminate()
+            old.close()
+            session = nil
+        }
+        nextGeneration += 1
+        stopped = false
         let p = Process()
         p.executableURL = py
         p.arguments = ["-m", "notch_engine.server"]
@@ -88,60 +134,70 @@ final class EngineClient {
             env["PYTHONPATH"] = vendor
             p.environment = env
         }
-        p.standardInput = stdinPipe
-        p.standardOutput = stdoutPipe
-        p.standardError = stderrPipe
+        let s = Session(generation: nextGeneration, process: p)
+        p.standardInput = s.stdin
+        p.standardOutput = s.stdout
+        p.standardError = s.stderr
 
-        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            guard let self else { return }
+        s.stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            guard let self, let cur = self.session, cur.generation == s.generation else { return }
             let chunk = handle.availableData
             if chunk.isEmpty {
                 handle.readabilityHandler = nil // EOF — stop the fd source
+                cur.stdoutDrained = true
                 return
             }
-            self.lineBuffer.append(chunk)
-            while let nl = self.lineBuffer.firstIndex(of: 0x0A) {
-                let line = self.lineBuffer.subdata(in: self.lineBuffer.startIndex..<nl)
-                self.lineBuffer.removeSubrange(self.lineBuffer.startIndex...nl)
-                if let s = String(data: line, encoding: .utf8) {
-                    self.onLine?(s)
+            cur.lineBuffer.append(chunk)
+            while let nl = cur.lineBuffer.firstIndex(of: 0x0A) {
+                let line = cur.lineBuffer.subdata(in: cur.lineBuffer.startIndex..<nl)
+                cur.lineBuffer.removeSubrange(cur.lineBuffer.startIndex...nl)
+                if let str = String(data: line, encoding: .utf8) {
+                    self.onLine?(str)
                 }
             }
         }
-        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            guard let self else { return }
+        s.stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            guard let self, let cur = self.session, cur.generation == s.generation else { return }
             let chunk = handle.availableData
             if chunk.isEmpty {
                 handle.readabilityHandler = nil // EOF — stop the fd source
                 return
             }
-            if let s = String(data: chunk, encoding: .utf8) { self.appendLog(s) }
+            if let str = String(data: chunk, encoding: .utf8) { self.appendLog(str) }
         }
         p.terminationHandler = { [weak self] proc in
-            guard let self else { return }
+            guard let self, let cur = self.session, cur.generation == s.generation else { return }
+            cur.exited = true
+            cur.exitStatus = proc.terminationStatus
             self.onExit?(proc.terminationStatus)
             // Step S2: unexpected termination (no matching stop()) → the
             // supervisor decides: backoff restart or a user retry prompt.
-            if !self.intentionalStop {
+            if !cur.intentionalStop {
                 self.onUnexpectedExit?(proc.terminationStatus)
             }
         }
         try p.run()
-        process = p
+        session = s
         appendLog("[engine] started pid=\(p.processIdentifier)\n")
     }
 
     func send(_ msg: [String: Any]) throws {
+        guard !stopped, let s = session else {
+            throw NSError(domain: "NotchDrop", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "engine is not running"])
+        }
         let data = try JSONSerialization.data(withJSONObject: msg, options: [])
         var line = data
         line.append(0x0A)
-        stdinPipe.fileHandleForWriting.write(line)
+        s.stdin.fileHandleForWriting.write(line)
     }
 
     func stop() {
-        intentionalStop = true
-        process?.terminate()
-        process = nil
+        guard let s = session else { return }
+        s.intentionalStop = true
+        stopped = true
+        s.process.terminate()
+        s.close()
     }
 
     private func appendLog(_ s: String) {
