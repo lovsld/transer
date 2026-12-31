@@ -168,4 +168,20 @@ final class EngineLifecycleTests: XCTestCase {
         XCTAssertEqual(pong.wait(timeout: .now() + 10), .success,
                        "the restarted engine did not answer")
     }
+
+    /// S2 item 2: writing to an engine that already exited must come back as
+    /// a catchable error. `FileHandle.write(_:)` raises SIGPIPE, whose default
+    /// action ends the process — the app died instead of reporting a failure.
+    func testSendToDeadEngineThrowsInsteadOfKillingTheProcess() throws {
+        let (client, _) = try makeClient(mode: "exit")
+        let exited = DispatchSemaphore(value: 0)
+        client.onExit = { _ in exited.signal() }
+        XCTAssertEqual(exited.wait(timeout: .now() + 10), .success, "engine never exited")
+
+        XCTAssertThrowsError(try client.send(["id": 1, "kind": "ping"]),
+                             "a write to a dead engine must throw, not signal")
+        // Reaching this line at all is the assertion: before the fix the
+        // SIGPIPE ended the process here instead of returning.
+        client.stop()
+    }
 }

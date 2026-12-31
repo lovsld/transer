@@ -47,6 +47,12 @@ final class EngineClient {
     private var stopped = false
     private let logURL: URL
 
+    /// SIGPIPE's default action ends the process, so writing to an engine that
+    /// has already exited would kill the app instead of reporting a failure.
+    /// Ignored once per process; `send` then uses the throwing write, which
+    /// turns the EPIPE into a catchable error.
+    private static let ignoreSIGPIPE: Void = { signal(SIGPIPE, SIG_IGN) }()
+
     /// Called on the reader queue for each complete line the engine writes.
     var onLine: ((String) -> Void)?
     /// Called once when the engine process terminates.
@@ -58,6 +64,7 @@ final class EngineClient {
     private var intentionalStop = false
 
     init(logURL: URL? = nil) {
+        _ = Self.ignoreSIGPIPE
         self.logURL = logURL ?? FileManager.default
             .homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/NotchDrop/engine.log")
@@ -189,7 +196,9 @@ final class EngineClient {
         let data = try JSONSerialization.data(withJSONObject: msg, options: [])
         var line = data
         line.append(0x0A)
-        s.stdin.fileHandleForWriting.write(line)
+        // Throwing write: with SIGPIPE ignored this returns a catchable error
+        // instead of ending the process.
+        try s.stdin.fileHandleForWriting.write(contentsOf: line)
     }
 
     func stop() {
