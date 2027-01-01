@@ -259,24 +259,51 @@ final class SettingsWindowController {
         testLabel.stringValue = feedback
     }
 
-    @objc private func testAll() {
+    /// S4 A6: build the test request from the current field values — invalid
+    /// addresses return nil instead of force-unwrapping; the key comes from
+    /// the field (unsaved edits included); an empty field sends no key.
+    static func testRequest(base: String, key: String) -> URLRequest? {
+        let b = base.trimmingCharacters(in: .whitespaces)
+        guard !b.isEmpty else { return nil }
+        let candidate = b.hasSuffix("/models") ? b : b + "/models"
+        guard let url = URL(string: candidate),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host(), !host.isEmpty else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10
+        if !key.isEmpty { req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
+        return req
+    }
+
+    func testResultLabel() -> String { testLabel.stringValue }
+
+    @objc func testAll() {
         var lines: [String] = []
+        var pending = 0
         for row in rows {
             let b = row.base.stringValue
-            guard !b.isEmpty else { lines.append("\(row.display): 无 base url"); continue }
-            var req = URLRequest(url: URL(string: b.hasSuffix("/models") ? b : b + "/models")!)
-            req.timeoutInterval = 10
-            if let k = Keychain.get("\(row.account)-key") {
-                req.setValue("Bearer " + k, forHTTPHeaderField: "Authorization")
+            guard !b.trimmingCharacters(in: .whitespaces).isEmpty else {
+                lines.append("\(row.display): 无 base url"); continue
             }
+            // S4 A6: the old code force-unwrapped URL(string:)! (crash on any
+            // garbage address) and read the key from the keychain instead of
+            // the field, so an unsaved key could never be tested.
+            guard let req = SettingsWindowController.testRequest(base: b, key: row.key.stringValue) else {
+                lines.append("\(row.display): 无效地址"); continue
+            }
+            pending += 1
             URLSession.shared.dataTask(with: req) { data, resp, err in
                 let ok = resp != nil && (resp as? HTTPURLResponse)?.statusCode == 200
                 DispatchQueue.main.async {
                     lines.append("\(row.display): \(ok ? "OK" : "失败 \(err?.localizedDescription ?? "")")")
-                    if lines.count == self.rows.count { self.testLabel.stringValue = lines.joined(separator: " | ") }
+                    pending -= 1
+                    // S4 A6: rejected rows never start a request, so the old
+                    // lines.count == rows.count could never complete and the
+                    // feedback stalled on 测试中… — only in-flight rows count.
+                    if pending == 0 { self.testLabel.stringValue = lines.joined(separator: " | ") }
                 }
             }.resume()
         }
-        testLabel.stringValue = "测试中…"
+        testLabel.stringValue = pending == 0 ? lines.joined(separator: " | ") : "测试中…"
     }
 }
