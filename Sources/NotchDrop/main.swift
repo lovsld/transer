@@ -1562,7 +1562,14 @@ if args.contains("rebuild-index") {
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("NotchDropLibrary")
     }()
     let lib = LibraryStore(root: libRoot)
-    _ = try? lib.ensureDirs()
+    // S3 review 第 1 轮 必改 4 + 应改 5: a recorded library that is gone is
+    // a MOVE — refuse to rebuild against an empty placeholder at the old
+    // path. (ensureDirs no longer creates it; a throwing ensureDirs keeps
+    // the old swallow-and-continue.)
+    if case .moved = (try? lib.ensureDirs()) ?? .alreadyThere {
+        print("REBUILD refused: \(Strings.libraryMoved(libRoot.path))")
+        exit(14)
+    }
     // S3 item 5: the running app holds the same index.sqlite. Take the
     // advisory lock first so a rebuild cannot interleave with a live app.
     let lock = IndexLock(dir: lib.indexDir)
@@ -1605,7 +1612,19 @@ if args.contains("index") {
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("NotchDropLibrary")
     }()
     let lib = LibraryStore(root: libRoot)
-    _ = try? lib.ensureDirs()
+    // S3 review 第 1 轮 必改 4 + 应改 5: refuse a moved library (the old
+    // code recreated an empty one at the old path), then take the advisory
+    // lock — `index` writes the same index.sqlite the running app holds
+    // open; only rebuild-index had the lock before.
+    if case .moved = (try? lib.ensureDirs()) ?? .alreadyThere {
+        print("INDEX refused: \(Strings.libraryMoved(libRoot.path))")
+        exit(14)
+    }
+    let lock = IndexLock(dir: lib.indexDir)
+    guard lock.acquire() else {
+        print("INDEX refused: \(lib.indexDir.path)/index.lock is held — close the app (or the other indexer) first.")
+        exit(13)
+    }
     let idx = try! IndexStore(path: lib.indexDir.appendingPathComponent("index.sqlite").path)
     let cache = try! EmbeddingCache(path: lib.indexDir.appendingPathComponent("embcache.sqlite").path)
     let gw = ModelGateway(settings: settings, usageStore: idx)
@@ -1613,6 +1632,7 @@ if args.contains("index") {
     let indexer = IndexerService(store: lib, index: idx, cache: cache, gateway: gw, vectors: vs)
     try indexer.sweepInbox()
     let r = indexer.run()
+    lock.release()
     print("INDEX done processed=\(r.processed) deleted=\(r.deleted) inaccessible=\(r.inaccessible) failed=\(r.failed) docs=\(idx.documentCount())")
     exit(r.failed == 0 ? 0 : 7)
 }
