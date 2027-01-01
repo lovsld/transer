@@ -35,6 +35,12 @@ final class AppServices {
     /// S3: library directories that existed and are now gone. Empty on a
     /// normal start. The UI surfaces this instead of recreating them.
     private(set) var libraryDirsMissing: [String] = []
+    /// S3 review 第 1 轮 必改 4: the user-facing notice for `.missing` —
+    /// libraryDirsMissing alone was never read by any UI code, so the
+    /// comment above promised a prompt that did not exist. Carried into the
+    /// KB window (KnowledgeBaseModel.libraryNotice). nil on a normal start.
+    /// (`.moved` never gets here — init throws instead.)
+    private(set) var libraryNotice: String?
     /// S3 review 第 1 轮 必改 1: settings.json exists but cannot be decoded
     /// — the assembly carries the notice (KB window banner) and every trash
     /// pass refuses to run until the file is readable again. nil normally.
@@ -113,12 +119,25 @@ final class AppServices {
         // S3: a directory that was there and is now gone is reported, not
         // silently recreated — recreating it would hide a moved root or an
         // unmounted volume behind an empty library.
+        //
+        // S3 review 第 1 轮 必改 4: two upgrades. (1) `.missing` now carries a
+        // user-facing notice (libraryDirsMissing had no UI reader at all).
+        // (2) A root that the registry remembers but that is GONE is `.moved`
+        // — init throws instead of letting ensureDirs create an empty library
+        // at the old path; main.swift's generic assembly-failure path shows
+        // the reason on the KB window's failure screen.
         switch try lib.ensureDirs() {
         case .missing(let gone):
             self.libraryDirsMissing = gone
+            self.libraryNotice = Strings.libraryDirsMissing(gone)
+            LibraryRegistry.remember(root.path)
             debugLog("AppServices: library directories missing, not recreated: \(gone.joined(separator: ", "))")
+        case .moved:
+            throw NSError(domain: "AppServices", code: 5, userInfo: [
+                NSLocalizedDescriptionKey: Strings.libraryMoved(root.path)])
         case .created, .alreadyThere:
             self.libraryDirsMissing = []
+            LibraryRegistry.remember(root.path)
         }
         // S3 review 第 1 轮 必改 1: a settings file that exists but cannot be
         // decoded used to fall back to defaults in silence — retention days

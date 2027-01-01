@@ -55,6 +55,11 @@ final class LibraryStore {
         case alreadyThere
         /// The root exists but these directories are gone. NOT recreated.
         case missing([String])
+        /// S3 review 第 1 轮 必改 4: the root is gone AND was recorded in
+        /// the library registry — the whole library was moved or its volume
+        /// unmounted. NOT recreated: an empty library at the old path would
+        /// hide the real one. The caller surfaces `.moved`.
+        case moved
     }
 
     @discardableResult
@@ -63,6 +68,9 @@ final class LibraryStore {
         let dirs = [inbox, library, topics, archiveDir, trash, indexDir]
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue else {
+            // 必改 4: a remembered root that is gone is a MOVE, not a first
+            // use — refuse to create an empty library over the user's data.
+            if LibraryRegistry.isRemembered(root.path) { return .moved }
             for d in dirs { try fm.createDirectory(at: d, withIntermediateDirectories: true) }
             return .created
         }

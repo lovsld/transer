@@ -87,4 +87,43 @@ final class S3Round1ExtraTests: XCTestCase {
         _ = try? v.index.db.stmt("SELECT COUNT(*) FROM documents").each { n = $0.int(0) }
         return n
     }
+
+    /// 必改 4 防变异：库被整体移走后装配必须拒绝启动，且原因要出现在
+    /// 失败屏模型上（main.swift 的泛用路径）——而不是悄悄在原路径建
+    /// 一个空库。参考测试只查目录没建；这条补上「提示文字上模型」。
+    func testMovedLibraryRefusesToStartAndTheNoticeReachesTheFailureModel() throws {
+        let v = try services()
+        try v.lib.writeNew(id: "01A", title: "01A", sourceType: "file", source: "/src/01A",
+                           body: Data("正文".utf8))
+        v.indexLock.release()
+        let moved = URL(fileURLWithPath: root.path + "-moved4")
+        try FileManager.default.moveItem(at: root, to: moved)
+        defer { try? FileManager.default.removeItem(at: moved) }
+        XCTAssertThrowsError(try services()) { error in
+            // main.swift: 装配失败 → makeIndexFailureModel(reason) 把原因显示出来。
+            let model = makeIndexFailureModel("\(error)")
+            XCTAssertTrue(model.indexError?.contains(root.lastPathComponent) ?? false,
+                          "the moved-library reason must reach the failure screen")
+        }
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: root.appendingPathComponent("library").path),
+            "no empty library may appear at the old path")
+        withExtendedLifetime(v) {}
+    }
+
+    /// 必改 4（后半）：子目录缺失不得悄悄重建，提示文字要上知识库窗口
+    /// 模型——libraryDirsMissing 原本没有任何界面代码读它。
+    func testMissingSubdirectoriesAreReportedOnTheModelNotSilentlyRecreated() throws {
+        let v = try services()
+        try FileManager.default.removeItem(at: v.lib.trash)
+        v.indexLock.release()
+        let v2 = try services()
+        XCTAssertEqual(v2.libraryDirsMissing, ["trash"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: v2.lib.trash.path),
+                       "a missing directory must not be recreated behind the user's back")
+        let model = makeKnowledgeBaseModel(services: v2)
+        XCTAssertTrue(model.libraryNotice?.contains("trash") ?? false,
+                      "the notice must reach the KB window model")
+        withExtendedLifetime(v) {}
+    }
 }

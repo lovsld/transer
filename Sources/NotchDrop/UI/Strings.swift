@@ -132,4 +132,25 @@ enum Strings {
             ? "Settings file could not be read: \(reason). Defaults are in use and trash auto-clean is paused — nothing will be deleted until the file is fixed."
             : "设置文件读不出来:\(reason)。当前使用默认值,回收站自动清理已暂停——修好文件前不会删除任何东西。"
     }
+
+    // MARK: moved / missing library (S3 review 第 1 轮 必改 4)
+
+    /// Shown when the recorded library root is gone — the whole library was
+    /// moved or its volume unmounted. The app refuses to create an empty
+    /// library at the old path.
+    static func libraryMoved(_ path: String) -> String {
+        lang == .en
+            ? "The knowledge base at \(path) is no longer where it was — it may have been moved, or its volume unmounted. NotchDrop will not create an empty library at the old path; point the settings at the library's new location."
+            : "位于 \(path) 的知识库已不在原位——可能被整体移走,或所在卷宗已卸载。NotchDrop 不会在原路径新建空库;请在设置里把知识库指向新位置。"
+    }
+
+    /// Shown in the KB window when the root is there but subdirectories are
+    /// gone — they are NOT recreated (an empty directory would hide what
+    /// happened), the user sees which ones are missing.
+    static func libraryDirsMissing(_ dirs: [String]) -> String {
+        let list = dirs.joined(separator: "、")
+        return lang == .en
+            ? "Library subdirectories are missing and were not recreated: \(list). The library may be on an unmounted volume — nothing was deleted."
+            : "知识库子目录缺失,未自动重建:\(list)。知识库可能在已卸载的卷宗上——没有删除任何东西。"
+    }
 }

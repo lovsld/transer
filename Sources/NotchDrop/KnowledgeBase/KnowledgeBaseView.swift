@@ -68,6 +68,15 @@ struct KnowledgeBaseView: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 4)
                     }
+                    if let notice = model.libraryNotice {
+                        // S3 review 第 1 轮 必改 4: subdirectories missing,
+                        // not recreated — the window says which ones.
+                        Text(notice)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4)
+                    }
                     if let err = model.indexerError {
                         // Review #3: the indexer stopped on a write failure —
                         // the reason stays visible until the next good pass.
