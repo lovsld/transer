@@ -485,6 +485,16 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
         return v
     }
 
+    /// S3 item 5: how many jobs are still queued for the stage. `run(limit:)`
+    /// stops at the limit and leaves the rest pending, so a caller that must
+    /// drain the queue needs this to know when it is done.
+    func pendingCount(stage: String) -> Int {
+        var n = 0
+        _ = try? db.stmt("SELECT COUNT(*) FROM jobs WHERE stage=? AND state IN ('pending','running')")
+            .bind(1, stage).each { n = $0.int(0) }
+        return n
+    }
+
     /// Single source of truth for the job attempt budget (fix 4 / step 0):
     /// IndexerService degrades on the same count retryOrFail fails on.
     static let defaultMaxAttempts = 5
@@ -504,6 +514,21 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
             try db.stmt("UPDATE jobs SET state='pending', next_at=?, last_error=? WHERE id=?")
                 .bind(1, nowEpoch() + delay).bind(2, reason).bind(3, id).run()
         }
+    }
+
+    /// S3 item 3: requeue a job whose file could not be read RIGHT NOW —
+    /// permission denied, missing/unmounted directory, iCloud placeholder.
+    ///
+    /// Not `retryOrFail`: that spends one of the five attempts and caps the
+    /// backoff at 3600 s, so an unmounted volume burns the whole budget in
+    /// about an hour and then parks the job in 'failed' until the user clicks
+    /// retry. This gives the attempt back (`claimJobs` incremented it before
+    /// `process` ran) and waits a day, so a file that comes back is indexed
+    /// and a file that does not is retried daily instead of forever.
+    func requeueJob(_ id: Int, reason: String = "", delay: Int = 86400) throws {
+        try db.stmt("UPDATE jobs SET state='pending', attempts=MAX(attempts-1,0), "
+            + "next_at=?, last_error=? WHERE id=?")
+            .bind(1, nowEpoch() + delay).bind(2, reason).bind(3, id).run()
     }
 
     /// Final failure WITHOUT backoff: the work is already finished in its
@@ -616,11 +641,46 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
     }
 
     /// Drop everything except meta — the "rebuild from files" entry point.
+    ///
+    /// S3 item 5: `corrections` is NO LONGER cleared here. It holds the user's
+    /// edits to AI-generated fields, which are never written back to the .md
+    /// file, so a rebuild used to destroy them and nothing could put them
+    /// back. `dismissed_pairs`, `usage` and `meta` already survived;
+    /// `doc_mean_vectors` is a cache the indexer recomputes, so it stays
+    /// cleared.
     func clearForRebuild() throws {
         try db.transaction { db in
             for t in ["documents", "chunks", "chunks_fts", "vectors", "tags",
-                      "categories", "links", "corrections", "doc_mean_vectors"] {
+                      "categories", "links", "doc_mean_vectors"] {
                 try db.exec("DELETE FROM \(t)")
+            }
+        }
+    }
+
+    /// S3 item 5: the per-document state that lives ONLY in the index and is
+    /// therefore destroyed by `DELETE FROM documents`. Snapshot before the
+    /// clear, restore after the rebuild's upserts.
+    struct RebuildKeep {
+        var counters: [(id: String, lastOpened: Int?, hitCount: Int?)] = []
+    }
+
+    func snapshotForRebuild() throws -> RebuildKeep {
+        var keep = RebuildKeep()
+        try db.stmt("SELECT id, last_opened, hit_count FROM documents")
+            .each { keep.counters.append(($0.string(0) ?? "", $0.intOrNull(1), $0.intOrNull(2))) }
+        return keep
+    }
+
+    /// Put the snapshot back AFTER the rebuild's upserts have created the
+    /// rows. COALESCE keeps a value the rebuild itself wrote if the document
+    /// was re-indexed with a newer one; a document the rebuild never saw keeps
+    /// its history for the next time it does.
+    func restoreAfterRebuild(_ keep: RebuildKeep) throws {
+        try db.transaction { db in
+            for k in keep.counters {
+                try db.stmt("UPDATE documents SET last_opened=COALESCE(?, last_opened), "
+                    + "hit_count=COALESCE(?, hit_count) WHERE id=?")
+                    .bind(1, k.lastOpened).bind(2, k.hitCount).bind(3, k.id).run()
             }
         }
     }

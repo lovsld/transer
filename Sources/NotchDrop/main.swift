@@ -1483,6 +1483,65 @@ if args.contains("rebuildtest") {
     exit(fails == 0 ? 0 : 13)
 }
 
+/// S3 item 5: the rebuild, extracted so the tests can drive it without
+/// spawning the binary. Scan first, clear second; refuse when the index has
+/// documents but not one file was scanned; keep the per-document counters
+/// across the clear; drain the queue past the bound.
+struct RebuildOutcome {
+    var scanned = 0
+    var result = IndexerService.Result()
+    /// Non-nil when the rebuild refused and NOTHING was cleared.
+    var refused: String?
+}
+
+func runRebuildIndex(lib: LibraryStore, idx: IndexStore, indexer: IndexerService,
+                     roots: [URL]? = nil) -> RebuildOutcome {
+    var out = RebuildOutcome()
+    var scanned: [(id: String, path: String)] = []
+    var unreadable: [String] = []
+    // archive/ is scanned too: CleanupService.archive moves documents there
+    // and the old two-root walk dropped their rows on the next rebuild.
+    for root in roots ?? [lib.library, lib.topics, lib.archiveDir] {
+        guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else {
+            unreadable.append(root.path)
+            continue
+        }
+        for case let f as URL in e where f.pathExtension == "md" {
+            guard let data = try? Data(contentsOf: f),
+                  let fm = Frontmatter.parse(data),
+                  let id = fm.string("id") else { continue }
+            scanned.append((id, f.path))
+        }
+    }
+    let hadDocs = idx.documentCount()
+    if hadDocs > 0 && scanned.isEmpty {
+        let why = unreadable.isEmpty ? "" : " (unreadable: \(unreadable.joined(separator: ", ")))"
+        out.refused = "the index has \(hadDocs) documents but 0 files were scanned\(why)"
+        return out
+    }
+    let keep = (try? idx.snapshotForRebuild()) ?? IndexStore.RebuildKeep()
+    do { try idx.clearForRebuild() }
+    catch { out.refused = "clearForRebuild: \(error.localizedDescription)"; return out }
+    for s in scanned {
+        do { try idx.enqueueJob(docId: s.id, stage: "process", payload: s.path) }
+        catch { out.refused = "enqueueJob: \(error.localizedDescription)"; return out }
+    }
+    out.scanned = scanned.count
+    var r = indexer.run(limit: 10_000)
+    // Drain past the bound: run(limit:) stops at the limit and leaves the
+    // rest pending; the old code printed a half-built index and exited 0.
+    while idx.pendingCount(stage: "process") > 0 {
+        let more = indexer.run(limit: 10_000)
+        r.processed += more.processed; r.deleted += more.deleted
+        r.inaccessible += more.inaccessible; r.failed += more.failed
+        r.canceled += more.canceled
+        if more.writeError != nil { break }
+    }
+    try? idx.restoreAfterRebuild(keep)
+    out.result = r
+    return out
+}
+
 if args.contains("rebuild-index") {
     // True rebuild FROM FILES (fix 3): scan library/ + topics/, clear the
     // index, re-process everything. Embeddings hit EmbeddingCache first.
@@ -1496,25 +1555,33 @@ if args.contains("rebuild-index") {
     }()
     let lib = LibraryStore(root: libRoot)
     try? lib.ensureDirs()
+    // S3 item 5: the running app holds the same index.sqlite. Take the
+    // advisory lock first so a rebuild cannot interleave with a live app.
+    let lock = IndexLock(dir: lib.indexDir)
+    guard lock.acquire() else {
+        print("REBUILD refused: \(lib.indexDir.path)/index.lock is held — close the app (or the other rebuild) first.")
+        exit(13)
+    }
     let idx = try! IndexStore(path: lib.indexDir.appendingPathComponent("index.sqlite").path)
+    idx.libraryRoot = lib.root   // the app sets this (AppServices); the CLI never did
     let cache = try! EmbeddingCache(path: lib.indexDir.appendingPathComponent("embcache.sqlite").path)
     let gw = ModelGateway(settings: settings, usageStore: idx)
     let vs = ResidentVectorStore(model: idx.embeddingModel, dim: 0)
     let indexer = IndexerService(store: lib, index: idx, cache: cache, gateway: gw, vectors: vs)
-    try! idx.clearForRebuild()
-    var n = 0
-    for root in [lib.library, lib.topics] {
-        guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { continue }
-        for case let f as URL in e where f.pathExtension == "md" {
-            guard let data = try? Data(contentsOf: f),
-                  let fm = Frontmatter.parse(data),
-                  let id = fm.string("id") else { continue }
-            try idx.enqueueJob(docId: id, stage: "process", payload: f.path)
-            n += 1
-        }
+
+    // S3 item 5: SCAN FIRST, CLEAR SECOND. The old code cleared before
+    // scanning, so a throw mid-enqueue (disk full, a root that vanished) left
+    // the index empty and only partially repopulated. archive/ is scanned too:
+    // CleanupService.archive moves documents there and the old two-root walk
+    // dropped their rows on the next rebuild.
+    let out = runRebuildIndex(lib: lib, idx: idx, indexer: indexer)
+    lock.release()
+    if let refused = out.refused {
+        print("REBUILD refused: \(refused) under \(libRoot.path). Nothing was cleared.")
+        exit(14)
     }
-    let r = indexer.run(limit: 10_000)
-    print("REBUILD indexed=\(n) processed=\(r.processed) deleted=\(r.deleted) inaccessible=\(r.inaccessible) failed=\(r.failed) docs=\(idx.documentCount())")
+    let r = out.result
+    print("REBUILD indexed=\(out.scanned) processed=\(r.processed) deleted=\(r.deleted) inaccessible=\(r.inaccessible) failed=\(r.failed) docs=\(idx.documentCount())")
     exit(r.failed == 0 ? 0 : 12)
 }
 
