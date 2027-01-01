@@ -14,6 +14,7 @@ final class S3TrashTests: XCTestCase {
     private var indexer: IndexerService!
     private var trash: TrashService!
     private var clock: Date!
+    private var chmodded: [URL] = []
 
     override func setUpWithError() throws {
         root = URL(fileURLWithPath: "/tmp/notchdrop-s3trash-\(UUID().uuidString)")
@@ -43,6 +44,9 @@ final class S3TrashTests: XCTestCase {
     }
 
     override func tearDown() {
+        for d in chmodded { try? FileManager.default.setAttributes([.posixPermissions: 0o755],
+                                                                   ofItemAtPath: d.path) }
+        chmodded = []
         try? FileManager.default.removeItem(at: root)
         super.tearDown()
     }
@@ -252,5 +256,35 @@ final class S3TrashTests: XCTestCase {
         XCTAssertEqual(trash.purgeExpired(), 0,
                        "no trashed_at means not due — never the modification time")
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    /// trash/ 读不了（权限、挂载问题）时，补时间戳和清理都必须是空转：
+    /// 数不出文件就不动任何文件，更不能因为「看起来该删」就删。恢复
+    /// 权限后文件原样都在、也没被补过时间戳。
+    func testUnreadableTrashDirectoryPurgesNothing() throws {
+        let expired = lib.trash.appendingPathComponent("expired.md")
+        let at = TrashService.iso.string(from: clock.addingTimeInterval(-31 * 86400))
+        try "---\nid: exp\ntitle: Exp\ntrashed_at: \(at)\n---\n正文\n"
+            .write(to: expired, atomically: true, encoding: .utf8)
+        let nostamp = lib.trash.appendingPathComponent("nostamp.md")
+        try "---\nid: nostamp\ntitle: NoStamp\n---\n正文\n"
+            .write(to: nostamp, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.modificationDate: clock.addingTimeInterval(-60 * 86400)], ofItemAtPath: nostamp.path)
+
+        chmodded.append(lib.trash)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lib.trash.path)
+        XCTAssertEqual(trash.backStampMissingTimestamps(), 0,
+                       "an unreadable trash/ has no files to stamp")
+        XCTAssertEqual(trash.purgeExpired(), 0,
+                       "an unreadable trash/ purges nothing")
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lib.trash.path)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: expired.path),
+                      "the expired file survived — nothing was purged")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nostamp.path))
+        let fm = try XCTUnwrap(frontmatter(of: nostamp))
+        XCTAssertNil(fm.string("trashed_at"),
+                     "the no-stamp file was not stamped while the directory was unreadable")
+        XCTAssertEqual(docCount(), 0, "cleanup must not touch the index")
     }
 }

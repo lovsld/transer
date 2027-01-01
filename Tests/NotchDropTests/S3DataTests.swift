@@ -195,6 +195,96 @@ final class S3DataTests: XCTestCase {
         XCTAssertEqual(docCount(), 1, "nothing may be cleared when the rebuild refuses")
     }
 
+    /// 验收链（PLAN 第 4 节第 2 条的完整走法）：恢复一份被判重清掉的文件
+    /// → 两份都在库里 → 重建索引 → 两份仍然都在。恢复会记录 dismissed
+    /// pair，重建清索引时不能把它弄丢，否则重建的判重会把恢复的文件
+    /// 再清一次——用户恢复了两回，文件两回都不在。
+    func testRestoredDuplicateSurvivesRebuild() throws {
+        try addDoc("www", title: "W1", body: "同一份正文 巳")
+        try addDoc("xxx", title: "W2", body: "同一份正文 巳")
+        try indexer.sweepInbox()
+        let r = indexer.run(limit: 10)
+        XCTAssertEqual(r.processed, 2)
+        XCTAssertEqual(docCount(), 1, "the duplicate was trashed, one row remains")
+        let trashed = try XCTUnwrap(trashFiles().first)
+        let tfm = try XCTUnwrap(Frontmatter.parse(try Data(contentsOf: trashed)))
+        // Which of the two was trashed depends on enumeration order — read
+        // it off the file instead of assuming.
+        let trashedId = try XCTUnwrap(tfm.string("id"))
+        let survivorId = trashedId == "www" ? "xxx" : "www"
+        XCTAssertTrue(trash.restore(docId: trashedId), "restore puts the file back and re-enqueues it")
+        _ = indexer.run(limit: 10)
+        XCTAssertEqual(docCount(), 2, "the restored copy is indexed again — the pair is dismissed")
+        XCTAssertEqual(trashFiles().count, 0)
+        let survivorPath = docPath(survivorId)
+        let restoredPath = docPath(trashedId)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: survivorPath.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: restoredPath.path),
+                      "both copies are in the library")
+        let out = runRebuildIndex(lib: lib, idx: idx, indexer: indexer)
+        XCTAssertNil(out.refused)
+        XCTAssertEqual(out.scanned, 2, "the rebuild scans both copies")
+        XCTAssertEqual(docCount(), 2, "both copies stay indexed after the rebuild")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: survivorPath.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: restoredPath.path),
+                      "the rebuild must not eat the restored copy")
+        XCTAssertEqual(trashFiles().count, 0,
+                       "the dismissed pair must not merge again during the rebuild")
+    }
+
+    /// 验收（PLAN 第 4 节第 5 条）：重建前后，corrections、dismissed_pairs、
+    /// usage、打开和命中次数完全一致。corrections 和计数器由
+    /// testRebuildKeepsCorrectionsAndCounters 看着；dismissed_pairs 和
+    /// usage 此前只靠读代码确认「clearForRebuild 不删它们」——这里把
+    /// 断言补上，clearForRebuild 一旦多删一张表就红。
+    func testRebuildKeepsDismissedPairsAndUsage() throws {
+        try addDoc("yyy", title: "Y1", body: "同一份正文 午")
+        try addDoc("zzz", title: "Y2", body: "同一份正文 午")
+        try indexer.sweepInbox()
+        _ = indexer.run(limit: 10)
+        let trashed = try XCTUnwrap(trashFiles().first)
+        let tfm = try XCTUnwrap(Frontmatter.parse(try Data(contentsOf: trashed)))
+        let trashedId = try XCTUnwrap(tfm.string("id"))
+        let survivorId = trashedId == "yyy" ? "zzz" : "yyy"
+        XCTAssertTrue(trash.restore(docId: trashedId))
+        XCTAssertTrue(idx.isDismissed(survivorId, trashedId))
+        // 恢复会把文件放回 inbox 并重新入队——先跑完索引，两份都落到
+        // library/ 再拍快照。不然重建的排空会顺手把这个待处理任务也
+        // 索引了（那是正确行为），快照里就多出一行新文档。
+        _ = indexer.run(limit: 10)
+        XCTAssertEqual(docCount(), 2)
+        idx.addUsage(capability: "chat", calls: 7, tokens: 210)
+        idx.recordOpen(docId: survivorId)
+        idx.recordOpen(docId: survivorId)
+        idx.recordCorrection(docId: survivorId, field: "title", old: "旧题", new: "改过的题")
+
+        func dump(_ sql: String) -> [String] {
+            var rows: [String] = []
+            _ = try? idx.db.stmt(sql).each { row in
+                var cells: [String] = []
+                for i in 0..<Int(row.count) { cells.append(row.string(Int32(i)) ?? "NULL") }
+                rows.append(cells.joined(separator: "|"))
+            }
+            return rows
+        }
+        let dismissedBefore = dump("SELECT a, b FROM dismissed_pairs ORDER BY a, b")
+        let usageBefore = dump("SELECT day, capability, calls, tokens FROM usage ORDER BY day, capability")
+        let correctionsBefore = dump("SELECT doc_id, field, old, new FROM corrections ORDER BY id")
+        let countersBefore = dump("SELECT id, last_opened, hit_count FROM documents ORDER BY id")
+        XCTAssertEqual(dismissedBefore.count, 1, "sanity: the restored pair is on record")
+
+        let out = runRebuildIndex(lib: lib, idx: idx, indexer: indexer)
+        XCTAssertNil(out.refused)
+        XCTAssertEqual(dump("SELECT a, b FROM dismissed_pairs ORDER BY a, b"), dismissedBefore,
+                       "dismissed_pairs must survive the rebuild")
+        XCTAssertEqual(dump("SELECT day, capability, calls, tokens FROM usage ORDER BY day, capability"),
+                       usageBefore, "usage must survive the rebuild")
+        XCTAssertEqual(dump("SELECT doc_id, field, old, new FROM corrections ORDER BY id"),
+                       correctionsBefore, "corrections must survive the rebuild")
+        XCTAssertEqual(dump("SELECT id, last_opened, hit_count FROM documents ORDER BY id"),
+                       countersBefore, "open/hit counters must survive the rebuild")
+    }
+
     // MARK: ensureDirs — first use vs. "was there, now gone"
 
     func testEnsureDirsDoesNotRecreateAMissingDirectory() throws {

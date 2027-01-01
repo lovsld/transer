@@ -1536,6 +1536,14 @@ func runRebuildIndex(lib: LibraryStore, idx: IndexStore, indexer: IndexerService
         r.inaccessible += more.inaccessible; r.failed += more.failed
         r.canceled += more.canceled
         if more.writeError != nil { break }
+        // A pass that claims nothing means every remaining job is waiting on
+        // its backoff — retryOrFail / requeueJob set next_at in the future,
+        // and claimJobs only picks up due jobs. Spinning on that would burn
+        // CPU until the backoff expires (a day, for an inaccessible file);
+        // stop instead and leave the jobs pending for the app's scheduler,
+        // which wakes at the earliest next_at.
+        if more.processed + more.deleted + more.inaccessible
+         + more.failed + more.canceled == 0 { break }
     }
     try? idx.restoreAfterRebuild(keep)
     out.result = r
