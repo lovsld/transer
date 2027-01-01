@@ -83,7 +83,25 @@ final class LibraryStore {
     /// each need exactly one of them and must not fail because a directory
     /// the user removed is not coming back on its own.
     func ensureOneDir(_ url: URL) throws {
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        // S3 review 第 2 轮 必改 1: a recorded root that is gone is a MOVE —
+        // no write may recreate it, single-directory or not. Otherwise one
+        // dropped file rebuilds the old path, and the next launch reads an
+        // empty library over the top of the real one. Callers fall back
+        // (the offline result writer writes to the Output folder instead).
+        var isDir: ObjCBool = false
+        let fm = FileManager.default
+        if (!fm.fileExists(atPath: root.path, isDirectory: &isDir) || !isDir.boolValue),
+           LibraryRegistry.isRemembered(root.path) {
+            throw WriteError.libraryMoved(root)
+        }
+        try fm.createDirectory(at: url, withIntermediateDirectories: true)
+    }
+
+    /// S3 review 第 2 轮 必改 1: the write refusals that carry a reason.
+    enum WriteError: Error {
+        /// The recorded library root is gone — recreating it (even just one
+        /// subdirectory, which drags the root along) would hide the real one.
+        case libraryMoved(URL)
     }
 
     // MARK: hashing

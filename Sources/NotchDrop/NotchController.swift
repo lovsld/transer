@@ -147,12 +147,23 @@ final class NotchController {
                 return try Output.write(baseName: target, text: text).path
             }
             let isURL = target.hasPrefix("http://") || target.hasPrefix("https://")
-            let url = try lib.writeNew(
-                id: idGen(), title: (target as NSString).lastPathComponent,
-                sourceType: isURL ? "url" : "file", source: target,
-                body: Data(text.utf8))
-            debugLog("library: wrote inbox/\(url.lastPathComponent) (index offline)")
-            return url.path
+            do {
+                let url = try lib.writeNew(
+                    id: idGen(), title: (target as NSString).lastPathComponent,
+                    sourceType: isURL ? "url" : "file", source: target,
+                    body: Data(text.utf8))
+                debugLog("library: wrote inbox/\(url.lastPathComponent) (index offline)")
+                return url.path
+            } catch LibraryStore.WriteError.libraryMoved {
+                // S3 review 第 2 轮 必改 1: the library was moved — the inbox
+                // write refused (rightly: recreating the old path would hide
+                // the real library). The conversion result must not be lost:
+                // it goes to the Output folder instead, where the user still
+                // finds it; the move stays visible on the next launch.
+                let out = try Output.write(baseName: target, text: text)
+                debugLog("library moved: wrote \(out.lastPathComponent) to the Output folder instead of the inbox")
+                return out.path
+            }
         }
     }
 
