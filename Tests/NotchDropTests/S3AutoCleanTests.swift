@@ -75,4 +75,54 @@ final class S3AutoCleanTests: XCTestCase {
         XCTAssertNotNil(fm.string("trashed_at"), "the first pass back-stamps too")
         XCTAssertEqual(services.index.documentCount(), 0, "cleanup must not touch the index")
     }
+
+    /// 定时器不能把「距离零点的秒数」当成 uptime 的绝对值用：机器开机
+    /// 早就超过那个数，deadline 永远落在过去，DispatchSource 会立刻触发，
+    /// 而每次触发又用同一个过去的 deadline 重排——runTrashPass 变成死
+    /// 循环，永远在扫回收站。用可观察的副作用钉住：第一轮跑完后，再丢一
+    /// 个过期文件进 trash/，接下来几秒内不允许有任何清理把它吃掉——下一
+    /// 次清理在零点，几小时后。
+    func testNoPassRunsBetweenTheFirstPassAndMidnight() throws {
+        // 离零点太近时 deadline 本来就短（生产代码兜底 1 秒），跳过，
+        // 免得午夜边界抖动。
+        let toMidnight = Calendar.current
+            .dateComponents([.second], from: Date(),
+                            to: AppServices.nextLocalMidnight(from: Date())).second ?? 0
+        try XCTSkipIf(toMidnight < 300, "within five minutes of midnight")
+
+        let services = try XCTUnwrap(services)
+        let trash = services.lib.trash
+        let iso = TrashService.iso
+        let now = Date()
+        let expired = trash.appendingPathComponent("first.md")
+        try "---\nid: first\ntitle: First\ntrashed_at: \(iso.string(from: now.addingTimeInterval(-31 * 86400)))\n---\n正文\n"
+            .write(to: expired, atomically: true, encoding: .utf8)
+
+        services.startTrashAutoClean()
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline, FileManager.default.fileExists(atPath: expired.path) {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expired.path),
+                       "the first pass must run")
+
+        // 第一轮之后、零点之前：不该再有任何清理。带 bug 的定时器此刻正在
+        // 死循环里，这个文件毫秒级就会被吃掉；修好后它要等到零点。
+        let late = trash.appendingPathComponent("late.md")
+        try "---\nid: late\ntitle: Late\ntrashed_at: \(iso.string(from: now.addingTimeInterval(-31 * 86400)))\n---\n正文\n"
+            .write(to: late, atomically: true, encoding: .utf8)
+        var purgedEarly = false
+        let pollUntil = Date().addingTimeInterval(2)
+        while Date() < pollUntil {
+            Thread.sleep(forTimeInterval: 0.05)
+            if !FileManager.default.fileExists(atPath: late.path) {
+                purgedEarly = true
+                break
+            }
+        }
+        XCTAssertFalse(purgedEarly,
+                       "no pass may run between the first pass and midnight — a timer that mistakes seconds-to-midnight for uptime fires at once and loops")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: late.path),
+                      "the late file waits for the next midnight")
+    }
 }

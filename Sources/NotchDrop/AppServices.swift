@@ -306,13 +306,18 @@ final class AppServices {
         cleanLock.lock()
         cleanTimer?.cancel()
         let t = DispatchSource.makeTimerSource(queue: trashQueue)
-        // Monotonic deadline. A wall deadline would be more correct across
-        // sleep (IndexScheduler.wakeScheduler uses one), but DispatchTime in
-        // this SDK only exposes uptimeNanoseconds; the wake observer below
-        // covers the slept-past-the-boundary case, and rescheduling at the
-        // next midnight after every fire keeps any drift to one day.
+        // Monotonic deadline: add the gap to *now's* uptime, not to zero.
+        // Turning the gap into a raw uptime value lands the deadline in the
+        // past on any machine up longer than the gap — always, past a few
+        // hours — so the source fires at once, and rescheduling into the same
+        // past deadline turns the pass into a tight loop. A wall deadline
+        // would be more correct across sleep (IndexScheduler.wakeScheduler
+        // uses one), but DispatchTime in this SDK only exposes
+        // uptimeNanoseconds; the wake observer below covers the
+        // slept-past-the-boundary case, and rescheduling at the next midnight
+        // after every fire keeps any drift to one day.
         let interval = max(1.0, when.timeIntervalSinceNow)
-        t.schedule(deadline: .init(uptimeNanoseconds: UInt64(interval * 1_000_000_000)),
+        t.schedule(deadline: DispatchTime.now() + DispatchTimeInterval.seconds(Int(interval)),
                    repeating: 86400)
         t.setEventHandler { [weak self] in
             guard let self else { return }
