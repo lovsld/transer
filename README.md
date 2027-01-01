@@ -7,7 +7,7 @@
 - Swift 侧不使用第三方依赖
 - 状态：**开发中，尚未达到日常可用**。请先看[当前状态与已知问题](#当前状态与已知问题)
 
-> 本文按 S2 合并后的 `main` 编写。
+> 本文按 S3 合并后的 `main` 编写。
 
 ## 目录
 
@@ -60,15 +60,13 @@
 
 阶段 1（转换与索引）和阶段 2（知识库窗口）的功能代码已经写完。目前在做 S1–S6 修复，目标是让各模块真正接通，再开始剪贴板等新功能。
 
-**S1、S2 已完成并合并，当前在做 S3。** 详情见 `docs/HANDOFF.md`。
+**S1、S2、S3 已完成并合并，当前在做 S4。** 详情见 `docs/HANDOFF.md`。
 
 ### 影响使用的问题
 
 | 问题 | 计划 |
 |---|---|
-| `rebuild-index` 会清掉分类纠正记录 | S3 |
-| 在 Finder 里删掉的文档，再次拖入会被当成重复项 | S3 |
-| 回收站的到期自动清理没有启用 | S3 |
+| 有意删除或移动知识库后，应用拒绝启动，界面上没有改位置的入口 | S4 |
 | 设置窗口没有正常入口，也不能配置问答和嵌入模型 | S4 |
 | 打包版缺少 markitdown，不能转换 Office 和 HTML | S4 |
 | 从 Finder 启动时，很可能找不到 Homebrew 安装的工具 | S4，待验证 |
@@ -174,7 +172,7 @@ NOTCH_OPEN_SETTINGS=1 .build/debug/NotchDrop
 | `review_confidence_threshold` | `0.6` | 低于此值进入「待整理」 |
 | `duplicate_similarity_threshold` | `0.95` | 疑似重复的相似度 |
 | `archive_cold_days` | `90` | 多久没用就建议归档 |
-| `trash_retention_days` | `30` | 回收站保留天数，自动清理尚未启用 |
+| `trash_retention_days` | `30` | 回收站保留天数。超期文件永久删除，从自动清理启用那天起算；`0` 表示不清理 |
 | `search_max_token_df`、`search_fts_hit_budget` | `0.3`、`0.1` | 宽泛查询的性能控制 |
 
 容易踩的坑：
@@ -208,6 +206,8 @@ security add-generic-password -U -s io.lovsld.notchdrop -a chat-key -w
 | `NOTCH_OPEN_KB`、`NOTCH_KB_*` | 截图和自动化，仅调试版可用 |
 
 ## 数据存放位置
+
+应用在 `~/Library/Application Support/NotchDrop/known-libraries.json` 记录用过的知识库路径。记录过的知识库不见了，应用不会在原处新建空库。如果是你有意删除或移走，删掉这个文件即可重新开始。
 
 ```text
 ~/NotchDropLibrary/            知识库，可用 library_dir 修改
@@ -356,8 +356,8 @@ engine/notch_engine/
 | `login` | 安装登录启动项，仅用于打包后的应用 |
 | `seedkb --dir <目录> --count <数量>` | 生成测试知识库 |
 
-- **运行 `index` 或 `rebuild-index` 前先退出应用。** 它们会另开数据库连接，应用内的向量矩阵不会同步。
-- `rebuild-index` 目前会清掉分类纠正记录，请先备份 `.index/`。它只扫描 `library/` 和 `topics/`。
+- **运行 `index` 或 `rebuild-index` 前先退出应用。** 应用运行时这两个命令会直接退出。
+- `rebuild-index` 扫描 `library/`、`topics/` 和 `archive/`，保留分类纠正、打开次数等记录。
 
 ## 测试
 
@@ -415,8 +415,8 @@ swift build --sanitize=thread --scratch-path .build-tsan
 |---|---|---|
 | S1 | 共用服务与入库调度 | 已完成 |
 | S2 | 队列恢复、引擎重启与取消 | 已完成 |
-| S3 | 重建、去重、回收站的数据安全 | 进行中 |
-| S4 | 设置入口、打包依赖、PATH | 未开始 |
+| S3 | 重建、去重、回收站的数据安全 | 已完成 |
+| S4 | 设置入口、打包依赖、PATH | 进行中 |
 | S5 | 压缩包限制、OCR 截断、转写语言 | 未开始 |
 | S6 | 拆分 `main.swift`、CI、文档修正 | 未开始 |
 

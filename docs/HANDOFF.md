@@ -7,12 +7,12 @@
 - 仓库：git@github.com:lovsld/transer.git（公开）
 - 产品：拖文件到 Mac 刘海 → 转成 Markdown → 进入本地知识库 → 搜索和提问。详见 README.md
 - 现在做的事：S1–S6 修复阶段。全部完成前不加新功能
-- 当前位置：S1、S2 已合并到 main，下一阶段 S3
+- 当前位置：S1、S2、S3 已合并到 main，下一阶段 S4
 
 | 分支 | 说明 |
 |---|---|
-| main | 含 S1（通过版本 6e7dac1）和 S2（通过版本 683d044） |
-| stage/s3-data | S3 工作分支，从最新 main 建立 |
+| main | 含 S1（6e7dac1）、S2（683d044）、S3（35eadb7） |
+| stage/s4-settings | S4 工作分支，从最新 main 建立 |
 
 开始前先 `git fetch`，确认远端是否已有更新的提交。有的话，以仓库里最新的 `docs/handoff/` 记录为准。
 
@@ -44,7 +44,7 @@
 - 不直接推 main，不强推，不改写已推送的历史。
 - 用户没有明确说「通过」，不合并，也不开始下一阶段。
 - 发现范围外的问题，记进交接文件，不顺手改。
-- 测试只用临时目录，不碰用户真实的知识库、设置和钥匙串。跑测试前把 `CFFIXED_USER_HOME` 和 `NOTCH_OUTPUT_DIR` 指到临时目录（S2 有一版测试写进了 `~/NotchDropOut`）。
+- 测试只用临时目录，不碰用户真实的知识库、设置和钥匙串。`CFFIXED_USER_HOME` 隔离不了钥匙串，涉及密钥的测试要注入单独的服务名。跑测试前把 `CFFIXED_USER_HOME` 和 `NOTCH_OUTPUT_DIR` 指到临时目录（S2 有一版测试写进了 `~/NotchDropOut`）。
 - 没跑过的就写「未验证」，不能写成通过。
 
 与用户沟通用简体中文，先说结论，用词平实。
@@ -53,14 +53,14 @@
 
 如果你是开发会话
 
-1. 从最新 main 建 `stage/s3-data`，跑一次 ./scripts/test_all.sh 作为基线。
-2. 按 WORK_GUIDE 的 S3 和 PLAN_S2_S6 第 4 节做。每个缺陷先写会失败的测试。
-3. 修完把旧缺陷放回去，确认测试变红，输出写进交接文件。
-4. 写 docs/handoff/s3.md，推送，报告提交号，停下。
+1. 从最新 main 建 `stage/s4-settings`，跑一次 ./scripts/test_all.sh 作为基线。
+2. S4 分两批。先做 PLAN_S2_S6 第 5 节的 A（设置），推送后停下等 review；B（打包）之后做。
+3. 每个缺陷先写会失败的测试；修完把旧缺陷放回去，确认测试变红。
+4. 写 docs/handoff/s4.md，推送，报告提交号，停下。
 
 如果你是 review 会话
 
-1. 用 `git diff origin/main..origin/stage/s3-data` 审查。
+1. 用 `git diff origin/main..origin/stage/s4-settings` 审查。
 2. 对照验收标准，检查测试是否真的走到目标路径。
 3. 给出结论：通过，或「必改」「应改」「小问题」清单。
 
@@ -80,11 +80,6 @@
 ## 6. 之后的阶段
 
 完整要求见 docs/WORK_GUIDE.md。这里只列容易忽略的重点。
-
-S3 数据安全
-
-- 不要先启用自动清理。 去重丢进回收站的文件没有写 trashed_at，会退回使用文件修改时间，旧文件可能被立即永久删除。必须先补时间戳。
-- corrections 只存在数据库里，重建时不能清空。
 
 S4 设置与打包
 
