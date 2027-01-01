@@ -198,21 +198,44 @@ final class IndexerService {
         // library with nothing — the row pointed at a path that no longer
         // existed. S3 item 4: a pair the user already said to keep both is
         // never a duplicate again.
+        //
+        // S3 review 第 1 轮 必改 3: "still there" now has THREE answers and
+        // only .found dedupes. .missing — the candidate's file was deleted
+        // (Finder): its row is a ghost, and merely letting the new file past
+        // the check left the ghost in the index, so one search hit BOTH ids
+        // for the re-dropped content. The ghost row is cleared here and the
+        // new file indexes normally. .inaccessible — the file exists but
+        // cannot be read: neither judged nor cleared (the S3 item 3 rule —
+        // never act on a file we cannot see); the job requeues.
         if let existingId = existingDuplicate(hash: hash, exceptId: docId),
-           !dismissed(a: docId, b: existingId),
-           originalStillExists(existingId) {
-            debugLog("indexer: \(docId) duplicates \(existingId)")
-            do {
-                try index.db.critical {
-                    if isCanceled(jobId) { throw CancelledError() }
-                    appendAlsoFrom(existingId: existingId,
-                                   source: doc.source.isEmpty ? doc.url.path : doc.source,
-                                   trashedFrom: doc.url.path)
-                    _ = try store.moveToTrash(doc.url, from: doc.url.path, trashedAt: now())
-                }
-            } catch is CancelledError { return .canceled }
-            catch { return .retry("trash move failed") }
-            return .processed
+           !dismissed(a: docId, b: existingId) {
+            switch lookupDocument(existingId) {
+            case .found:
+                debugLog("indexer: \(docId) duplicates \(existingId)")
+                do {
+                    try index.db.critical {
+                        if isCanceled(jobId) { throw CancelledError() }
+                        appendAlsoFrom(existingId: existingId,
+                                       source: doc.source.isEmpty ? doc.url.path : doc.source,
+                                       trashedFrom: doc.url.path)
+                        _ = try store.moveToTrash(doc.url, from: doc.url.path, trashedAt: now())
+                    }
+                } catch is CancelledError { return .canceled }
+                catch { return .retry("trash move failed") }
+                return .processed
+            case .missing:
+                debugLog("indexer: \(existingId) is a ghost duplicate — clearing its row")
+                do {
+                    try index.db.critical {
+                        if isCanceled(jobId) { throw CancelledError() }
+                        try clearStaleOriginal(existingId)
+                    }
+                } catch is CancelledError { return .canceled }
+                catch { return .retry("ghost duplicate row clear failed") }
+                // fall through — the new file indexes normally below
+            case .inaccessible(let why):
+                return .inaccessible(why)
+            }
         }
 
         // Enrich (chat): structured title/summary/category/tags/language.
@@ -707,17 +730,18 @@ final class IndexerService {
         return hit
     }
 
-    /// S3 item 2: the duplicate candidate must still be on disk. Check the
-    /// path the index recorded first; when that is gone, look the document up
-    /// by id anywhere under the library root — the user may have moved it.
-    /// Only when neither finds a file is the old row stale and the new file
-    /// allowed in.
-    private func originalStillExists(_ docId: String) -> Bool {
-        var path: String?
-        _ = try? index.db.stmt("SELECT path FROM documents WHERE id=?")
-            .bind(1, docId).each { path = $0.string(0) }
-        if let path, FileManager.default.fileExists(atPath: path) { return true }
-        return findDocument(docId) != nil
+    /// S3 review 第 1 轮 必改 3: wipe a ghost duplicate's row — the file
+    /// behind it is gone, so the index (and every search hit it produces) is
+    /// stale. Same order TrashService.delete uses: chunk ids first, then
+    /// deleteDocument (which owns chunks/FTS/tags/links), then the resident
+    /// matrix. Runs inside the caller's critical section, after the job's
+    /// cancellation re-check.
+    private func clearStaleOriginal(_ docId: String) throws {
+        var chunkIds: [Int] = []
+        _ = try? index.db.stmt("SELECT id FROM chunks WHERE doc_id=?")
+            .bind(1, docId).each { chunkIds.append($0.int(0)) }
+        try index.deleteDocument(id: docId)
+        for cid in chunkIds { vectors.remove(chunkId: cid) }
     }
 
     /// S3 item 4: the user restored one half of a duplicate pair and said

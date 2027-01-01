@@ -132,7 +132,10 @@ final class S3TrashTests: XCTestCase {
         try indexer.sweepInbox()
         let r = indexer.run(limit: 10)
         XCTAssertEqual(r.processed, 1)
-        XCTAssertEqual(docCount(), 2, "the new file must be indexed, not trashed")
+        // S3 review 第 1 轮 必改 3：重投的重复文档现在会把「原文件已没了」
+        // 的旧索引行一并清掉，而不是只跳过判重——docCount 是 1（只剩新
+        // 文件）。只跳判重的话新文件进来了，幽灵行还在污染搜索结果。
+        XCTAssertEqual(docCount(), 1, "the new file is indexed and the ghost row is cleared")
         XCTAssertEqual(trashFiles().count, 0, "nothing should be in the trash")
     }
 
