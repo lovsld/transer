@@ -78,4 +78,47 @@ final class S3Round2ExtraTests: XCTestCase {
                       "the re-enabled window restarts from today — the old file is not due")
         v.stopTrashAutoClean()
     }
+
+    /// 必改 3 防变异：损坏文件保存前留下的备份必须逐字节等于原文件；
+    /// 而正常（文件健康）的保存不得产生任何新备份，否则设置窗口每保存
+    /// 一次都在目录里留垃圾。
+    ///
+    /// 计数只认 `settings.json.corrupt-` 前缀，并在开头清场——同目录还有
+    /// `known-libraries.json`（别的用例建的）和历次运行可能残留的 `.bak`，
+    /// 用「非 settings.json 即备份」会把它们误算进来。
+    func testCorruptBackupIsByteExactAndNormalSavesLeaveNoBackup() throws {
+        let dir = SettingsStore.url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        func files() -> [URL] {
+            (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        }
+        func backupNames() -> Set<String> {
+            Set(files().filter { $0.lastPathComponent.hasPrefix("settings.json.corrupt-") }
+                      .map { $0.lastPathComponent })
+        }
+        func clear() {
+            for f in files() where f.lastPathComponent.hasPrefix("settings.json") {
+                try? FileManager.default.removeItem(at: f)
+            }
+        }
+        clear()
+        defer { clear() }
+        // 1) 损坏 → 保存：备份存在、内容逐字节一致、新文件可正常解码。
+        let broken = #"{"trash_retention_days": 0, "daily_call_limit": "200"}"#
+        try broken.write(to: SettingsStore.url, atomically: true, encoding: .utf8)
+        try SettingsStore.save(SettingsStore.load())
+        let backups = files().filter {
+            $0.lastPathComponent.hasPrefix("settings.json.corrupt-")
+                && (try? Data(contentsOf: $0)) == Data(broken.utf8)
+        }
+        XCTAssertEqual(backups.count, 1, "the corrupt file must be kept byte-exactly, once")
+        XCTAssertNoThrow(try JSONDecoder().decode(AppSettings.self,
+                                                  from: Data(contentsOf: SettingsStore.url)),
+                         "after the save the settings file must be decodable")
+        // 2) 健康文件再保存：不得产生新备份（用前后差集，免疫残留文件）。
+        let before = backupNames()
+        try SettingsStore.save(SettingsStore.load())
+        XCTAssertEqual(backupNames().subtracting(before).count, 0,
+                       "a healthy save must not leave another backup behind")
+    }
 }

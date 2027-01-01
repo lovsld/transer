@@ -145,8 +145,27 @@ enum SettingsStore {
     }
 
     static func save(_ s: AppSettings) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
-                                                withIntermediateDirectories: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // S3 review 第 2 轮 必改 3: before overwriting a CORRUPT file, keep
+        // a timestamped copy. load() turns unreadable settings into the
+        // defaults, so a bare save silently replaces the user's file with
+        // those defaults — the app then reports "healthy" and auto-clean
+        // resumes on the default retention. Best-effort: a failed backup is
+        // logged but must not block the save the user explicitly asked for.
+        if case .corrupt = loadState(), let data = try? Data(contentsOf: url) {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_POSIX")
+            f.dateFormat = "yyyy-MM-dd-HHmmss"
+            let backup = url.deletingLastPathComponent()
+                .appendingPathComponent("settings.json.corrupt-\(f.string(from: Date())).bak")
+            do {
+                try data.write(to: backup, options: .atomic)
+                debugLog("SettingsStore: corrupt settings copied to \(backup.lastPathComponent) before overwrite")
+            } catch {
+                debugLog("SettingsStore: corrupt settings backup FAILED (\(error)) — overwriting anyway")
+            }
+        }
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         try enc.encode(s).write(to: url, options: .atomic)
