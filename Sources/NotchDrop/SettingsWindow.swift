@@ -138,6 +138,7 @@ final class SettingsWindowController {
     @objc private func saveAll() {
         var s = SettingsStore.load()
         let keys = ["vision", "transcribe", "summary"]
+        var keychainFailed = false
         for (i, cap) in caps.enumerated() {
             var cfg: CapabilitySettings
             switch i {
@@ -147,8 +148,10 @@ final class SettingsWindowController {
             }
             cfg.base_url = cap.2.stringValue
             cfg.model = cap.3.stringValue
-            if !cap.4.stringValue.isEmpty {
-                Keychain.set(cap.4.stringValue, account: "\(keys[i])-key")
+            // S4 A3: empty field clears the stored key (the old wiring kept
+            // the old key silently); failures are reported in the feedback.
+            if !Keychain.setOrClear(cap.4.stringValue, account: "\(keys[i])-key") {
+                keychainFailed = true
             }
             switch i {
             case 0: s.vision = cfg
@@ -169,7 +172,9 @@ final class SettingsWindowController {
         // neither may run on the main thread while an indexing pass holds
         // db.critical. Hop to the serial background queue; consecutive saves
         // apply in order and the last one wins.
-        testLabel.stringValue = SettingsSave.attempt(s) { AppServices.shared?.applySettingsOnBackground($0) }
+        var feedback = SettingsSave.attempt(s) { AppServices.shared?.applySettingsOnBackground($0) }
+        if keychainFailed { feedback += "；密钥写入失败" }
+        testLabel.stringValue = feedback
     }
 
     @objc private func testAll() {
