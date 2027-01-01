@@ -174,8 +174,10 @@ final class IndexerService {
                 case .inaccessible(let why): return .inaccessible(why)
                 }
             }
-            catch let LibraryStore.ReadError.inaccessible(_, why) { return .inaccessible(why) }
-            catch { return .inaccessible("\(error)") }
+            catch {
+                if case let LibraryStore.ReadError.inaccessible(_, why) = error { return .inaccessible(why) }
+                return .inaccessible("\(error)")
+            }
         } else {
             switch lookupDocument(docId) {
             case .found(let d): doc = d
@@ -649,8 +651,10 @@ final class IndexerService {
         guard let path = documentPath(id) else { return .missing }
         do { return .found(try store.readDocument(at: URL(fileURLWithPath: path))) }
         catch LibraryStore.ReadError.notFound { }
-        catch let LibraryStore.ReadError.inaccessible(_, why) { return .inaccessible(why) }
-        catch { return .inaccessible("\(error)") }
+        catch {
+            if case let LibraryStore.ReadError.inaccessible(_, why) = error { return .inaccessible(why) }
+            return .inaccessible("\(error)")
+        }
         debugLog("indexer: path repair for \(id) (\(path))")
         let name = (path as NSString).lastPathComponent
         if nameCache == nil {
@@ -676,8 +680,10 @@ final class IndexerService {
         }
         do { return .found(try store.readDocument(at: u)) }
         catch LibraryStore.ReadError.notFound { return .missing }
-        catch let LibraryStore.ReadError.inaccessible(_, why) { return .inaccessible(why) }
-        catch { return .inaccessible("\(error)") }
+        catch {
+            if case let LibraryStore.ReadError.inaccessible(_, why) = error { return .inaccessible(why) }
+            return .inaccessible("\(error)")
+        }
     }
 
     func findDocument(_ id: String) -> LibraryDocument? {

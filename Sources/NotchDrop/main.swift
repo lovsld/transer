@@ -143,7 +143,7 @@ if args.contains("libtest") {
     check("moveToTrash stamps trashed_at", tfm?.string("trashed_at") != nil)
     // S3 item 3: a missing file is notFound, an unreadable one is inaccessible.
     var readErr: LibraryStore.ReadError?
-    do { _ = try store.readDocument(at: moved) } catch let e as LibraryStore.ReadError { readErr = e }
+    do { _ = try store.readDocument(at: moved) } catch let e { readErr = e }
     check("readDocument notFound", { if case .notFound = readErr { return true }; return false }())
     try? FileManager.default.removeItem(at: tmp)
 
@@ -785,7 +785,7 @@ if args.contains("fix4test") {
         // sweepInbox would re-enqueue them (their job rows were just wiped);
         // each scenario owns a clean inbox.
         try? FileManager.default.removeItem(at: lib.inbox)
-        try? lib.ensureDirs()
+        _ = try? lib.ensureDirs()
         let chat = FStub("chat"); chat.chatMode = mode
         let emb = FStub("embedding")
         let (idx, _, _, _, svc) = stack(chat: chat, emb: emb)
@@ -1554,7 +1554,7 @@ if args.contains("rebuild-index") {
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("NotchDropLibrary")
     }()
     let lib = LibraryStore(root: libRoot)
-    try? lib.ensureDirs()
+    _ = try? lib.ensureDirs()
     // S3 item 5: the running app holds the same index.sqlite. Take the
     // advisory lock first so a rebuild cannot interleave with a live app.
     let lock = IndexLock(dir: lib.indexDir)
@@ -1597,7 +1597,7 @@ if args.contains("index") {
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("NotchDropLibrary")
     }()
     let lib = LibraryStore(root: libRoot)
-    try? lib.ensureDirs()
+    _ = try? lib.ensureDirs()
     let idx = try! IndexStore(path: lib.indexDir.appendingPathComponent("index.sqlite").path)
     let cache = try! EmbeddingCache(path: lib.indexDir.appendingPathComponent("embcache.sqlite").path)
     let gw = ModelGateway(settings: settings, usageStore: idx)

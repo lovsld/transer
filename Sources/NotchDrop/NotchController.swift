@@ -173,7 +173,7 @@ final class NotchController {
             debugLog("wireLibrary: no AppServices (index open failed) — drops go to inbox")
             let settings = SettingsStore.load()
             let lib = LibraryStore(root: AppServices.resolveRoot(settings: settings))
-            try? lib.ensureDirs()
+            _ = try? lib.ensureDirs()
             queue.resultWriter = NotchController.offlineResultWriter(
                 lib: lib, outputMode: settings.output_mode)
             return
