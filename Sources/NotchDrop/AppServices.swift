@@ -145,7 +145,10 @@ final class AppServices {
         // Carry the notice here; runTrashPass re-checks per pass, so a
         // fixed file re-enables cleanup without a restart.
         if case .corrupt(let reason) = SettingsStore.loadState() {
-            self.settingsNotice = Strings.settingsCorrupt(reason)
+            // S4 A2: 损坏时先备份再提示——不等用户点保存，检测到这里
+            // 就留下逐字节备份，提示文案指向它。
+            let backup = SettingsStore.backupCorruptIfNeeded()
+            self.settingsNotice = Strings.settingsCorrupt(reason, backupName: backup?.lastPathComponent)
             debugLog("AppServices: settings unreadable — \(reason); trash auto-clean paused")
         }
         // S3 item 5: hold the advisory lock on `.index/` for the life of the
@@ -241,7 +244,8 @@ final class AppServices {
         // S3 review 第 1 轮 必改 1: re-check the file after a save — the
         // notice clears as soon as settings.json decodes again.
         if case .corrupt(let reason) = SettingsStore.loadState() {
-            settingsNotice = Strings.settingsCorrupt(reason)
+            let backup = SettingsStore.backupCorruptIfNeeded()
+            settingsNotice = Strings.settingsCorrupt(reason, backupName: backup?.lastPathComponent)
         } else {
             settingsNotice = nil
         }

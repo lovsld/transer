@@ -164,30 +164,65 @@ enum SettingsStore {
         }
     }
 
+    /// S4 A2: back up a CORRUPT settings file before anything notifies the
+    /// user about it (损坏时先备份再提示). Idempotent per content: the
+    /// notice path re-checks on every applySettings/trash pass, and piling
+    /// up identical backups each time would litter the directory. Returns
+    /// the backup URL (new, or an existing byte-identical one); nil when
+    /// the file is not corrupt or the backup write failed — best-effort,
+    /// the notice must still go out.
+    static func backupCorruptIfNeeded() -> URL? {
+        guard case .corrupt = loadState(), let data = try? Data(contentsOf: url) else { return nil }
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        let existing = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        for f in existing where f.lastPathComponent.hasPrefix("settings.json.corrupt-") {
+            if let d = try? Data(contentsOf: f), d == data { return f }
+        }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_POSIX")
+        f.dateFormat = "yyyy-MM-dd-HHmmss"
+        let backup = dir.appendingPathComponent("settings.json.corrupt-\(f.string(from: Date())).bak")
+        do {
+            try data.write(to: backup, options: .atomic)
+            debugLog("SettingsStore: corrupt settings copied to \(backup.lastPathComponent)")
+            return backup
+        } catch {
+            debugLog("SettingsStore: corrupt settings backup FAILED (\(error))")
+            return nil
+        }
+    }
+
     static func save(_ s: AppSettings) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        // S3 review 第 2 轮 必改 3: before overwriting a CORRUPT file, keep
-        // a timestamped copy. load() turns unreadable settings into the
-        // defaults, so a bare save silently replaces the user's file with
-        // those defaults — the app then reports "healthy" and auto-clean
-        // resumes on the default retention. Best-effort: a failed backup is
-        // logged but must not block the save the user explicitly asked for.
-        if case .corrupt = loadState(), let data = try? Data(contentsOf: url) {
-            let f = DateFormatter()
-            f.locale = Locale(identifier: "en_POSIX")
-            f.dateFormat = "yyyy-MM-dd-HHmmss"
-            let backup = url.deletingLastPathComponent()
-                .appendingPathComponent("settings.json.corrupt-\(f.string(from: Date())).bak")
-            do {
-                try data.write(to: backup, options: .atomic)
-                debugLog("SettingsStore: corrupt settings copied to \(backup.lastPathComponent) before overwrite")
-            } catch {
-                debugLog("SettingsStore: corrupt settings backup FAILED (\(error)) — overwriting anyway")
-            }
-        }
+        // S3 review 第 2 轮 必改 3 / S4 A2: before overwriting a CORRUPT
+        // file, keep a copy — now via backupCorruptIfNeeded(), so the
+        // detection-time backup and this save-time backup dedup to one per
+        // content. load() turns unreadable settings into the defaults, so a
+        // bare save would silently replace the user's file with those
+        // defaults; the corrupt copy must survive either way.
+        _ = backupCorruptIfNeeded()
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         try enc.encode(s).write(to: url, options: .atomic)
+    }
+}
+
+/// S4 A2: the testable core of the settings-window save button. The old
+/// `try? SettingsStore.save(s)` swallowed the error, showed 已保存 anyway,
+/// and applied the in-memory settings (defaults, when the file was corrupt)
+/// to the running services — a failed save looked like success. `apply`
+/// runs ONLY when the save hit the disk; the returned string is the label
+/// the button shows.
+enum SettingsSave {
+    static func attempt(_ s: AppSettings, apply: (AppSettings) -> Void) -> String {
+        do {
+            try SettingsStore.save(s)
+            apply(s)
+            return "已保存(key 进钥匙串)"
+        } catch {
+            return "保存失败:\(error.localizedDescription)"
+        }
     }
 }

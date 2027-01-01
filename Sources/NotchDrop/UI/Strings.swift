@@ -127,10 +127,14 @@ enum Strings {
     /// Shown when settings.json exists but cannot be decoded: the app is
     /// running on defaults it never asked for, and destructive automation
     /// (trash auto-clean) is paused until the file is readable again.
-    static func settingsCorrupt(_ reason: String) -> String {
-        lang == .en
-            ? "Settings file could not be read: \(reason). Defaults are in use and trash auto-clean is paused — nothing will be deleted until the file is fixed."
-            : "设置文件读不出来:\(reason)。当前使用默认值,回收站自动清理已暂停——修好文件前不会删除任何东西。"
+    /// `backupName` (S4 A2): the corrupt file was backed up before the
+    /// notice — point at it so the user can restore.
+    static func settingsCorrupt(_ reason: String, backupName: String? = nil) -> String {
+        let backup = backupName.map { "原文件已备份为 \($0),可从备份恢复。" } ?? ""
+        let backupEn = backupName.map { "The original was backed up to \($0) — you can restore from it. " } ?? ""
+        return lang == .en
+            ? "Settings file could not be read: \(reason). \(backupEn)Defaults are in use and trash auto-clean is paused — nothing will be deleted until the file is fixed."
+            : "设置文件读不出来:\(reason)。\(backup)当前使用默认值,回收站自动清理已暂停——修好文件前不会删除任何东西。"
     }
 
     // MARK: moved / missing library (S3 review 第 1 轮 必改 4)

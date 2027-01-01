@@ -157,7 +157,10 @@ final class SettingsWindowController {
             }
         }
         s.summarize = summarizeCheck.state == .on
-        try? SettingsStore.save(s)
+        // S4 A2: a failed save must be shown and must NOT be applied — the
+        // old `try?` swallowed the error, showed 已保存 anyway, and pushed
+        // the in-memory settings (defaults, when the file was corrupt) into
+        // every service. SettingsSave.attempt applies only on success.
         // S1: a settings change (budget, thresholds, endpoints) takes
         // effect live — applySettings pushes it into every service and
         // re-triggers the scheduler; no restart needed.
@@ -166,8 +169,7 @@ final class SettingsWindowController {
         // neither may run on the main thread while an indexing pass holds
         // db.critical. Hop to the serial background queue; consecutive saves
         // apply in order and the last one wins.
-        AppServices.shared?.applySettingsOnBackground(s)
-        testLabel.stringValue = "已保存(key 进钥匙串)"
+        testLabel.stringValue = SettingsSave.attempt(s) { AppServices.shared?.applySettingsOnBackground($0) }
     }
 
     @objc private func testAll() {
