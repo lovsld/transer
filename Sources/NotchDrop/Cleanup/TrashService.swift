@@ -150,12 +150,24 @@ final class TrashService {
         do {
             try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
             try FileManager.default.moveItem(at: url, to: dest)
+        } catch { return false }
+        // S3 review 第 1 轮 应改 6: the file is out of the trash but not
+        // indexed yet — if clearing the trash fields fails, the document
+        // falls into neither the trash nor the index (两头落空). Same
+        // contract as the enqueue-failure path below: put it back where it
+        // was and let the user retry from the trash list. The frontmatter
+        // still carries trashed_from/trashed_at, so it still shows there.
+        do {
             // S3 item 1: the file is out of the trash, so the two trash fields
             // go with it. Leaving them behind makes the restored document read
             // as trashed — purgeExpired would still count it, and the next
             // dedup pass would trash it again.
             try store.clearTrashFields(at: dest)
-        } catch { return false }
+        } catch {
+            debugLog("TrashService: restore clearTrashFields failed for \(docId): \(error)")
+            if dest != url { try? FileManager.default.moveItem(at: dest, to: url) }
+            return false
+        }
         // S3 item 4 (plan §8 default: a restored duplicate counts as "keep
         // both"): the dedup path appended this file's original path to the
         // survivor's `also_from`. Finding that document is how restore knows
