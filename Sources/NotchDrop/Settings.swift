@@ -123,9 +123,29 @@ enum SettingsLoadState {
 }
 
 enum SettingsStore {
-    static var url: URL {
-        FileManager.default.homeDirectoryForCurrentUser
+    /// S4 A1: the settings path must be injectable. Without injection the two
+    /// sides resolve it differently — Swift follows CFFIXED_USER_HOME
+    /// (homeDirectoryForCurrentUser), the Python engine follows HOME — so
+    /// tests end up touching the user's real settings.
+    ///
+    /// `NOTCH_SETTINGS_PATH` is honored here AND in the engine
+    /// (providers.settings_path; EngineClient's subprocess inherits our
+    /// environment), so app and engine always read the same file.
+    /// `injectedURL` covers in-process tests: the environment is a launch
+    /// snapshot and cannot be changed after start.
+    static var injectedURL: URL?
+
+    static func resolveURL(environment: [String: String], injected: URL?) -> URL {
+        if let injected { return injected }
+        if let p = environment["NOTCH_SETTINGS_PATH"], !p.isEmpty {
+            return URL(fileURLWithPath: p)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/NotchDrop/settings.json")
+    }
+
+    static var url: URL {
+        resolveURL(environment: ProcessInfo.processInfo.environment, injected: injectedURL)
     }
 
     static func loadState() -> SettingsLoadState {
