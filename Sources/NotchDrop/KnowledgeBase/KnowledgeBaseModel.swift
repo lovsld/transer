@@ -504,7 +504,7 @@ final class KnowledgeBaseModel {
     /// PROCESSED; a failures-only round updates the counts (above) and the
     /// 失败 section, leaving the user's browse/search pages intact.
     func refreshAfterIndexing(_ r: IndexerService.Result) {
-        let moved = r.processed + r.skipped + r.failed + r.canceled
+        let moved = r.processed + r.deleted + r.failed + r.canceled + r.inaccessible
         guard moved > 0 else { return }
         refreshCounts(force: true)
         dispatchMain { [weak self] in

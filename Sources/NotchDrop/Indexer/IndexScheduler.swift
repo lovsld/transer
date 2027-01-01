@@ -100,7 +100,8 @@ final class IndexScheduler {
             }
             let r = indexer.run()
             agg.processed += r.processed
-            agg.skipped += r.skipped
+            agg.deleted += r.deleted
+            agg.inaccessible += r.inaccessible
             agg.failed += r.failed
             agg.canceled += r.canceled
             if let we = r.writeError { agg.writeError = we; break }
@@ -109,7 +110,10 @@ final class IndexScheduler {
             if !due { break }
             // Review #3: jobs are due but the round moved nothing — the loop
             // would spin without a pause; stop and delay like a write error.
-            if r.processed + r.skipped + r.failed + r.canceled == 0 {
+            // S3 item 3: an inaccessible-only round moved nothing but is NOT
+            // a stall — the job is requeued for tomorrow. Without this the
+            // round would raise the no-progress banner and wake every 30 s.
+            if r.processed + r.deleted + r.failed + r.canceled + r.inaccessible == 0 {
                 agg.writeError = Strings.indexerNoProgress
                 break
             }

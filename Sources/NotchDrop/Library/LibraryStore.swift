@@ -43,11 +43,39 @@ final class LibraryStore {
     var trash: URL { root.appendingPathComponent("trash") }
     var indexDir: URL { root.appendingPathComponent(".index") }
 
-    func ensureDirs() throws {
+    /// S3: the six directories are created ONLY on first use. After that a
+    /// missing directory means something happened — the root was moved, a
+    /// volume unmounted, the user deleted it — and recreating it silently
+    /// hides the problem while the indexer reads an empty library over the
+    /// top of the real one. The caller surfaces `.missing` instead.
+    enum EnsureDirsResult {
+        /// First use — the root did not exist, everything was created.
+        case created
+        /// Everything was already there.
+        case alreadyThere
+        /// The root exists but these directories are gone. NOT recreated.
+        case missing([String])
+    }
+
+    @discardableResult
+    func ensureDirs() throws -> EnsureDirsResult {
         let fm = FileManager.default
-        for d in [inbox, library, topics, archiveDir, trash, indexDir] {
-            try fm.createDirectory(at: d, withIntermediateDirectories: true)
+        let dirs = [inbox, library, topics, archiveDir, trash, indexDir]
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue else {
+            for d in dirs { try fm.createDirectory(at: d, withIntermediateDirectories: true) }
+            return .created
         }
+        let gone = dirs.filter { !fm.fileExists(atPath: $0.path) }.map(\.lastPathComponent)
+        return gone.isEmpty ? .alreadyThere : .missing(gone)
+    }
+
+    /// S3: create ONE directory that a specific operation needs, without
+    /// going through ensureDirs' first-use rule. moveToTrash and writeNew
+    /// each need exactly one of them and must not fail because a directory
+    /// the user removed is not coming back on its own.
+    func ensureOneDir(_ url: URL) throws {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     }
 
     // MARK: hashing
@@ -64,7 +92,7 @@ final class LibraryStore {
     @discardableResult
     func writeNew(id: String, title: String, sourceType: String, source: String,
                   body: Data, extra: [(String, String)] = []) throws -> URL {
-        try ensureDirs()
+        try ensureOneDir(inbox)
         var fm = Frontmatter()
         fm.set("id", id)
         fm.set("title", FieldSanitizer.title(title))
@@ -82,18 +110,49 @@ final class LibraryStore {
         return url
     }
 
+    /// S3 item 3: "the file is not there" and "the file is there but I cannot
+    /// read it" are different facts and must not share a value. Before S3 both
+    /// arrived as `nil` from a `try?`, so an iCloud placeholder, an unmounted
+    /// volume and a chmod-000 directory all read as "deleted" — the indexer
+    /// completed the job, dropped its failure history, and never indexed the
+    /// document again.
+    enum ReadError: Error {
+        /// The path (or a live parent) has no such file.
+        case notFound(URL)
+        /// Permission denied, missing/unmounted directory, or an iCloud
+        /// placeholder that did not download. Retry later; never treat as gone.
+        case inaccessible(URL, String)
+    }
+
     /// Read a document; realizes iCloud placeholders before reading.
-    func readDocument(at url: URL) throws -> LibraryDocument? {
+    ///
+    /// Throws `ReadError.notFound` / `.inaccessible` instead of returning nil:
+    /// every caller used to wrap this in `try?`, which collapsed the two
+    /// channels into one and lost the distinction entirely.
+    func readDocument(at url: URL) throws(LibraryStore.ReadError) -> LibraryDocument {
         // NSURLUbiquitousItemIsDownloadedKey has no Swift overlay name in this
         // SDK; use the raw value. false = iCloud "optimize storage" placeholder.
         let dlKey = URLResourceKey(rawValue: "NSURLUbiquitousItemIsDownloadedKey")
-        let resource = try url.resourceValues(forKeys: [dlKey])
-        if let downloaded = resource.allValues[dlKey] as? Bool, downloaded == false {
-            // iCloud "optimize storage" placeholder: materialize best effort
-            // (plain Data read triggers the download; local-only files ignore it).
-            _ = try? Data(contentsOf: url)
+        let resource: [URLResourceKey: Any]
+        do {
+            resource = try url.resourceValues(forKeys: [dlKey]).allValues
+        } catch {
+            throw Self.classify(error, url: url)
         }
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        if let downloaded = resource[dlKey] as? Bool, downloaded == false {
+            // iCloud "optimize storage" placeholder: materialize it. The old
+            // code threw the result away, so "not downloaded yet" and "download
+            // failed" both fell through to the read below and read as nil.
+            do { _ = try Data(contentsOf: url) }
+            catch { throw Self.classify(error, url: url) }
+            let after = (try? url.resourceValues(forKeys: [dlKey]))?.allValues[dlKey] as? Bool
+            if after == false {
+                throw ReadError.inaccessible(url, "icloud not downloaded")
+            }
+        }
+        let data: Data
+        do { data = try Data(contentsOf: url) }
+        catch { throw Self.classify(error, url: url) }
         guard let fm = Frontmatter.parse(data) else {
             return LibraryDocument(id: url.deletingPathExtension().lastPathComponent,
                                    title: url.lastPathComponent, body: data, url: url)
@@ -104,6 +163,25 @@ final class LibraryStore {
                                sourceType: fm.string("source_type") ?? "file",
                                source: fm.string("source") ?? "",
                                created: fm.string("created") ?? "")
+    }
+
+    /// Map a Foundation read error onto the tri-state. A missing file whose
+    /// parent directory exists is `notFound`; anything else — EACCES, a
+    /// missing or unmounted parent, I/O error — is `inaccessible`.
+    static func classify(_ error: Error, url: URL) -> ReadError {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain, ns.code == 260 {
+            // NSFileReadNoSuchFileError: the file is gone. Distinguish a
+            // missing PARENT (the directory is not there — inaccessible) from
+            // a missing file under a live parent (deleted).
+            let parent = url.deletingLastPathComponent()
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: parent.path, isDirectory: &isDir), isDir.boolValue {
+                return .notFound(url)
+            }
+            return .inaccessible(url, "directory missing: \(parent.path)")
+        }
+        return .inaccessible(url, "\(ns.domain) \(ns.code): \(ns.localizedDescription)")
     }
 
     /// Update frontmatter fields of an existing file, preserving everything
@@ -141,15 +219,53 @@ final class LibraryStore {
     }
 
     /// Move to trash/ with a timestamp suffix (never delete outright).
+    ///
+    /// S3 item 1: EVERY path into trash/ goes through here, and this is the
+    /// only place that writes `trashed_from`/`trashed_at`. Before S3 the
+    /// indexer's dedup path called this without them, so a de-duplicated file
+    /// carried no timestamp and `purgeExpired()` fell back to the file's
+    /// modification time — a file last touched 60 days ago was permanently
+    /// deleted seconds after entering the trash. The timestamp is a parameter,
+    /// not `Date()`, so the caller's clock (TrashService.now, injectable in
+    /// tests) decides what gets recorded.
     @discardableResult
-    func moveToTrash(_ url: URL) throws -> URL {
-        try ensureDirs()
+    func moveToTrash(_ url: URL, from: String, trashedAt: Date,
+                     expectedBodyHash: String? = nil) throws -> URL {
+        try ensureOneDir(trash)
+        // Write the provenance BEFORE the move: once the file is under trash/
+        // the caller no longer has a path to write it through, and a file
+        // without trashed_at is exactly the case item 6 has to back-stamp.
+        // The body-hash guard is the one delete used to carry itself — a user
+        // edit landing between the read and the write fails the move so the
+        // caller retries instead of trashing a file that changed under it.
+        if let data = try? Data(contentsOf: url),
+           var fm = Frontmatter.parse(data) {
+            if let expectedBodyHash, Self.contentHash(fm.body) != expectedBodyHash {
+                throw NSError(domain: "LibraryStore", code: 3,
+                              userInfo: [NSLocalizedDescriptionKey: "body changed on disk"])
+            }
+            fm.set("trashed_from", from)
+            fm.set("trashed_at", TrashService.iso.string(from: trashedAt))
+            try fm.serialize().write(to: url, options: [.atomic])
+        }
         let stem = url.deletingPathExtension().lastPathComponent
         let ext = url.pathExtension
         let dest = trash.appendingPathComponent(
-            "\(stem)-\(Int(Date().timeIntervalSince1970)).\(ext)")
+            "\(stem)-\(Int(trashedAt.timeIntervalSince1970)).\(ext)")
         try FileManager.default.moveItem(at: url, to: dest)
         return dest
+    }
+
+    /// S3 item 1: restore clears the two trash fields. A file that keeps
+    /// `trashed_from`/`trashed_at` after coming back looks trashed to every
+    /// reader — the next dedup pass would trash it again, and purgeExpired
+    /// would count it against the retention window while it sits in library/.
+    func clearTrashFields(at url: URL) throws {
+        guard let data = try? Data(contentsOf: url),
+              var fm = Frontmatter.parse(data) else { return }
+        fm.remove("trashed_from")
+        fm.remove("trashed_at")
+        try fm.serialize().write(to: url, options: [.atomic])
     }
 
     static func slug(_ title: String) -> String {

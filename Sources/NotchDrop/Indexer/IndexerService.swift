@@ -37,7 +37,11 @@ final class IndexerService {
     // MARK: pipeline
 
     struct Result {
-        var processed = 0; var skipped = 0; var failed = 0; var canceled = 0
+        var processed = 0; var deleted = 0; var failed = 0; var canceled = 0
+        /// S3 item 3: jobs whose file could not be read RIGHT NOW (permission,
+        /// missing directory, iCloud placeholder). Counted separately from
+        /// `deleted` — these are requeued, not completed.
+        var inaccessible = 0
         /// S1 review#3: a jobs-table write failed mid-run (disk full etc.) —
         /// the scheduler stops the loop, delays, and surfaces the reason.
         var writeError: String?
@@ -63,10 +67,17 @@ final class IndexerService {
                 r.processed += 1
                 do { try index.completeJob(job.id) }
                 catch { r.writeError = "completeJob: \(error.localizedDescription)"; stop = true }
-            case .skipped:
-                r.skipped += 1
+            case .deleted:
+                r.deleted += 1
                 do { try index.completeJob(job.id) }
                 catch { r.writeError = "completeJob: \(error.localizedDescription)"; stop = true }
+            case .inaccessible(let reason):
+                // S3 item 3: the file is there but not readable right now.
+                // Requeue WITHOUT spending the attempt budget, and touch
+                // nothing else — no dedup, no index clear, no file move.
+                r.inaccessible += 1
+                do { try index.requeueJob(job.id, reason: reason) }
+                catch { r.writeError = "requeueJob: \(error.localizedDescription)"; stop = true }
             case .canceled:
                 // Step 2d.6 A: the user deleted this document while it was
                 // being processed. The job is already 'canceled' (TrashService
@@ -89,13 +100,42 @@ final class IndexerService {
         return r
     }
 
-    enum Outcome { case processed, skipped, retry(String), degraded(String), canceled }
+    /// S3 item 1: the clock the dedup path stamps `trashed_at` with. Injectable
+    /// like TrashService.now so a retention test can fix the moment a
+    /// duplicate entered the trash instead of reading it back off the disk.
+    var now: () -> Date = { Date() }
+
+    /// S3 item 3: `.deleted` (the file is gone — the job completes) and
+    /// `.inaccessible` (the file is there but not readable right now — the job
+    /// is requeued) are separate outcomes. They used to share `.skipped`, so
+    /// an iCloud placeholder or an unmounted volume completed the job, deleted
+    /// its failure history, and was never indexed again.
+    enum Outcome { case processed, deleted, inaccessible(String), retry(String), degraded(String), canceled }
 
     /// Step 2d.6 A: sentinel thrown inside a write-phase critical section
     /// when the job was canceled (user deleted the file) or the file is no
     /// longer where this run expects it. Propagates out as `.canceled` —
     /// clean exit, NOTHING written, no retry.
     struct CancelledError: Error {}
+
+    /// S3 item 3: thrown inside a write-phase critical section when the file
+    /// is not there because its DIRECTORY is not there (unmounted volume,
+    /// revoked permission) — not because the user deleted it. The job is
+    /// requeued, not cancelled.
+    struct InaccessibleError: Error { var reason: String }
+
+    /// S3 item 3: inside a write phase, "the file is not there" must not
+    /// always mean "the user deleted it". A missing parent is the same
+    /// inaccessible condition the read path reports.
+    private func requirePresent(_ url: URL) throws {
+        if FileManager.default.fileExists(atPath: url.path) { return }
+        let parent = url.deletingLastPathComponent()
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: parent.path, isDirectory: &isDir), isDir.boolValue {
+            throw CancelledError()   // deleted/moved underneath us
+        }
+        throw InaccessibleError(reason: "directory missing: \(parent.path)")
+    }
 
     /// True when this run's job was canceled by TrashService.delete.
     private func isCanceled(_ jobId: Int?) -> Bool {
@@ -117,27 +157,56 @@ final class IndexerService {
     func process(docId: String, payload: String?, jobId: Int? = nil) -> Outcome {
         // First-run documents have no index row yet — the job payload carries
         // the file path; later runs fall back to the indexed path.
-        let doc: LibraryDocument?
-        if let payload, FileManager.default.fileExists(atPath: payload) {
-            doc = try? store.readDocument(at: URL(fileURLWithPath: payload))
+        //
+        // S3 item 3: the read is classified. A missing file is `.deleted`; a
+        // file that exists but cannot be read (permission, missing directory,
+        // iCloud placeholder) is `.inaccessible` and returns BEFORE the dedup
+        // block below, so neither the duplicate check nor the index clear ever
+        // runs on a document whose file we could not see.
+        let doc: LibraryDocument
+        if let payload {
+            do { doc = try store.readDocument(at: URL(fileURLWithPath: payload)) }
+            catch LibraryStore.ReadError.notFound {
+                // payload path gone — the indexed path may still be valid
+                switch lookupDocument(docId) {
+                case .found(let d): doc = d
+                case .missing: return .deleted
+                case .inaccessible(let why): return .inaccessible(why)
+                }
+            }
+            catch let LibraryStore.ReadError.inaccessible(_, why) { return .inaccessible(why) }
+            catch { return .inaccessible("\(error)") }
         } else {
-            doc = findDocument(docId)
+            switch lookupDocument(docId) {
+            case .found(let d): doc = d
+            case .missing: return .deleted
+            case .inaccessible(let why): return .inaccessible(why)
+            }
         }
-        guard let doc else { return .skipped }
         if isCanceled(jobId) { return .canceled }
         let hash = LibraryStore.contentHash(doc.body)
 
         // Dedupe: same hash already indexed under another id → append this
         // file's source to the existing document's `also_from` and move the
         // duplicate to trash/ (never delete; fix 3). Task completes.
-        if let existingId = existingDuplicate(hash: hash, exceptId: docId) {
+        //
+        // S3 item 2: the existing document must still BE there. The old code
+        // trusted the index row alone, so deleting a file in Finder and
+        // dropping the same content back in trashed the new file and left the
+        // library with nothing — the row pointed at a path that no longer
+        // existed. S3 item 4: a pair the user already said to keep both is
+        // never a duplicate again.
+        if let existingId = existingDuplicate(hash: hash, exceptId: docId),
+           !dismissed(a: docId, b: existingId),
+           originalStillExists(existingId) {
             debugLog("indexer: \(docId) duplicates \(existingId)")
             do {
                 try index.db.critical {
                     if isCanceled(jobId) { throw CancelledError() }
                     appendAlsoFrom(existingId: existingId,
-                                   source: doc.source.isEmpty ? doc.url.path : doc.source)
-                    _ = try store.moveToTrash(doc.url)
+                                   source: doc.source.isEmpty ? doc.url.path : doc.source,
+                                   trashedFrom: doc.url.path)
+                    _ = try store.moveToTrash(doc.url, from: doc.url.path, trashedAt: now())
                 }
             } catch is CancelledError { return .canceled }
             catch { return .retry("trash move failed") }
@@ -219,9 +288,7 @@ final class IndexerService {
         do {
             try index.db.critical {
                 if isCanceled(jobId) { throw CancelledError() }
-                guard FileManager.default.fileExists(atPath: doc.url.path) else {
-                    throw CancelledError()   // deleted/moved underneath us
-                }
+                try requirePresent(doc.url)   // deleted/moved/unreachable
                 // Step 2d.6 A: re-index churn — collect the OLD chunk ids so
                 // their resident-matrix entries can be removed below. Without
                 // this, a re-index whose new chunks land on different rowids
@@ -242,6 +309,8 @@ final class IndexerService {
                 try index.setChunks(docId: docId, texts: chunks)
                 for cid in oldChunkIds { vectors.remove(chunkId: cid) }
             }
+        } catch is InaccessibleError {
+            return .inaccessible("file unreachable during index write")
         } catch is CancelledError {
             return .canceled
         } catch {
@@ -345,9 +414,7 @@ final class IndexerService {
         do {
             try index.db.critical {
                 if isCanceled(jobId) { throw CancelledError() }
-                guard FileManager.default.fileExists(atPath: doc.url.path) else {
-                    throw CancelledError()
-                }
+                try requirePresent(doc.url)
                 try store.updateFrontmatter(at: doc.url,
                                             fields: fmFields,
                                             listFields: [("tags", tags)],
@@ -363,6 +430,8 @@ final class IndexerService {
                         .bind(1, moved.path).bind(2, docId).run()
                 }
             }
+        } catch is InaccessibleError {
+            return .inaccessible("file unreachable during write phase")
         } catch is CancelledError {
             return .canceled
         } catch {
@@ -410,13 +479,26 @@ final class IndexerService {
     }
 
     /// Append a source to an existing document's `also_from` list (fix 3).
-    private func appendAlsoFrom(existingId: String, source: String) {
+    ///
+    /// S3 item 4: `trashedFrom` is appended too. `also_from` is provenance for
+    /// the user — where this document ALSO came from — but it is also the only
+    /// link left between a trashed duplicate and its survivor once the
+    /// duplicate's index row is gone: `TrashService.restore` looks for the
+    /// document whose `also_from` contains the path recorded as `trashed_from`.
+    /// The source string alone is not that path (a dropped file carries its
+    /// origin as `source`, not as a filesystem path), so without the path in
+    /// the list the lookup finds nothing and the restored pair merges again on
+    /// the next pass.
+    private func appendAlsoFrom(existingId: String, source: String, trashedFrom: String) {
         guard let path = documentPath(existingId),
               let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let fm = Frontmatter.parse(data) else { return }
-        var list = fm.list("also_from") ?? []
-        guard !list.contains(source) else { return }
-        list.append(source)
+        let before = fm.list("also_from") ?? []
+        var list = before
+        for entry in [source, trashedFrom] where !entry.isEmpty && !list.contains(entry) {
+            list.append(entry)
+        }
+        guard list != before else { return }
         _ = try? store.updateFrontmatter(at: URL(fileURLWithPath: path),
                                          fields: [], listFields: [("also_from", list)])
     }
@@ -550,29 +632,57 @@ final class IndexerService {
 
     // MARK: helpers
 
+    /// S3 item 3: tri-state document lookup. `.found` means the file is there
+    /// and readable; `.missing` means no such file anywhere; `.inaccessible`
+    /// means we could not tell because a read failed. The old
+    /// `LibraryDocument?` collapsed all three into nil.
+    enum Lookup {
+        case found(LibraryDocument)
+        case missing
+        case inaccessible(String)
+    }
+
     /// Indexed path first (O(1)); only a MISSING path triggers the fallback
     /// filename lookup, whose name→URL map is built once per instance
     /// (fix 3 — no full-library scan per document).
-    func findDocument(_ id: String) -> LibraryDocument? {
-        if let path = documentPath(id), FileManager.default.fileExists(atPath: path) {
-            return try? store.readDocument(at: URL(fileURLWithPath: path))
-        }
-        guard let path = documentPath(id) else { return nil }
+    func lookupDocument(_ id: String) -> Lookup {
+        guard let path = documentPath(id) else { return .missing }
+        do { return .found(try store.readDocument(at: URL(fileURLWithPath: path))) }
+        catch LibraryStore.ReadError.notFound { }
+        catch let LibraryStore.ReadError.inaccessible(_, why) { return .inaccessible(why) }
+        catch { return .inaccessible("\(error)") }
         debugLog("indexer: path repair for \(id) (\(path))")
         let name = (path as NSString).lastPathComponent
         if nameCache == nil {
             var map: [String: URL] = [:]
+            var complete = true
             for root in [store.library, store.topics, store.inbox] {
                 guard let e = FileManager.default.enumerator(at: root,
-                                                             includingPropertiesForKeys: nil) else { continue }
+                                                             includingPropertiesForKeys: nil) else {
+                    complete = false
+                    continue
+                }
                 for case let u as URL in e where u.pathExtension == "md" {
                     map[u.lastPathComponent] = u
                 }
             }
-            nameCache = map
+            // Cache only a COMPLETE scan. The old code cached the partial map
+            // for the instance's lifetime, so a root that was briefly
+            // unreadable stayed missing from every later lookup.
+            if complete { nameCache = map }
         }
-        guard let u = nameCache?[name] else { return nil }
-        return try? store.readDocument(at: u)
+        guard let u = nameCache?[name] else {
+            return nameCache == nil ? .inaccessible("library scan incomplete") : .missing
+        }
+        do { return .found(try store.readDocument(at: u)) }
+        catch LibraryStore.ReadError.notFound { return .missing }
+        catch let LibraryStore.ReadError.inaccessible(_, why) { return .inaccessible(why) }
+        catch { return .inaccessible("\(error)") }
+    }
+
+    func findDocument(_ id: String) -> LibraryDocument? {
+        if case .found(let d) = lookupDocument(id) { return d }
+        return nil
     }
 
     private var nameCache: [String: URL]?
@@ -589,6 +699,26 @@ final class IndexerService {
         _ = try? index.db.stmt("SELECT id FROM documents WHERE content_hash=? AND id<>? LIMIT 1")
             .bind(1, hash).bind(2, exceptId).each { hit = $0.string(0) }
         return hit
+    }
+
+    /// S3 item 2: the duplicate candidate must still be on disk. Check the
+    /// path the index recorded first; when that is gone, look the document up
+    /// by id anywhere under the library root — the user may have moved it.
+    /// Only when neither finds a file is the old row stale and the new file
+    /// allowed in.
+    private func originalStillExists(_ docId: String) -> Bool {
+        var path: String?
+        _ = try? index.db.stmt("SELECT path FROM documents WHERE id=?")
+            .bind(1, docId).each { path = $0.string(0) }
+        if let path, FileManager.default.fileExists(atPath: path) { return true }
+        return findDocument(docId) != nil
+    }
+
+    /// S3 item 4: the user restored one half of a duplicate pair and said
+    /// "keep both". The pair is recorded in dismissed_pairs and never judged
+    /// a duplicate again.
+    private func dismissed(a: String, b: String) -> Bool {
+        index.isDismissed(a, b)
     }
 
     private func chunkIdAt(docId: String, ordinal: Int) -> Int? {

@@ -123,20 +123,28 @@ if args.contains("libtest") {
                                   source: "/tmp/x.md", body: Data("正文".utf8))
     check("writeNew in inbox", url.deletingLastPathComponent().lastPathComponent == "inbox")
     let doc = try! store.readDocument(at: url)
-    check("readDocument id/title", doc?.id == "01JTESTDOC" && doc?.title == "测试/文档 Doc")
-    check("readDocument body", doc.map { String(data: $0.body, encoding: .utf8) } == "正文")
+    check("readDocument id/title", doc.id == "01JTESTDOC" && doc.title == "测试/文档 Doc")
+    check("readDocument body", String(data: doc.body, encoding: .utf8) == "正文")
     try! store.updateFrontmatter(at: url, fields: [("summary", "s1"), ("content_hash", "stale")],
                                  expectedBodyHash: LibraryStore.contentHash(Data("正文".utf8)))
     let doc2 = try! store.readDocument(at: url)
-    check("updateFrontmatter applied", doc2.map { String(data: $0.body, encoding: .utf8) } == "正文")
+    check("updateFrontmatter applied", String(data: doc2.body, encoding: .utf8) == "正文")
     var threw = false
     do { try store.updateFrontmatter(at: url, fields: [("summary", "s2")], expectedBodyHash: "wrong") }
     catch { threw = true }
     check("updateFrontmatter hash guard", threw)
     let moved = try! store.moveToLibrary(url)
     check("moveToLibrary YYYY/MM", moved.path.contains("/library/") && moved.lastPathComponent == url.lastPathComponent)
-    let trashed = try! store.moveToTrash(moved)
+    let trashed = try! store.moveToTrash(moved, from: moved.path, trashedAt: Date())
     check("moveToTrash", trashed.deletingLastPathComponent().lastPathComponent == "trash")
+    // S3 item 1: the single entry point writes both trash fields.
+    let tfm = try! Frontmatter.parse(Data(contentsOf: trashed))
+    check("moveToTrash stamps trashed_from", tfm?.string("trashed_from") == moved.path)
+    check("moveToTrash stamps trashed_at", tfm?.string("trashed_at") != nil)
+    // S3 item 3: a missing file is notFound, an unreadable one is inaccessible.
+    var readErr: LibraryStore.ReadError?
+    do { _ = try store.readDocument(at: moved) } catch let e as LibraryStore.ReadError { readErr = e }
+    check("readDocument notFound", { if case .notFound = readErr { return true }; return false }())
     try? FileManager.default.removeItem(at: tmp)
 
     print(fails == 0 ? "LIBTEST OK" : "LIBTEST FAILS=\(fails)")
@@ -1330,7 +1338,7 @@ if args.contains("rebuildtest") {
     // 4. duplicate: same content, different name → also_from + trash
     let dupId = ULID.make()
     let firstPath = indexer.documentPath(ids[0])!
-    let firstBody = try! lib.readDocument(at: URL(fileURLWithPath: firstPath))!.body
+    let firstBody = try! lib.readDocument(at: URL(fileURLWithPath: firstPath)).body
     _ = try! lib.writeNew(id: dupId, title: "RTDUP", sourceType: "file",
                           source: "/src/rt-dup", body: firstBody)
     try indexer.sweepInbox()
@@ -1506,7 +1514,7 @@ if args.contains("rebuild-index") {
         }
     }
     let r = indexer.run(limit: 10_000)
-    print("REBUILD indexed=\(n) processed=\(r.processed) skipped=\(r.skipped) failed=\(r.failed) docs=\(idx.documentCount())")
+    print("REBUILD indexed=\(n) processed=\(r.processed) deleted=\(r.deleted) inaccessible=\(r.inaccessible) failed=\(r.failed) docs=\(idx.documentCount())")
     exit(r.failed == 0 ? 0 : 12)
 }
 
@@ -1530,7 +1538,7 @@ if args.contains("index") {
     let indexer = IndexerService(store: lib, index: idx, cache: cache, gateway: gw, vectors: vs)
     try indexer.sweepInbox()
     let r = indexer.run()
-    print("INDEX done processed=\(r.processed) skipped=\(r.skipped) failed=\(r.failed) docs=\(idx.documentCount())")
+    print("INDEX done processed=\(r.processed) deleted=\(r.deleted) inaccessible=\(r.inaccessible) failed=\(r.failed) docs=\(idx.documentCount())")
     exit(r.failed == 0 ? 0 : 7)
 }
 

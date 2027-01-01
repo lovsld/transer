@@ -25,7 +25,15 @@ final class TrashService {
     }
     /// Injectable clock (spec §5.1 cleanuptest: retention without waiting).
     /// Set once before any thread starts (tests); not live-updated.
-    var now: () -> Date = { Date() }
+    ///
+    /// S3 item 7: locked like `retentionDays`, because the daily auto-clean
+    /// pass now runs on a background queue and reads it there.
+    private let clockLock = NSLock()
+    private var _now: () -> Date = { Date() }
+    var now: () -> Date {
+        get { clockLock.lock(); defer { clockLock.unlock() }; return _now }
+        set { clockLock.lock(); _now = newValue; clockLock.unlock() }
+    }
 
     init(store: LibraryStore, index: IndexStore, vectors: ResidentVectorStore? = nil,
          retentionDays: Int = AppSettings().trash_retention_days) {
@@ -81,17 +89,14 @@ final class TrashService {
                     path = indexed
                 }
                 let current = URL(fileURLWithPath: path)
-                // 3. trashed_from/trashed_at frontmatter (body-hash guard
-                //    refuses a concurrent user edit — delete then retries).
+                // 3. Body-hash guard (fix 4): a user edit landing between the
+                //    read and the write fails the move so delete retries.
                 guard let data = try? Data(contentsOf: current),
                       let fm = Frontmatter.parse(data) else {
                     throw NSError(domain: "TrashService", code: 1,
                                   userInfo: [NSLocalizedDescriptionKey: "unreadable file"])
                 }
-                try store.updateFrontmatter(at: current,
-                                            fields: [("trashed_from", path),
-                                                     ("trashed_at", Self.iso.string(from: now()))],
-                                            expectedBodyHash: LibraryStore.contentHash(fm.body))
+                let bodyHash = LibraryStore.contentHash(fm.body)
                 // 4. Drop from the index — chunk ids first (the resident
                 //    matrix removal needs them; deleteDocument wipes chunks).
                 if dbPath(docId) != nil {
@@ -102,8 +107,12 @@ final class TrashService {
                     for cid in chunkIds { vectors?.remove(chunkId: cid) }
                 }
                 // 5. Move the file — last, so a failed index drop never
-                //    leaves the file in trash while still indexed.
-                _ = try store.moveToTrash(current)
+                //    leaves the file in trash while still indexed. S3 item 1:
+                //    moveToTrash writes trashed_from/trashed_at itself, from
+                //    the injectable clock, so delete and the indexer's dedup
+                //    path record the same two fields the same way.
+                _ = try store.moveToTrash(current, from: path, trashedAt: now(),
+                                          expectedBodyHash: bodyHash)
             }
             return true
         } catch { return false }
@@ -141,7 +150,19 @@ final class TrashService {
         do {
             try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
             try FileManager.default.moveItem(at: url, to: dest)
+            // S3 item 1: the file is out of the trash, so the two trash fields
+            // go with it. Leaving them behind makes the restored document read
+            // as trashed — purgeExpired would still count it, and the next
+            // dedup pass would trash it again.
+            try store.clearTrashFields(at: dest)
         } catch { return false }
+        // S3 item 4 (plan §8 default: a restored duplicate counts as "keep
+        // both"): the dedup path appended this file's original path to the
+        // survivor's `also_from`. Finding that document is how restore knows
+        // which pair to dismiss, so the two never merge again.
+        if !from.isEmpty, let survivor = survivorId(forTrashedFrom: from) {
+            index.dismissPair(docId, survivor)
+        }
         // S1 review#3 应改 3: a jobs-table write failure must not leave the
         // document outside BOTH the trash and the index. The old comment
         // claimed "the next sweepAll re-enqueues it" — that never happens:
@@ -176,16 +197,69 @@ final class TrashService {
     /// Retention auto-clean (spec §3.5): permanently delete entries trashed
     /// more than `retentionDays` ago. Returns how many were purged. 0 days
     /// (or a negative cutoff) disables it.
+    ///
+    /// S3: two guards before a file is removed for good. The timestamp must
+    /// be the one recorded in frontmatter — `trashList()`'s mtime fallback is
+    /// for display only, and leaning on it is what would delete a 60-day-old
+    /// file seconds after auto-clean was first enabled. And the path must
+    /// still be inside THIS library's trash/, so a stale row or a moved
+    /// directory cannot make the purge reach outside it.
     @discardableResult
-    func purgeExpired() -> Int {
+    func purgeExpired() -> Int { purgeExpired(candidates: trashFiles()) }
+
+    /// The seam the containment guard is tested through. The daily pass hands
+    /// this the trash enumeration, so every candidate is inside trash/ by
+    /// construction and removing the guard below changes nothing observable —
+    /// the test passes a candidate from OUTSIDE trash/ and asserts it survives.
+    func purgeExpired(candidates: [(URL, Frontmatter)]) -> Int {
         guard retentionDays > 0 else { return 0 }
-        let cutoff = now().addingTimeInterval(-Double(retentionDays) * 86400)
+        // Capture the clock once: the daily pass runs on a background queue
+        // and must not see "now" move between the cutoff and the comparison.
+        let clock = now()
+        let cutoff = clock.addingTimeInterval(-Double(retentionDays) * 86400)
         var n = 0
-        for item in trashList() {
-            guard let at = item.trashedAt, at < cutoff else { continue }
-            if (try? FileManager.default.removeItem(atPath: item.trashPath)) != nil { n += 1 }
+        for (url, fm) in candidates {
+            // No valid trashed_at → not due. backStampMissingTimestamps()
+            // gives these a clock on the next pass; until then they stay.
+            guard let at = Self.iso.date(from: fm.string("trashed_at") ?? "") else { continue }
+            // A timestamp in the future (the user moved the system clock) is
+            // not yet due — `at < cutoff` excludes it by construction.
+            guard at < cutoff else { continue }
+            guard isInsideTrash(url.path) else { continue }
+            if (try? FileManager.default.removeItem(at: url)) != nil { n += 1 }
         }
         return n
+    }
+
+    /// S3 item 6: files that entered trash/ before the timestamps existed
+    /// carry no valid `trashed_at`. Deleting them on their modification time
+    /// would wipe a 60-day-old file the moment auto-clean was first enabled,
+    /// so they are back-stamped with the current time and the retention
+    /// window starts from that day (plan §8 default). Returns how many were
+    /// stamped.
+    @discardableResult
+    func backStampMissingTimestamps() -> Int {
+        let clock = now()
+        var n = 0
+        for (url, fm) in trashFiles() {
+            guard Self.iso.date(from: fm.string("trashed_at") ?? "") == nil else { continue }
+            guard (try? store.updateFrontmatter(at: url,
+                                                fields: [("trashed_at",
+                                                          Self.iso.string(from: clock))])) != nil
+            else { continue }
+            n += 1
+        }
+        return n
+    }
+
+    /// S3: the path must be inside this library's trash/ before anything is
+    /// deleted for good. Internal (not private) so the guard itself has a
+    /// test — a purge that reaches outside trash/ is the one failure mode
+    /// here that cannot be undone.
+    func isInsideTrash(_ path: String) -> Bool {
+        let resolved = (path as NSString).standardizingPath
+        let trash = store.trash.path
+        return resolved == trash || resolved.hasPrefix(trash + "/")
     }
 
     enum EmptyResult {
@@ -233,6 +307,24 @@ final class TrashService {
         _ = try? index.db.stmt("SELECT path FROM documents WHERE id=?")
             .bind(1, docId).each { path = $0.string(0) }
         return path
+    }
+
+    /// S3 item 4: the document that absorbed this file when it was trashed as
+    /// a duplicate. The dedup path appended the trashed file's original path
+    /// to the survivor's `also_from` frontmatter list; scanning the indexed
+    /// documents for that path is the only link left, because the index row
+    /// of the trashed file is gone.
+    private func survivorId(forTrashedFrom path: String) -> String? {
+        var ids: [String] = []
+        _ = try? index.db.stmt("SELECT id FROM documents").each { if let id = $0.string(0) { ids.append(id) } }
+        for id in ids {
+            guard let p = dbPath(id) else { continue }
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: p)),
+                  let fm = Frontmatter.parse(data),
+                  (fm.list("also_from") ?? []).contains(path) else { continue }
+            return id
+        }
+        return nil
     }
 
     static let iso = ISO8601DateFormatter()

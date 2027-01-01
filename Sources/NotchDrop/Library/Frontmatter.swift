@@ -150,6 +150,13 @@ struct Frontmatter {
         Self.replace(&entries, key: key, line: "\(key): \(value)")
     }
 
+    /// S3 item 1: drop an entry outright. Used when a file leaves the trash —
+    /// `trashed_from`/`trashed_at` must not survive the move back, or the
+    /// restored document still reads as trashed.
+    mutating func remove(_ key: String) {
+        entries.removeAll { $0.key == key }
+    }
+
     /// Integer scalar — renders unquoted.
     mutating func setInt(_ key: String, _ value: Int) {
         Self.replace(&entries, key: key, line: "\(key): \(value)")
