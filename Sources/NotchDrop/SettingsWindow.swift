@@ -4,9 +4,23 @@ import AppKit
 /// connectivity test, global summarize switch. Keys never touch disk or logs.
 final class SettingsWindowController {
     private let window = NSWindow(
-        contentRect: NSRect(x: 0, y: 0, width: 460, height: 420),
+        contentRect: NSRect(x: 0, y: 0, width: 460, height: 560),
         styleMask: [.titled, .closable], backing: .buffered, defer: false)
-    private var caps: [(String, CapabilitySettings, NSTextField, NSTextField, NSSecureTextField)] = []
+    /// S4 A5: one row per provider — display name, keychain account (the same
+    /// account names the engine's `_cap(name)` reads), snapshot of settings,
+    /// and the input fields.
+    private struct CapabilityRow {
+        let display: String
+        let account: String
+        let base: NSTextField
+        let model: NSTextField
+        let key: NSSecureTextField
+    }
+    private var rows: [CapabilityRow] = []
+    private var transcribeMode: NSPopUpButton?
+    private var dailyCallField: NSTextField!
+    private var dailyTokenField: NSTextField!
+    private var trashDaysField: NSTextField!
     private var summarizeCheck: NSButton!
     private var testLabel: NSTextField!
     /// Step 2f: calibration entry — "未标定" hint + "立即标定" (cost estimate
@@ -21,24 +35,61 @@ final class SettingsWindowController {
         stack.spacing = 10
         stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
 
-        for (name, cfg) in [("视觉", s.vision), ("转写", s.transcribe), ("总结", s.summary)] {
+        for (display, account, cfg) in [("视觉", "vision", s.vision), ("转写", "transcribe", s.transcribe),
+                                        ("总结", "summary", s.summary), ("对话", "chat", s.chat),
+                                        ("嵌入", "embedding", s.embedding)] {
             let row = NSStackView()
             row.orientation = .horizontal
             row.spacing = 6
-            let title = NSTextField(labelWithString: name)
+            let title = NSTextField(labelWithString: display)
             title.font = .boldSystemFont(ofSize: 12)
             let base = NSTextField(string: cfg.base_url)
             let modelField = NSTextField(string: cfg.model)
-            let key = NSSecureTextField(string: Keychain.get("\(name == "视觉" ? "vision" : name == "转写" ? "transcribe" : "summary")-key") ?? "")
+            let key = NSSecureTextField(string: Keychain.get("\(account)-key") ?? "")
             for f in [base, modelField] { f.placeholderString = "base url / model" }
             key.placeholderString = "api key(钥匙串)"
             row.addArrangedSubview(title)
+            // S4 A5: transcribe can run local or cloud — mode selector.
+            if account == "transcribe" {
+                let mode = NSPopUpButton()
+                mode.addItems(withTitles: ["local", "cloud"])
+                mode.selectItem(withTitle: cfg.mode)
+                transcribeMode = mode
+                row.addArrangedSubview(mode)
+            }
             row.addArrangedSubview(base)
             row.addArrangedSubview(modelField)
             row.addArrangedSubview(key)
             stack.addArrangedSubview(row)
-            caps.append((name, cfg, base, modelField, key))
+            rows.append(CapabilityRow(display: display, account: account,
+                                      base: base, model: modelField, key: key))
         }
+
+        // S4 A5: daily budget (0 = unlimited) and trash retention days.
+        let budgetRow = NSStackView()
+        budgetRow.orientation = .horizontal
+        budgetRow.spacing = 6
+        let budgetTitle = NSTextField(labelWithString: "每日预算")
+        budgetTitle.font = .boldSystemFont(ofSize: 12)
+        dailyCallField = NSTextField(string: s.daily_call_limit > 0 ? String(s.daily_call_limit) : "")
+        dailyCallField.placeholderString = "调用次数(0=不限)"
+        dailyTokenField = NSTextField(string: s.daily_token_limit > 0 ? String(s.daily_token_limit) : "")
+        dailyTokenField.placeholderString = "token 数(0=不限)"
+        budgetRow.addArrangedSubview(budgetTitle)
+        budgetRow.addArrangedSubview(dailyCallField)
+        budgetRow.addArrangedSubview(dailyTokenField)
+        stack.addArrangedSubview(budgetRow)
+
+        let trashRow = NSStackView()
+        trashRow.orientation = .horizontal
+        trashRow.spacing = 6
+        let trashTitle = NSTextField(labelWithString: "回收站保留")
+        trashTitle.font = .boldSystemFont(ofSize: 12)
+        trashDaysField = NSTextField(string: String(s.trash_retention_days))
+        trashDaysField.placeholderString = "天数"
+        trashRow.addArrangedSubview(trashTitle)
+        trashRow.addArrangedSubview(trashDaysField)
+        stack.addArrangedSubview(trashRow)
 
         summarizeCheck = NSButton(checkboxWithTitle: "输出追加总结", target: nil, action: nil)
         summarizeCheck.state = s.summarize ? .on : .off
@@ -135,30 +186,61 @@ final class SettingsWindowController {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    @objc private func saveAll() {
+    /// S4 A5: expose inputs by semantic name so tests can pin the page's
+    /// structure and save behaviour without clicking.
+    func field(named name: String) -> NSTextField? {
+        switch name {
+        case "daily-call-limit": return dailyCallField
+        case "daily-token-limit": return dailyTokenField
+        case "trash-days": return trashDaysField
+        default: break
+        }
+        for row in rows {
+            if name == "\(row.account)-base" { return row.base }
+            if name == "\(row.account)-model" { return row.model }
+            if name == "\(row.account)-key" { return row.key }
+        }
+        return nil
+    }
+
+    /// S4 A5: the transcribe local/cloud selector.
+    func modePopup() -> NSPopUpButton? { transcribeMode }
+
+    @objc func saveAll() {
         var s = SettingsStore.load()
-        let keys = ["vision", "transcribe", "summary"]
         var keychainFailed = false
-        for (i, cap) in caps.enumerated() {
+        for row in rows {
             var cfg: CapabilitySettings
-            switch i {
-            case 0: cfg = s.vision
-            case 1: cfg = s.transcribe
-            default: cfg = s.summary
+            switch row.account {
+            case "vision": cfg = s.vision
+            case "transcribe": cfg = s.transcribe
+            case "summary": cfg = s.summary
+            case "chat": cfg = s.chat
+            default: cfg = s.embedding
             }
-            cfg.base_url = cap.2.stringValue
-            cfg.model = cap.3.stringValue
-            // S4 A3: empty field clears the stored key (the old wiring kept
+            cfg.base_url = row.base.stringValue
+            cfg.model = row.model.stringValue
+            if row.account == "transcribe" {
+                cfg.mode = transcribeMode?.titleOfSelectedItem ?? cfg.mode
+            }
+            // S4 A3: an empty field clears the stored key (the old wiring kept
             // the old key silently); failures are reported in the feedback.
-            if !Keychain.setOrClear(cap.4.stringValue, account: "\(keys[i])-key") {
+            if !Keychain.setOrClear(row.key.stringValue, account: "\(row.account)-key") {
                 keychainFailed = true
             }
-            switch i {
-            case 0: s.vision = cfg
-            case 1: s.transcribe = cfg
-            default: s.summary = cfg
+            switch row.account {
+            case "vision": s.vision = cfg
+            case "transcribe": s.transcribe = cfg
+            case "summary": s.summary = cfg
+            case "chat": s.chat = cfg
+            default: s.embedding = cfg
             }
         }
+        // S4 A5: daily budget and trash retention days — unparseable input
+        // keeps the previous value (validation display is A8), negatives clamp to 0.
+        if let v = Int(dailyCallField.stringValue) { s.daily_call_limit = max(0, v) }
+        if let v = Int(dailyTokenField.stringValue) { s.daily_token_limit = max(0, v) }
+        if let v = Int(trashDaysField.stringValue) { s.trash_retention_days = max(0, v) }
         s.summarize = summarizeCheck.state == .on
         // S4 A2: a failed save must be shown and must NOT be applied — the
         // old `try?` swallowed the error, showed 已保存 anyway, and pushed
@@ -179,19 +261,19 @@ final class SettingsWindowController {
 
     @objc private func testAll() {
         var lines: [String] = []
-        for (name, _, base, _, _) in caps {
-            let b = base.stringValue
-            guard !b.isEmpty else { lines.append("\(name): 无 base url"); continue }
+        for row in rows {
+            let b = row.base.stringValue
+            guard !b.isEmpty else { lines.append("\(row.display): 无 base url"); continue }
             var req = URLRequest(url: URL(string: b.hasSuffix("/models") ? b : b + "/models")!)
             req.timeoutInterval = 10
-            if let k = Keychain.get("\(name == "视觉" ? "vision" : name == "转写" ? "transcribe" : "summary")-key") {
+            if let k = Keychain.get("\(row.account)-key") {
                 req.setValue("Bearer " + k, forHTTPHeaderField: "Authorization")
             }
             URLSession.shared.dataTask(with: req) { data, resp, err in
                 let ok = resp != nil && (resp as? HTTPURLResponse)?.statusCode == 200
                 DispatchQueue.main.async {
-                    lines.append("\(name): \(ok ? "OK" : "失败 \(err?.localizedDescription ?? "")")")
-                    if lines.count == self.caps.count { self.testLabel.stringValue = lines.joined(separator: " | ") }
+                    lines.append("\(row.display): \(ok ? "OK" : "失败 \(err?.localizedDescription ?? "")")")
+                    if lines.count == self.rows.count { self.testLabel.stringValue = lines.joined(separator: " | ") }
                 }
             }.resume()
         }
