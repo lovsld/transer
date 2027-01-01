@@ -1781,6 +1781,10 @@ let kbModel = AppServices.shared.map { makeKnowledgeBaseModel(services: $0) }
 // before the window is listening.
 if let services = AppServices.shared {
     wireIndexingToKB(services: services, model: kbModel)
+    // S3 item 7: the retention auto-clean. Started here, not in AppServices
+    // init and not in wireLibrary — the trash is files, so it must run in
+    // "file" output mode and when the index failed to open too.
+    services.startTrashAutoClean()
 }
 let controller = NotchController()
 controller.run()
@@ -1802,5 +1806,8 @@ if ProcessInfo.processInfo.environment["NOTCH_OPEN_SETTINGS"] != nil {
 NotificationCenter.default.addObserver(
     forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
         controller.shutdown()
+        // S3 item 7: cancel the daily trash timer and its wake observer, or
+        // the observer keeps a closure alive past teardown.
+        AppServices.shared?.stopTrashAutoClean()
     }
 app.run()

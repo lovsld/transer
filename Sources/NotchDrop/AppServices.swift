@@ -1,4 +1,5 @@
 import Foundation
+import AppKit   // NSWorkspace sleep/wake notifications (S3 item 7)
 
 /// S1: the ONE assembly point for the library's shared state. Directory
 /// resolution, the IndexStore (one DB connection → one `db.critical`), the
@@ -28,6 +29,12 @@ final class AppServices {
 
     private(set) var settings: AppSettings
     let lib: LibraryStore
+    /// S3 item 5: held for the life of the assembly so `rebuild-index` can
+    /// tell a live app from an idle library. Released on deinit.
+    let indexLock: IndexLock
+    /// S3: library directories that existed and are now gone. Empty on a
+    /// normal start. The UI surfaces this instead of recreating them.
+    private(set) var libraryDirsMissing: [String] = []
     let index: IndexStore
     let embCache: EmbeddingCache
     /// Resident matrix for the CURRENT embedding model, loaded from the
@@ -99,7 +106,26 @@ final class AppServices {
         self.settings = settings
         let root = AppServices.resolveRoot(settings: settings)
         self.lib = LibraryStore(root: root)
-        try lib.ensureDirs()
+        // S3: a directory that was there and is now gone is reported, not
+        // silently recreated — recreating it would hide a moved root or an
+        // unmounted volume behind an empty library.
+        switch try lib.ensureDirs() {
+        case .missing(let gone):
+            self.libraryDirsMissing = gone
+            debugLog("AppServices: library directories missing, not recreated: \(gone.joined(separator: ", "))")
+        case .created, .alreadyThere:
+            self.libraryDirsMissing = []
+        }
+        // S3 item 5: hold the advisory lock on `.index/` for the life of the
+        // assembly, so a `rebuild-index` command refuses to run against a
+        // live app instead of clearing the index out from under it.
+        let lock = IndexLock(dir: lib.indexDir)
+        guard lock.acquire() else {
+            throw NSError(domain: "AppServices", code: 4, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "\(lib.indexDir.path)/index.lock is held — another NotchDrop is already running"])
+        }
+        self.indexLock = lock
         self.index = try IndexStore(
             path: lib.indexDir.appendingPathComponent("index.sqlite").path)
         // Zone exclusions (trash/, archive/) are relative to the library
@@ -221,6 +247,114 @@ final class AppServices {
                                               qos: .utility)
     func applySettingsOnBackground(_ s: AppSettings) {
         settingsQueue.async { [weak self] in self?.applySettings(s) }
+    }
+
+    // MARK: trash auto-clean (S3 item 7)
+
+    /// Serial queue the purge runs on. The trash is FILES, not index rows, so
+    /// this must work even when the index is offline — which is why it lives
+    /// here and not in NotchController.wireLibrary: that returns early in
+    /// "file" output mode and again when the index failed to open, and in
+    /// both cases the trash would never be cleaned.
+    private let trashQueue = DispatchQueue(label: "io.lovsld.notchdrop.trashclean",
+                                           qos: .utility)
+    private let cleanLock = NSLock()
+    private var cleanTimer: DispatchSourceTimer?
+    private var cleanWakeObserver: Any?
+    /// Bumped on every start/stop so a timer or wake callback from a
+    /// superseded generation is ignored instead of firing a stale pass.
+    private var cleanGeneration = 0
+
+    /// S3 item 7: enable the retention auto-clean — once at startup, then
+    /// every day at the local midnight boundary. `retentionDays == 0` means
+    /// never: the timer stays scheduled and simply no-ops, so a 0 → 30 change
+    /// in settings takes effect without a restart (applySettings already
+    /// pushes the new value into `trash.retentionDays`).
+    ///
+    /// Call once, after the assembly exists. NOT from init: init must finish
+    /// all stored properties before any method call, and it runs for every
+    /// test-constructed instance — a timer started there would outlive the
+    /// test.
+    func startTrashAutoClean() {
+        cleanLock.lock()
+        cleanGeneration += 1
+        let gen = cleanGeneration
+        cleanLock.unlock()
+        // First pass now, off the main thread.
+        trashQueue.async { [weak self] in self?.runTrashPass() }
+        scheduleTrashPass(at: Self.nextLocalMidnight(from: Date()), gen: gen)
+        // A machine that slept past the boundary must clean on wake, not 24 h
+        // later — the same reason IndexScheduler watches for it.
+        cleanLock.lock()
+        cleanWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil,
+            queue: OperationQueue.main) { [weak self] _ in
+            guard let self else { return }
+            self.cleanLock.lock()
+            let g = self.cleanGeneration
+            self.cleanLock.unlock()
+            guard g == gen else { return }
+            self.trashQueue.async { [weak self] in self?.runTrashPass() }
+            self.scheduleTrashPass(at: Self.nextLocalMidnight(from: Date()), gen: gen)
+        }
+        cleanLock.unlock()
+    }
+
+    /// Re-arm the daily timer. A non-repeating source rescheduled after every
+    /// fire, so a missed fire (sleep, a long pass) cannot drift the boundary.
+    private func scheduleTrashPass(at when: Date, gen: Int) {
+        cleanLock.lock()
+        cleanTimer?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: trashQueue)
+        // Monotonic deadline. A wall deadline would be more correct across
+        // sleep (IndexScheduler.wakeScheduler uses one), but DispatchTime in
+        // this SDK only exposes uptimeNanoseconds; the wake observer below
+        // covers the slept-past-the-boundary case, and rescheduling at the
+        // next midnight after every fire keeps any drift to one day.
+        let interval = max(1.0, when.timeIntervalSinceNow)
+        t.schedule(deadline: .init(uptimeNanoseconds: UInt64(interval * 1_000_000_000)),
+                   repeating: 86400)
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.cleanLock.lock()
+            let g = self.cleanGeneration
+            self.cleanLock.unlock()
+            guard g == gen else { return }
+            self.runTrashPass()
+            self.scheduleTrashPass(at: Self.nextLocalMidnight(from: Date()), gen: gen)
+        }
+        cleanTimer = t
+        cleanLock.unlock()
+        t.resume()
+    }
+
+    static func nextLocalMidnight(from date: Date) -> Date {
+        let c = Calendar.current
+        return c.date(byAdding: .day, value: 1, to: c.startOfDay(for: date))
+            ?? date.addingTimeInterval(86400)
+    }
+
+    /// One purge pass: back-stamp first (item 6 — files that entered the
+    /// trash before timestamps existed get the current time, so the retention
+    /// window starts now instead of their modification time), then purge.
+    private func runTrashPass() {
+        trash.backStampMissingTimestamps()
+        trash.purgeExpired()
+    }
+
+    /// Cancel the timer and the wake observer. Called on
+    /// NSApplication.willTerminateNotification; without it the observer keeps
+    /// a closure alive past teardown.
+    func stopTrashAutoClean() {
+        cleanLock.lock()
+        cleanGeneration += 1
+        cleanTimer?.cancel()
+        cleanTimer = nil
+        if let o = cleanWakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(o)
+            cleanWakeObserver = nil
+        }
+        cleanLock.unlock()
     }
 
     /// True when an open error means the file is CORRUPT (vs. a permission /
