@@ -26,7 +26,16 @@ def _ffmpeg():
 
 
 def _mode(options):
-    return options.get("transcribe_mode") or (load_settings().get("transcribe") or {}).get("mode", "local")
+    explicit = options.get("transcribe_mode")
+    if explicit:
+        return explicit
+    cfg = load_settings().get("transcribe") or {}
+    mode = cfg.get("mode", "local")
+    # S4 A8: 已存 cloud 但没填地址 → 按 local 处理（与 Swift SettingsStore
+    # 的解码归一化一致）；填了地址的不动。显式 options 优先，不归一化。
+    if mode == "cloud" and not (cfg.get("base_url") or "").strip():
+        return "local"
+    return mode
 
 
 def _transcribe(wav: str, language: str | None = None, mode: str = "local") -> str:

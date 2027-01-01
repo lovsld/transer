@@ -68,20 +68,28 @@ final class CalibrationStore {
 
     // MARK: resolution
 
-    /// Thresholds for the CURRENT embedding model: the measured record when
-    /// one exists and is calibrated; otherwise the conservative AppSettings
-    /// defaults with `calibrated = false` (UI hint: 未标定 → 立即标定).
-    func thresholds(for model: String) -> ModelThresholds {
-        let s = AppSettings()
-        guard let r = record(for: model), r.calibrated else {
-            return ModelThresholds(searchMinCosine: s.search_min_cosine,
-                                   askVectorThreshold: s.ask_vector_threshold,
-                                   askBM25Threshold: s.ask_bm25_threshold,
-                                   calibrated: false)
+    /// Thresholds for the CURRENT embedding model, resolved per field
+    /// (S4 A8): 设置里写了就优先使用，没写才用标定值或内置默认值。旧代码
+    /// 在这里 `AppSettings()` 取全新默认值，用户在 settings.json 里写的
+    /// 三个阈值被静默忽略。`settings` 默认读盘上的设置；无标定记录且没写
+    /// 时回保守默认值并 report `calibrated = false`（UI hint: 未标定 → 立即标定）。
+    func thresholds(for model: String, settings: AppSettings = SettingsStore.load()) -> ModelThresholds {
+        let r = record(for: model)
+        let calibrated = r?.calibrated ?? false
+        func pick(_ explicit: Double?, _ recorded: Double?, _ fallback: Double) -> Double {
+            if let explicit { return explicit }
+            if calibrated, let recorded { return recorded }
+            return fallback
         }
-        return ModelThresholds(searchMinCosine: r.search_min_cosine,
-                               askVectorThreshold: r.ask_vector_threshold,
-                               askBM25Threshold: r.ask_bm25_threshold,
-                               calibrated: true)
+        return ModelThresholds(searchMinCosine: pick(settings.search_min_cosine,
+                                                     r?.search_min_cosine,
+                                                     AppSettings.defaultSearchMinCosine),
+                               askVectorThreshold: pick(settings.ask_vector_threshold,
+                                                        r?.ask_vector_threshold,
+                                                        AppSettings.defaultAskVectorThreshold),
+                               askBM25Threshold: pick(settings.ask_bm25_threshold,
+                                                      r?.ask_bm25_threshold,
+                                                      AppSettings.defaultAskBM25Threshold),
+                               calibrated: calibrated)
     }
 }

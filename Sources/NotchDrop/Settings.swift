@@ -2,7 +2,8 @@ import Foundation
 
 /// Non-secret settings on disk (no keys here); keys live in the keychain.
 struct CapabilitySettings: Codable {
-    var mode: String = "cloud"      // local | cloud
+    // S4 A8: 默认统一 local——与「没有设置文件」一致，也更符合「数据留在本机」。
+    var mode: String = "local"      // local | cloud
     var base_url: String = ""
     var model: String = ""
 
@@ -10,7 +11,7 @@ struct CapabilitySettings: Codable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "cloud"
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "local"
         base_url = try c.decodeIfPresent(String.self, forKey: .base_url) ?? ""
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
     }
@@ -40,7 +41,9 @@ struct AppSettings: Codable {
     /// score < 0.2 and related pairs > 0.4 on cosine similarity; 0.35 sits
     /// in between, biased toward refusing (a wasted answer costs more than
     /// a missed one). Tunable in settings.
-    var ask_vector_threshold = 0.35
+    /// S4 A8: nil = 没写（解析时用标定值或 defaultAskVectorThreshold）；
+    /// 「写了默认值」≠「没写」，解析顺序：设置 > 标定 > 内置默认。
+    var ask_vector_threshold: Double?
     /// Ask lexical gate (step 2d.5 A): content-word FTS evidence passes the
     /// refusal gate when the best BM25 is at least this strong. SQLite bm25
     /// is negative-is-better, so the gate checks score ≤ −threshold.
@@ -49,7 +52,8 @@ struct AppSettings: Codable {
     /// ~0.3 margin under the weakest observed pass while still rejecting
     /// pure-stopword queries (which have no FTS evidence at all — the
     /// threshold only guards weak incidental matches in large corpora).
-    var ask_bm25_threshold = 0.8
+    /// S4 A8: nil = 没写，见 ask_vector_threshold。
+    var ask_bm25_threshold: Double?
     /// Review queue gate (spec §3.4): documents whose enrich confidence is
     /// below this (or whose category is empty) show up in 待整理 until the
     /// user confirms or edits them. Missing confidence counts as 0 → queued.
@@ -81,7 +85,13 @@ struct AppSettings: Codable {
     /// pairs typically exceed 0.4; 0.25 sits between, biased toward cutting
     /// noise (a noisy result page costs more than a missed vector-only doc
     /// that has no lexical overlap at all).
-    var search_min_cosine = 0.25
+    /// S4 A8: nil = 没写，见 ask_vector_threshold。
+    var search_min_cosine: Double?
+
+    /// S4 A8: 内置保守默认值。设置里写了就优先使用，没写才用标定值或这里。
+    static let defaultAskVectorThreshold = 0.35
+    static let defaultAskBM25Threshold = 0.8
+    static let defaultSearchMinCosine = 0.25
 
     // Lenient: missing keys fall back to defaults instead of failing the decode.
     init() {}
@@ -90,6 +100,11 @@ struct AppSettings: Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         vision = try c.decodeIfPresent(CapabilitySettings.self, forKey: .vision) ?? CapabilitySettings()
         transcribe = try c.decodeIfPresent(CapabilitySettings.self, forKey: .transcribe) ?? CapabilitySettings()
+        // S4 A8: 已存 cloud 但没填地址 → 按 local 处理（与引擎 _mode 一致）；
+        // 填了地址的不动。下次保存把归一化结果写回文件（自愈）。
+        if transcribe.mode == "cloud" && transcribe.base_url.trimmingCharacters(in: .whitespaces).isEmpty {
+            transcribe.mode = "local"
+        }
         summary = try c.decodeIfPresent(CapabilitySettings.self, forKey: .summary) ?? CapabilitySettings()
         chat = try c.decodeIfPresent(CapabilitySettings.self, forKey: .chat) ?? CapabilitySettings()
         embedding = try c.decodeIfPresent(CapabilitySettings.self, forKey: .embedding) ?? CapabilitySettings()
@@ -100,13 +115,13 @@ struct AppSettings: Codable {
         output_mode = try c.decodeIfPresent(String.self, forKey: .output_mode) ?? "library"
         daily_call_limit = try c.decodeIfPresent(Int.self, forKey: .daily_call_limit) ?? 0
         daily_token_limit = try c.decodeIfPresent(Int.self, forKey: .daily_token_limit) ?? 0
-        ask_vector_threshold = try c.decodeIfPresent(Double.self, forKey: .ask_vector_threshold) ?? 0.35
-        ask_bm25_threshold = try c.decodeIfPresent(Double.self, forKey: .ask_bm25_threshold) ?? 0.8
+        ask_vector_threshold = try c.decodeIfPresent(Double.self, forKey: .ask_vector_threshold)
+        ask_bm25_threshold = try c.decodeIfPresent(Double.self, forKey: .ask_bm25_threshold)
         review_confidence_threshold = try c.decodeIfPresent(Double.self, forKey: .review_confidence_threshold) ?? 0.6
         trash_retention_days = try c.decodeIfPresent(Int.self, forKey: .trash_retention_days) ?? 30
         archive_cold_days = try c.decodeIfPresent(Int.self, forKey: .archive_cold_days) ?? 90
         duplicate_similarity_threshold = try c.decodeIfPresent(Double.self, forKey: .duplicate_similarity_threshold) ?? 0.95
-        search_min_cosine = try c.decodeIfPresent(Double.self, forKey: .search_min_cosine) ?? 0.25
+        search_min_cosine = try c.decodeIfPresent(Double.self, forKey: .search_min_cosine)
         search_max_token_df = try c.decodeIfPresent(Double.self, forKey: .search_max_token_df) ?? 0.3
         search_fts_hit_budget = try c.decodeIfPresent(Double.self, forKey: .search_fts_hit_budget) ?? 0.1
     }

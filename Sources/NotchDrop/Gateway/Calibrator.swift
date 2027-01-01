@@ -206,9 +206,8 @@ enum Calibrator {
         } else {
             // Distributions overlap — no honest separator; conservative
             // defaults + warning (existing behavior, kept).
-            let s = AppSettings()
-            recVec = s.ask_vector_threshold
-            recSearch = s.search_min_cosine
+            recVec = AppSettings.defaultAskVectorThreshold
+            recSearch = AppSettings.defaultSearchMinCosine
             warnings.append(String(format: "库内外分布重叠(inP10=%.3f ≤ outP95=%.3f)——保留保守默认值,建议补充更典型的库内样本", inP10, outP95))
         }
 
@@ -222,7 +221,7 @@ enum Calibrator {
             let idx = Int(0.25 * Double(byWeakness.count - 1))
             recBM25 = min(5.0, max(0.3, abs(byWeakness[idx]) * 0.75))
         } else {
-            recBM25 = AppSettings().ask_bm25_threshold
+            recBM25 = AppSettings.defaultAskBM25Threshold
             warnings.append("库内样本没有全文命中——BM25 阈值保留默认值")
         }
         if !outBM25.isEmpty {
