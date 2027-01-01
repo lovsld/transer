@@ -112,23 +112,60 @@ struct AppSettings: Codable {
     }
 }
 
+/// S3 review 第 1 轮 必改 1: the THREE outcomes of reading settings.json,
+/// kept apart instead of folded into one silent default. `.corrupt` drives
+/// the auto-clean guard (AppServices) and the UI notice — an undecodable
+/// file must never masquerade as "the user chose the defaults".
+enum SettingsLoadState {
+    case absent
+    case ok(AppSettings)
+    case corrupt(String)
+}
+
 enum SettingsStore {
     static var url: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/NotchDrop/settings.json")
     }
 
+    static func loadState() -> SettingsLoadState {
+        guard FileManager.default.fileExists(atPath: url.path) else { return .absent }
+        let data: Data
+        do { data = try Data(contentsOf: url) }
+        catch { return .corrupt(error.localizedDescription) }
+        do { return .ok(try JSONDecoder().decode(AppSettings.self, from: data)) }
+        catch { return .corrupt(error.localizedDescription) }
+    }
+
     static func load() -> AppSettings {
-        guard let data = try? Data(contentsOf: url),
-              let s = try? JSONDecoder().decode(AppSettings.self, from: data) else {
-            return AppSettings()
+        switch loadState() {
+        case .absent, .corrupt: return AppSettings()
+        case .ok(let s): return s
         }
-        return s
     }
 
     static func save(_ s: AppSettings) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
-                                                withIntermediateDirectories: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // S3 review 第 2 轮 必改 3: before overwriting a CORRUPT file, keep
+        // a timestamped copy. load() turns unreadable settings into the
+        // defaults, so a bare save silently replaces the user's file with
+        // those defaults — the app then reports "healthy" and auto-clean
+        // resumes on the default retention. Best-effort: a failed backup is
+        // logged but must not block the save the user explicitly asked for.
+        if case .corrupt = loadState(), let data = try? Data(contentsOf: url) {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_POSIX")
+            f.dateFormat = "yyyy-MM-dd-HHmmss"
+            let backup = url.deletingLastPathComponent()
+                .appendingPathComponent("settings.json.corrupt-\(f.string(from: Date())).bak")
+            do {
+                try data.write(to: backup, options: .atomic)
+                debugLog("SettingsStore: corrupt settings copied to \(backup.lastPathComponent) before overwrite")
+            } catch {
+                debugLog("SettingsStore: corrupt settings backup FAILED (\(error)) — overwriting anyway")
+            }
+        }
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         try enc.encode(s).write(to: url, options: .atomic)

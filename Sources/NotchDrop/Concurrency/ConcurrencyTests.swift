@@ -305,7 +305,7 @@ func runConcurrencytest() throws -> Int32 {
     for _ in 0..<10 {
         try indexer.sweepInbox()
         let r = indexer.run(limit: 300)
-        if r.processed == 0 && r.failed == 0 && r.skipped == 0 { break }
+        if r.processed == 0 && r.failed == 0 && r.deleted == 0 { break }
     }
 
     let ingestedIds = ingestBox.all()
@@ -387,7 +387,7 @@ func runConcurrencytest() throws -> Int32 {
     for _ in 0..<10 {
         try indexer.sweepInbox()
         let r = indexer.run(limit: 300)
-        if r.processed == 0 && r.failed == 0 && r.skipped == 0 { break }
+        if r.processed == 0 && r.failed == 0 && r.deleted == 0 { break }
     }
     var raceDocIds = Set<String>()
     _ = try? idx.db.stmt("SELECT doc_id FROM chunks_fts WHERE chunks_fts MATCH ?")

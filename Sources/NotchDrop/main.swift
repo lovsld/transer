@@ -123,20 +123,28 @@ if args.contains("libtest") {
                                   source: "/tmp/x.md", body: Data("正文".utf8))
     check("writeNew in inbox", url.deletingLastPathComponent().lastPathComponent == "inbox")
     let doc = try! store.readDocument(at: url)
-    check("readDocument id/title", doc?.id == "01JTESTDOC" && doc?.title == "测试/文档 Doc")
-    check("readDocument body", doc.map { String(data: $0.body, encoding: .utf8) } == "正文")
+    check("readDocument id/title", doc.id == "01JTESTDOC" && doc.title == "测试/文档 Doc")
+    check("readDocument body", String(data: doc.body, encoding: .utf8) == "正文")
     try! store.updateFrontmatter(at: url, fields: [("summary", "s1"), ("content_hash", "stale")],
                                  expectedBodyHash: LibraryStore.contentHash(Data("正文".utf8)))
     let doc2 = try! store.readDocument(at: url)
-    check("updateFrontmatter applied", doc2.map { String(data: $0.body, encoding: .utf8) } == "正文")
+    check("updateFrontmatter applied", String(data: doc2.body, encoding: .utf8) == "正文")
     var threw = false
     do { try store.updateFrontmatter(at: url, fields: [("summary", "s2")], expectedBodyHash: "wrong") }
     catch { threw = true }
     check("updateFrontmatter hash guard", threw)
     let moved = try! store.moveToLibrary(url)
     check("moveToLibrary YYYY/MM", moved.path.contains("/library/") && moved.lastPathComponent == url.lastPathComponent)
-    let trashed = try! store.moveToTrash(moved)
+    let trashed = try! store.moveToTrash(moved, from: moved.path, trashedAt: Date())
     check("moveToTrash", trashed.deletingLastPathComponent().lastPathComponent == "trash")
+    // S3 item 1: the single entry point writes both trash fields.
+    let tfm = try! Frontmatter.parse(Data(contentsOf: trashed))
+    check("moveToTrash stamps trashed_from", tfm?.string("trashed_from") == moved.path)
+    check("moveToTrash stamps trashed_at", tfm?.string("trashed_at") != nil)
+    // S3 item 3: a missing file is notFound, an unreadable one is inaccessible.
+    var readErr: LibraryStore.ReadError?
+    do { _ = try store.readDocument(at: moved) } catch let e { readErr = e }
+    check("readDocument notFound", { if case .notFound = readErr { return true }; return false }())
     try? FileManager.default.removeItem(at: tmp)
 
     print(fails == 0 ? "LIBTEST OK" : "LIBTEST FAILS=\(fails)")
@@ -777,7 +785,7 @@ if args.contains("fix4test") {
         // sweepInbox would re-enqueue them (their job rows were just wiped);
         // each scenario owns a clean inbox.
         try? FileManager.default.removeItem(at: lib.inbox)
-        try? lib.ensureDirs()
+        _ = try? lib.ensureDirs()
         let chat = FStub("chat"); chat.chatMode = mode
         let emb = FStub("embedding")
         let (idx, _, _, _, svc) = stack(chat: chat, emb: emb)
@@ -1330,7 +1338,7 @@ if args.contains("rebuildtest") {
     // 4. duplicate: same content, different name → also_from + trash
     let dupId = ULID.make()
     let firstPath = indexer.documentPath(ids[0])!
-    let firstBody = try! lib.readDocument(at: URL(fileURLWithPath: firstPath))!.body
+    let firstBody = try! lib.readDocument(at: URL(fileURLWithPath: firstPath)).body
     _ = try! lib.writeNew(id: dupId, title: "RTDUP", sourceType: "file",
                           source: "/src/rt-dup", body: firstBody)
     try indexer.sweepInbox()
@@ -1475,6 +1483,73 @@ if args.contains("rebuildtest") {
     exit(fails == 0 ? 0 : 13)
 }
 
+/// S3 item 5: the rebuild, extracted so the tests can drive it without
+/// spawning the binary. Scan first, clear second; refuse when the index has
+/// documents but not one file was scanned; keep the per-document counters
+/// across the clear; drain the queue past the bound.
+struct RebuildOutcome {
+    var scanned = 0
+    var result = IndexerService.Result()
+    /// Non-nil when the rebuild refused and NOTHING was cleared.
+    var refused: String?
+}
+
+func runRebuildIndex(lib: LibraryStore, idx: IndexStore, indexer: IndexerService,
+                     roots: [URL]? = nil) -> RebuildOutcome {
+    var out = RebuildOutcome()
+    var scanned: [(id: String, path: String)] = []
+    var unreadable: [String] = []
+    // archive/ is scanned too: CleanupService.archive moves documents there
+    // and the old two-root walk dropped their rows on the next rebuild.
+    for root in roots ?? [lib.library, lib.topics, lib.archiveDir] {
+        guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else {
+            unreadable.append(root.path)
+            continue
+        }
+        for case let f as URL in e where f.pathExtension == "md" {
+            guard let data = try? Data(contentsOf: f),
+                  let fm = Frontmatter.parse(data),
+                  let id = fm.string("id") else { continue }
+            scanned.append((id, f.path))
+        }
+    }
+    let hadDocs = idx.documentCount()
+    if hadDocs > 0 && scanned.isEmpty {
+        let why = unreadable.isEmpty ? "" : " (unreadable: \(unreadable.joined(separator: ", ")))"
+        out.refused = "the index has \(hadDocs) documents but 0 files were scanned\(why)"
+        return out
+    }
+    let keep = (try? idx.snapshotForRebuild()) ?? IndexStore.RebuildKeep()
+    do { try idx.clearForRebuild() }
+    catch { out.refused = "clearForRebuild: \(error.localizedDescription)"; return out }
+    for s in scanned {
+        do { try idx.enqueueJob(docId: s.id, stage: "process", payload: s.path) }
+        catch { out.refused = "enqueueJob: \(error.localizedDescription)"; return out }
+    }
+    out.scanned = scanned.count
+    var r = indexer.run(limit: 10_000)
+    // Drain past the bound: run(limit:) stops at the limit and leaves the
+    // rest pending; the old code printed a half-built index and exited 0.
+    while idx.pendingCount(stage: "process") > 0 {
+        let more = indexer.run(limit: 10_000)
+        r.processed += more.processed; r.deleted += more.deleted
+        r.inaccessible += more.inaccessible; r.failed += more.failed
+        r.canceled += more.canceled
+        if more.writeError != nil { break }
+        // A pass that claims nothing means every remaining job is waiting on
+        // its backoff — retryOrFail / requeueJob set next_at in the future,
+        // and claimJobs only picks up due jobs. Spinning on that would burn
+        // CPU until the backoff expires (a day, for an inaccessible file);
+        // stop instead and leave the jobs pending for the app's scheduler,
+        // which wakes at the earliest next_at.
+        if more.processed + more.deleted + more.inaccessible
+         + more.failed + more.canceled == 0 { break }
+    }
+    try? idx.restoreAfterRebuild(keep)
+    out.result = r
+    return out
+}
+
 if args.contains("rebuild-index") {
     // True rebuild FROM FILES (fix 3): scan library/ + topics/, clear the
     // index, re-process everything. Embeddings hit EmbeddingCache first.
@@ -1487,26 +1562,41 @@ if args.contains("rebuild-index") {
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("NotchDropLibrary")
     }()
     let lib = LibraryStore(root: libRoot)
-    try? lib.ensureDirs()
+    // S3 review 第 1 轮 必改 4 + 应改 5: a recorded library that is gone is
+    // a MOVE — refuse to rebuild against an empty placeholder at the old
+    // path. (ensureDirs no longer creates it; a throwing ensureDirs keeps
+    // the old swallow-and-continue.)
+    if case .moved = (try? lib.ensureDirs()) ?? .alreadyThere {
+        print("REBUILD refused: \(Strings.libraryMoved(libRoot.path))")
+        exit(14)
+    }
+    // S3 item 5: the running app holds the same index.sqlite. Take the
+    // advisory lock first so a rebuild cannot interleave with a live app.
+    let lock = IndexLock(dir: lib.indexDir)
+    guard lock.acquire() else {
+        print("REBUILD refused: \(lib.indexDir.path)/index.lock is held — close the app (or the other rebuild) first.")
+        exit(13)
+    }
     let idx = try! IndexStore(path: lib.indexDir.appendingPathComponent("index.sqlite").path)
+    idx.libraryRoot = lib.root   // the app sets this (AppServices); the CLI never did
     let cache = try! EmbeddingCache(path: lib.indexDir.appendingPathComponent("embcache.sqlite").path)
     let gw = ModelGateway(settings: settings, usageStore: idx)
     let vs = ResidentVectorStore(model: idx.embeddingModel, dim: 0)
     let indexer = IndexerService(store: lib, index: idx, cache: cache, gateway: gw, vectors: vs)
-    try! idx.clearForRebuild()
-    var n = 0
-    for root in [lib.library, lib.topics] {
-        guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { continue }
-        for case let f as URL in e where f.pathExtension == "md" {
-            guard let data = try? Data(contentsOf: f),
-                  let fm = Frontmatter.parse(data),
-                  let id = fm.string("id") else { continue }
-            try idx.enqueueJob(docId: id, stage: "process", payload: f.path)
-            n += 1
-        }
+
+    // S3 item 5: SCAN FIRST, CLEAR SECOND. The old code cleared before
+    // scanning, so a throw mid-enqueue (disk full, a root that vanished) left
+    // the index empty and only partially repopulated. archive/ is scanned too:
+    // CleanupService.archive moves documents there and the old two-root walk
+    // dropped their rows on the next rebuild.
+    let out = runRebuildIndex(lib: lib, idx: idx, indexer: indexer)
+    lock.release()
+    if let refused = out.refused {
+        print("REBUILD refused: \(refused) under \(libRoot.path). Nothing was cleared.")
+        exit(14)
     }
-    let r = indexer.run(limit: 10_000)
-    print("REBUILD indexed=\(n) processed=\(r.processed) skipped=\(r.skipped) failed=\(r.failed) docs=\(idx.documentCount())")
+    let r = out.result
+    print("REBUILD indexed=\(out.scanned) processed=\(r.processed) deleted=\(r.deleted) inaccessible=\(r.inaccessible) failed=\(r.failed) docs=\(idx.documentCount())")
     exit(r.failed == 0 ? 0 : 12)
 }
 
@@ -1522,7 +1612,19 @@ if args.contains("index") {
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("NotchDropLibrary")
     }()
     let lib = LibraryStore(root: libRoot)
-    try? lib.ensureDirs()
+    // S3 review 第 1 轮 必改 4 + 应改 5: refuse a moved library (the old
+    // code recreated an empty one at the old path), then take the advisory
+    // lock — `index` writes the same index.sqlite the running app holds
+    // open; only rebuild-index had the lock before.
+    if case .moved = (try? lib.ensureDirs()) ?? .alreadyThere {
+        print("INDEX refused: \(Strings.libraryMoved(libRoot.path))")
+        exit(14)
+    }
+    let lock = IndexLock(dir: lib.indexDir)
+    guard lock.acquire() else {
+        print("INDEX refused: \(lib.indexDir.path)/index.lock is held — close the app (or the other indexer) first.")
+        exit(13)
+    }
     let idx = try! IndexStore(path: lib.indexDir.appendingPathComponent("index.sqlite").path)
     let cache = try! EmbeddingCache(path: lib.indexDir.appendingPathComponent("embcache.sqlite").path)
     let gw = ModelGateway(settings: settings, usageStore: idx)
@@ -1530,7 +1632,8 @@ if args.contains("index") {
     let indexer = IndexerService(store: lib, index: idx, cache: cache, gateway: gw, vectors: vs)
     try indexer.sweepInbox()
     let r = indexer.run()
-    print("INDEX done processed=\(r.processed) skipped=\(r.skipped) failed=\(r.failed) docs=\(idx.documentCount())")
+    lock.release()
+    print("INDEX done processed=\(r.processed) deleted=\(r.deleted) inaccessible=\(r.inaccessible) failed=\(r.failed) docs=\(idx.documentCount())")
     exit(r.failed == 0 ? 0 : 7)
 }
 
@@ -1773,6 +1876,10 @@ let kbModel = AppServices.shared.map { makeKnowledgeBaseModel(services: $0) }
 // before the window is listening.
 if let services = AppServices.shared {
     wireIndexingToKB(services: services, model: kbModel)
+    // S3 item 7: the retention auto-clean. Started here, not in AppServices
+    // init and not in wireLibrary — the trash is files, so it must run in
+    // "file" output mode and when the index failed to open too.
+    services.startTrashAutoClean()
 }
 let controller = NotchController()
 controller.run()
@@ -1794,5 +1901,8 @@ if ProcessInfo.processInfo.environment["NOTCH_OPEN_SETTINGS"] != nil {
 NotificationCenter.default.addObserver(
     forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
         controller.shutdown()
+        // S3 item 7: cancel the daily trash timer and its wake observer, or
+        // the observer keeps a closure alive past teardown.
+        AppServices.shared?.stopTrashAutoClean()
     }
 app.run()

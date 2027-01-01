@@ -10,7 +10,12 @@ final class ServicesTests: XCTestCase {
 
     override func setUpWithError() throws {
         root = URL(fileURLWithPath: "/tmp/notchdrop-s1tests-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        // S3: ensureDirs() creates the six directories only on FIRST use — a
+        // root that already exists takes the .missing branch and creates
+        // nothing. Creating the root here and letting ensureDirs() populate it
+        // is what a real first launch looks like; the per-test ensureDirs()
+        // calls below then return .alreadyThere.
+        _ = try LibraryStore(root: root).ensureDirs()
     }
 
     override func tearDownWithError() throws {

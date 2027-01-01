@@ -1,4 +1,5 @@
 import Foundation
+import AppKit   // NSWorkspace sleep/wake notifications (S3 item 7)
 
 /// S1: the ONE assembly point for the library's shared state. Directory
 /// resolution, the IndexStore (one DB connection → one `db.critical`), the
@@ -28,6 +29,22 @@ final class AppServices {
 
     private(set) var settings: AppSettings
     let lib: LibraryStore
+    /// S3 item 5: held for the life of the assembly so `rebuild-index` can
+    /// tell a live app from an idle library. Released on deinit.
+    let indexLock: IndexLock
+    /// S3: library directories that existed and are now gone. Empty on a
+    /// normal start. The UI surfaces this instead of recreating them.
+    private(set) var libraryDirsMissing: [String] = []
+    /// S3 review 第 1 轮 必改 4: the user-facing notice for `.missing` —
+    /// libraryDirsMissing alone was never read by any UI code, so the
+    /// comment above promised a prompt that did not exist. Carried into the
+    /// KB window (KnowledgeBaseModel.libraryNotice). nil on a normal start.
+    /// (`.moved` never gets here — init throws instead.)
+    private(set) var libraryNotice: String?
+    /// S3 review 第 1 轮 必改 1: settings.json exists but cannot be decoded
+    /// — the assembly carries the notice (KB window banner) and every trash
+    /// pass refuses to run until the file is readable again. nil normally.
+    private(set) var settingsNotice: String?
     let index: IndexStore
     let embCache: EmbeddingCache
     /// Resident matrix for the CURRENT embedding model, loaded from the
@@ -99,7 +116,48 @@ final class AppServices {
         self.settings = settings
         let root = AppServices.resolveRoot(settings: settings)
         self.lib = LibraryStore(root: root)
-        try lib.ensureDirs()
+        // S3: a directory that was there and is now gone is reported, not
+        // silently recreated — recreating it would hide a moved root or an
+        // unmounted volume behind an empty library.
+        //
+        // S3 review 第 1 轮 必改 4: two upgrades. (1) `.missing` now carries a
+        // user-facing notice (libraryDirsMissing had no UI reader at all).
+        // (2) A root that the registry remembers but that is GONE is `.moved`
+        // — init throws instead of letting ensureDirs create an empty library
+        // at the old path; main.swift's generic assembly-failure path shows
+        // the reason on the KB window's failure screen.
+        switch try lib.ensureDirs() {
+        case .missing(let gone):
+            self.libraryDirsMissing = gone
+            self.libraryNotice = Strings.libraryDirsMissing(gone)
+            LibraryRegistry.remember(root.path)
+            debugLog("AppServices: library directories missing, not recreated: \(gone.joined(separator: ", "))")
+        case .moved:
+            throw NSError(domain: "AppServices", code: 5, userInfo: [
+                NSLocalizedDescriptionKey: Strings.libraryMoved(root.path)])
+        case .created, .alreadyThere:
+            self.libraryDirsMissing = []
+            LibraryRegistry.remember(root.path)
+        }
+        // S3 review 第 1 轮 必改 1: a settings file that exists but cannot be
+        // decoded used to fall back to defaults in silence — retention days
+        // and thresholds became invisible choices the user never made.
+        // Carry the notice here; runTrashPass re-checks per pass, so a
+        // fixed file re-enables cleanup without a restart.
+        if case .corrupt(let reason) = SettingsStore.loadState() {
+            self.settingsNotice = Strings.settingsCorrupt(reason)
+            debugLog("AppServices: settings unreadable — \(reason); trash auto-clean paused")
+        }
+        // S3 item 5: hold the advisory lock on `.index/` for the life of the
+        // assembly, so a `rebuild-index` command refuses to run against a
+        // live app instead of clearing the index out from under it.
+        let lock = IndexLock(dir: lib.indexDir)
+        guard lock.acquire() else {
+            throw NSError(domain: "AppServices", code: 4, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "\(lib.indexDir.path)/index.lock is held — another NotchDrop is already running"])
+        }
+        self.indexLock = lock
         self.index = try IndexStore(
             path: lib.indexDir.appendingPathComponent("index.sqlite").path)
         // Zone exclusions (trash/, archive/) are relative to the library
@@ -180,6 +238,13 @@ final class AppServices {
     /// once at launch — documented in the handoff).
     func applySettings(_ s: AppSettings) {
         settings = s
+        // S3 review 第 1 轮 必改 1: re-check the file after a save — the
+        // notice clears as soon as settings.json decodes again.
+        if case .corrupt(let reason) = SettingsStore.loadState() {
+            settingsNotice = Strings.settingsCorrupt(reason)
+        } else {
+            settingsNotice = nil
+        }
         // S1 review#3 必改 2: capture the model the gateway had BEFORE the
         // update. Comparing only against vectors.currentModel misses the
         // clear-and-re-enter path: the user clears the embedding config
@@ -221,6 +286,148 @@ final class AppServices {
                                               qos: .utility)
     func applySettingsOnBackground(_ s: AppSettings) {
         settingsQueue.async { [weak self] in self?.applySettings(s) }
+    }
+
+    // MARK: trash auto-clean (S3 item 7)
+
+    /// Serial queue the purge runs on. The trash is FILES, not index rows, so
+    /// this must work even when the index is offline — which is why it lives
+    /// here and not in NotchController.wireLibrary: that returns early in
+    /// "file" output mode and again when the index failed to open, and in
+    /// both cases the trash would never be cleaned.
+    private let trashQueue = DispatchQueue(label: "io.lovsld.notchdrop.trashclean",
+                                           qos: .utility)
+    private let cleanLock = NSLock()
+    private var cleanTimer: DispatchSourceTimer?
+    private var cleanWakeObserver: Any?
+    /// Bumped on every start/stop so a timer or wake callback from a
+    /// superseded generation is ignored instead of firing a stale pass.
+    private var cleanGeneration = 0
+
+    /// S3 item 7: enable the retention auto-clean — once at startup, then
+    /// every day at the local midnight boundary. `retentionDays == 0` means
+    /// never: the timer stays scheduled and simply no-ops, so a 0 → 30 change
+    /// in settings takes effect without a restart (applySettings already
+    /// pushes the new value into `trash.retentionDays`).
+    ///
+    /// Call once, after the assembly exists. NOT from init: init must finish
+    /// all stored properties before any method call, and it runs for every
+    /// test-constructed instance — a timer started there would outlive the
+    /// test.
+    func startTrashAutoClean() {
+        cleanLock.lock()
+        cleanGeneration += 1
+        let gen = cleanGeneration
+        cleanLock.unlock()
+        // First pass now, off the main thread.
+        trashQueue.async { [weak self] in self?.runTrashPass() }
+        scheduleTrashPass(at: Self.nextLocalMidnight(from: Date()), gen: gen)
+        // A machine that slept past the boundary must clean on wake, not 24 h
+        // later — the same reason IndexScheduler watches for it.
+        cleanLock.lock()
+        cleanWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil,
+            queue: OperationQueue.main) { [weak self] _ in
+            guard let self else { return }
+            self.cleanLock.lock()
+            let g = self.cleanGeneration
+            self.cleanLock.unlock()
+            guard g == gen else { return }
+            self.trashQueue.async { [weak self] in self?.runTrashPass() }
+            self.scheduleTrashPass(at: Self.nextLocalMidnight(from: Date()), gen: gen)
+        }
+        cleanLock.unlock()
+    }
+
+    /// Re-arm the daily timer. A non-repeating source rescheduled after every
+    /// fire, so a missed fire (sleep, a long pass) cannot drift the boundary.
+    private func scheduleTrashPass(at when: Date, gen: Int) {
+        cleanLock.lock()
+        cleanTimer?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: trashQueue)
+        // Monotonic deadline: add the gap to *now's* uptime, not to zero.
+        // Turning the gap into a raw uptime value lands the deadline in the
+        // past on any machine up longer than the gap — always, past a few
+        // hours — so the source fires at once, and rescheduling into the same
+        // past deadline turns the pass into a tight loop. A wall deadline
+        // would be more correct across sleep (IndexScheduler.wakeScheduler
+        // uses one), but DispatchTime in this SDK only exposes
+        // uptimeNanoseconds; the wake observer below covers the
+        // slept-past-the-boundary case, and rescheduling at the next midnight
+        // after every fire keeps any drift to one day.
+        let interval = max(1.0, when.timeIntervalSinceNow)
+        t.schedule(deadline: DispatchTime.now() + DispatchTimeInterval.seconds(Int(interval)),
+                   repeating: 86400)
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.cleanLock.lock()
+            let g = self.cleanGeneration
+            self.cleanLock.unlock()
+            guard g == gen else { return }
+            self.runTrashPass()
+            self.scheduleTrashPass(at: Self.nextLocalMidnight(from: Date()), gen: gen)
+        }
+        cleanTimer = t
+        cleanLock.unlock()
+        t.resume()
+    }
+
+    static func nextLocalMidnight(from date: Date) -> Date {
+        let c = Calendar.current
+        return c.date(byAdding: .day, value: 1, to: c.startOfDay(for: date))
+            ?? date.addingTimeInterval(86400)
+    }
+
+    /// One purge pass: back-stamp first (item 6 — files that entered the
+    /// trash before timestamps existed get the current time, so the retention
+    /// window starts now instead of their modification time), then purge.
+    private func runTrashPass() {
+        // S3 review 第 1 轮 必改 1: never act on defaults the user never
+        // chose. An unreadable settings file blocks the WHOLE pass —
+        // back-stamping writes to files too. Re-checked per pass, so fixing
+        // the file re-enables the next scheduled pass without a restart.
+        if case .corrupt(let reason) = SettingsStore.loadState() {
+            debugLog("AppServices: trash pass skipped — settings unreadable (\(reason))")
+            return
+        }
+        // S3 review 第 2 轮 必改 2: only days > 0 count as "enabled".
+        // During a 0 (never clean) stretch the activation stamp must not
+        // exist: a user who runs 0 for two months and then switches to 30
+        // would otherwise resume a two-month-old window and delete old
+        // files at once. Turning it off also clears any earlier stamp, so
+        // a later re-enable starts a fresh window.
+        guard trash.retentionDays > 0 else {
+            trash.clearCleanActivated()
+            return
+        }
+        // S3 review 第 1 轮 必改 2: stamp the first-enable moment BEFORE the
+        // purge — already-trashed files get their retention window from this
+        // day (max(trashed_at, activation)), never from their old timestamp.
+        // S3 review 第 2 轮 必改 2: if the stamp cannot be recorded or read,
+        // do NOT purge — without a verifiable activation moment the window
+        // math degrades into "delete everything at once", the one thing the
+        // stamp exists to prevent.
+        guard trash.ensureCleanActivated() else {
+            debugLog("AppServices: trash pass skipped — activation stamp unavailable")
+            return
+        }
+        trash.backStampMissingTimestamps()
+        trash.purgeExpired()
+    }
+
+    /// Cancel the timer and the wake observer. Called on
+    /// NSApplication.willTerminateNotification; without it the observer keeps
+    /// a closure alive past teardown.
+    func stopTrashAutoClean() {
+        cleanLock.lock()
+        cleanGeneration += 1
+        cleanTimer?.cancel()
+        cleanTimer = nil
+        if let o = cleanWakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(o)
+            cleanWakeObserver = nil
+        }
+        cleanLock.unlock()
     }
 
     /// True when an open error means the file is CORRUPT (vs. a permission /

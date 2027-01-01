@@ -117,6 +117,13 @@ final class DB {
         }
         @discardableResult
         func bind(_ i: Int, _ v: Int) -> Stmt { sqlite3_bind_int64(st, Int32(i), Int64(v)); return self }
+        /// S3 item 5: NULL-aware integer bind, the pair of `Row.intOrNull`.
+        @discardableResult
+        func bind(_ i: Int, _ v: Int?) -> Stmt {
+            if let v { sqlite3_bind_int64(st, Int32(i), Int64(v)) }
+            else { sqlite3_bind_null(st, Int32(i)) }
+            return self
+        }
         @discardableResult
         func bind(_ i: Int, _ v: Double) -> Stmt { sqlite3_bind_double(st, Int32(i), v); return self }
         @discardableResult
@@ -198,6 +205,12 @@ final class DB {
             sqlite3_column_text(st, i).map { String(cString: $0) }
         }
         func int(_ i: Int32) -> Int { Int(sqlite3_column_int64(st, i)) }
+        /// S3 item 5: NULL-aware integer read. `int` maps NULL to 0, which is
+        /// wrong for `last_opened` — "never opened" must stay NULL or the
+        /// cold-document suggestions treat an epoch-0 timestamp as a real one.
+        func intOrNull(_ i: Int32) -> Int? {
+            sqlite3_column_type(st, i) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(st, i))
+        }
         func double(_ i: Int32) -> Double { sqlite3_column_double(st, i) }
         func data(_ i: Int32) -> Data? {
             let n = sqlite3_column_bytes(st, i)
