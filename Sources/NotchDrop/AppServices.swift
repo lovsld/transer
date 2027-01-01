@@ -390,10 +390,27 @@ final class AppServices {
             debugLog("AppServices: trash pass skipped — settings unreadable (\(reason))")
             return
         }
+        // S3 review 第 2 轮 必改 2: only days > 0 count as "enabled".
+        // During a 0 (never clean) stretch the activation stamp must not
+        // exist: a user who runs 0 for two months and then switches to 30
+        // would otherwise resume a two-month-old window and delete old
+        // files at once. Turning it off also clears any earlier stamp, so
+        // a later re-enable starts a fresh window.
+        guard trash.retentionDays > 0 else {
+            trash.clearCleanActivated()
+            return
+        }
         // S3 review 第 1 轮 必改 2: stamp the first-enable moment BEFORE the
         // purge — already-trashed files get their retention window from this
         // day (max(trashed_at, activation)), never from their old timestamp.
-        trash.ensureCleanActivated()
+        // S3 review 第 2 轮 必改 2: if the stamp cannot be recorded or read,
+        // do NOT purge — without a verifiable activation moment the window
+        // math degrades into "delete everything at once", the one thing the
+        // stamp exists to prevent.
+        guard trash.ensureCleanActivated() else {
+            debugLog("AppServices: trash pass skipped — activation stamp unavailable")
+            return
+        }
         trash.backStampMissingTimestamps()
         trash.purgeExpired()
     }

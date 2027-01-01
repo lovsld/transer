@@ -230,11 +230,36 @@ final class TrashService {
     /// must never mean "today, delete everything older than 30 days".
     static let cleanActivatedKey = "trash_autoclean_activated_at"
 
+    /// S3 review 第 2 轮 必改 2: reading the stamp has three outcomes and
+    /// only one of them may delete. "Unreadable" (DB error, or a value the
+    /// clock cannot parse) must never degrade into distantPast — that is
+    /// exactly the "delete everything at once" the stamp exists to prevent.
+    enum CleanActivation {
+        case absent          // never stamped: the recorded trashed_at alone decides
+        case stamped(Date)   // the activation moment
+        case unreadable      // cannot be verified: do not delete
+    }
+
+    func cleanActivation() -> CleanActivation {
+        let s: String?
+        do { s = try index.metaValue(Self.cleanActivatedKey) }
+        catch {
+            debugLog("TrashService: activation stamp unreadable (\(error))")
+            return .unreadable
+        }
+        guard let raw = s else { return .absent }
+        guard let d = Self.iso.date(from: raw) else { return .unreadable }
+        return .stamped(d)
+    }
+
     /// The activation stamp; nil = auto-clean never ran (or the stamp was
     /// lost with a rebuilt index): the recorded trashed_at alone decides.
+    /// An UNREADABLE stamp also reads nil here — but the purge path must
+    /// not use this: it switches on `cleanActivation()` so unreadable means
+    /// "delete nothing", not "delete on distantPast".
     func cleanActivatedAt() -> Date? {
-        guard let s = index.metaValue(Self.cleanActivatedKey) else { return nil }
-        return Self.iso.date(from: s)
+        if case .stamped(let d) = cleanActivation() { return d }
+        return nil
     }
 
     /// Stamps the activation time when none exists yet. The REAL clock — the
@@ -242,15 +267,43 @@ final class TrashService {
     /// injectable test clock should move; tests that need a different window
     /// pin it with `setCleanActivated`. Idempotent: an existing stamp is
     /// never moved.
-    func ensureCleanActivated() {
-        guard cleanActivatedAt() == nil else { return }
-        setCleanActivated(Date())
+    ///
+    /// S3 review 第 2 轮 必改 2: true only when the stamp is present and
+    /// readable, or was just recorded now. false = the caller must not
+    /// purge: without a verifiable activation moment "delete expired"
+    /// degrades into "delete everything".
+    @discardableResult
+    func ensureCleanActivated() -> Bool {
+        switch cleanActivation() {
+        case .stamped: return true
+        case .unreadable: return false
+        case .absent: return setCleanActivated(Date())
+        }
     }
 
     /// Test seam: pins the activation stamp (e.g. 60 days ago, so the window
-    /// has already elapsed for files older than that).
-    func setCleanActivated(_ date: Date) {
-        index.setMeta(Self.cleanActivatedKey, Self.iso.string(from: date))
+    /// has already elapsed for files older than that). S3 review 第 2 轮
+    /// 必改 2: reports whether the stamp was actually recorded — a failed
+    /// write must stop the pass instead of passing a missing stamp along.
+    @discardableResult
+    func setCleanActivated(_ date: Date) -> Bool {
+        do {
+            try index.setMeta(Self.cleanActivatedKey, Self.iso.string(from: date))
+            return true
+        } catch {
+            debugLog("TrashService: activation stamp write failed (\(error))")
+            return false
+        }
+    }
+
+    /// S3 review 第 2 轮 必改 2: when auto-clean is turned OFF (days back
+    /// to 0) the stamp goes with it — a later re-enable gives already-
+    /// trashed files a FRESH window instead of resuming a months-old one.
+    /// Best-effort: with days = 0 nothing is purged anyway, so a failed
+    /// clear cannot delete anything on this pass.
+    func clearCleanActivated() {
+        do { try index.clearMeta(Self.cleanActivatedKey) }
+        catch { debugLog("TrashService: activation stamp clear failed (\(error))") }
     }
 
     /// The seam the containment guard is tested through. The daily pass hands
@@ -265,10 +318,18 @@ final class TrashService {
         let cutoff = clock.addingTimeInterval(-Double(retentionDays) * 86400)
         // S3 review 第 1 轮 必改 2: a file's due date is max(trashed_at,
         // activation) — already-trashed files get a fresh window when
-        // cleanup is enabled. nil activation (never stamped, or a direct
-        // purgeExpired call in tests) behaves exactly as before: the
-        // recorded timestamp alone decides.
-        let activated = cleanActivatedAt() ?? .distantPast
+        // cleanup is enabled.
+        // S3 review 第 2 轮 必改 2: an UNREADABLE stamp is not "no stamp" —
+        // falling back to distantPast would wipe files the window exists to
+        // protect, so nothing is due this pass. Absent (never stamped, or a
+        // direct purgeExpired call in tests) keeps the round-1 behaviour:
+        // the recorded timestamp alone decides.
+        let activated: Date
+        switch cleanActivation() {
+        case .absent: activated = .distantPast
+        case .stamped(let d): activated = d
+        case .unreadable: return 0
+        }
         var n = 0
         for (url, fm) in candidates {
             // No valid trashed_at → not due. backStampMissingTimestamps()

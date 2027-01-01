@@ -31,16 +31,29 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
     /// S3 review 第 1 轮 必改 2: generic meta read/write — the trash
     /// auto-clean activation stamp (TrashService.cleanActivatedKey) lives
     /// here, alongside embedding_model.
-    func metaValue(_ key: String) -> String? {
+    ///
+    /// S3 review 第 2 轮 必改 2: these THROW. Round 1 swallowed write
+    /// errors with `try?`, so a failed stamp looked identical to "never
+    /// stamped" — and the purge then treated the missing stamp as
+    /// distantPast, deleting files whose window it could not verify.
+    func metaValue(_ key: String) throws -> String? {
         var v: String?
-        _ = try? db.stmt("SELECT value FROM meta WHERE key=?")
+        try db.stmt("SELECT value FROM meta WHERE key=?")
             .bind(1, key).each { v = $0.string(0) }
         return v
     }
 
-    func setMeta(_ key: String, _ value: String) {
-        _ = try? db.stmt("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)")
+    func setMeta(_ key: String, _ value: String) throws {
+        _ = try db.stmt("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)")
             .bind(1, key).bind(2, value).run()
+    }
+
+    /// S3 review 第 2 轮 必改 2: delete a meta key — clearing the
+    /// activation stamp when auto-clean is turned off (days back to 0), so
+    /// a later re-enable starts a fresh window instead of resuming an old
+    /// one.
+    func clearMeta(_ key: String) throws {
+        _ = try db.stmt("DELETE FROM meta WHERE key=?").bind(1, key).run()
     }
 
     init(path: String) throws {
