@@ -26,6 +26,12 @@ final class SettingsWindowController {
     /// Step 2f: calibration entry — "未标定" hint + "立即标定" (cost estimate
     /// + confirmation before spending).
     private var calLabel: NSTextField!
+    /// S4 A7: confirmation gate for embedding-model changes — injected in
+    /// tests; production shows an NSAlert. Returning false aborts the save.
+    var reembedGate: ((String) -> Bool)?
+    /// S4 A7: estimate source — injected in tests; production reads the
+    /// live index and embedding cache through AppServices.
+    var reembedEstimate: ((String) -> (chunks: Int, calls: Int))?
 
     init() {
         window.title = "NotchDrop 设置"
@@ -208,6 +214,9 @@ final class SettingsWindowController {
 
     @objc func saveAll() {
         var s = SettingsStore.load()
+        // S4 A7: the embedding model as it stands BEFORE the fields are read
+        // in — the confirmation gate below compares the new value against it.
+        let oldEmbModel = s.embedding.model
         var keychainFailed = false
         for row in rows {
             var cfg: CapabilitySettings
@@ -242,6 +251,31 @@ final class SettingsWindowController {
         if let v = Int(dailyTokenField.stringValue) { s.daily_token_limit = max(0, v) }
         if let v = Int(trashDaysField.stringValue) { s.trash_retention_days = max(0, v) }
         s.summarize = summarizeCheck.state == .on
+        // S4 A7: switching the embedding model rebuilds the index and costs
+        // paid embedding calls — confirm first (estimate minus cache hits);
+        // cancel aborts the whole save, nothing is written. With no live
+        // AppServices (tests, or an unopenable index) there is nothing to
+        // rebuild, so the gate is skipped instead of alerting about 0 chunks.
+        if s.embedding.model != oldEmbModel {
+            var est = (chunks: 0, calls: 0)
+            if let f = reembedEstimate { est = f(s.embedding.model) }
+            else if let app = AppServices.shared { est = app.estimateReembed(newModel: s.embedding.model) }
+            let msg = Strings.reembedWarning(est.chunks, est.calls)
+            let ok: Bool
+            if let gate = reembedGate { ok = gate(msg) }
+            else if AppServices.shared != nil {
+                let alert = NSAlert()
+                alert.messageText = Strings.reembedConfirmTitle
+                alert.informativeText = msg
+                alert.addButton(withTitle: "重建并保存")
+                alert.addButton(withTitle: "取消")
+                ok = alert.runModal() == .alertFirstButtonReturn
+            } else { ok = true }
+            if !ok {
+                testLabel.stringValue = "已取消：嵌入模型未更换"
+                return
+            }
+        }
         // S4 A2: a failed save must be shown and must NOT be applied — the
         // old `try?` swallowed the error, showed 已保存 anyway, and pushed
         // the in-memory settings (defaults, when the file was corrupt) into

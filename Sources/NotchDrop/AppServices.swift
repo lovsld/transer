@@ -292,6 +292,18 @@ final class AppServices {
         settingsQueue.async { [weak self] in self?.applySettings(s) }
     }
 
+    /// S4 A7: approximate paid-embedding calls after an embedding-model
+    /// switch — total chunks minus what EmbeddingCache already holds for
+    /// the NEW model (the settings confirmation quotes this). Approximate
+    /// by design: stale cache entries for chunks that no longer exist make
+    /// the estimate slightly low, and the stored count is the ceiling of
+    /// real hits.
+    func estimateReembed(newModel: String) -> (chunks: Int, calls: Int) {
+        var chunks = 0
+        _ = try? index.db.stmt("SELECT COUNT(*) FROM chunks").each { chunks = $0.int(0) }
+        return (chunks, max(0, chunks - embCache.count(model: newModel)))
+    }
+
     // MARK: trash auto-clean (S3 item 7)
 
     /// Serial queue the purge runs on. The trash is FILES, not index rows, so

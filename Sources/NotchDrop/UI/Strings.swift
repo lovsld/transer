@@ -74,6 +74,17 @@ enum Strings {
     static func cacheCleaned(_ n: Int) -> String {
         lang == .en ? "Embedding cache cleaned (\(n) entries)" : "嵌入缓存已清理(\(n) 条)"
     }
+    /// S4 A7: title + body shown BEFORE an embedding-model change is applied
+    /// — the index gets rebuilt and roughly how many paid embedding calls
+    /// remain after cache hits.
+    static var reembedConfirmTitle: String {
+        pick("更换嵌入模型？", "Switch embedding model?")
+    }
+    static func reembedWarning(_ chunks: Int, _ estCalls: Int) -> String {
+        lang == .en
+            ? "Switching the embedding model rebuilds the index: \(chunks) chunk(s) in total, about \(estCalls) paid embedding call(s) after cache hits."
+            : "更换嵌入模型将重建索引：共 \(chunks) 个分块，缓存命中后约需 \(estCalls) 次嵌入调用。"
+    }
     static func docTrashed(_ title: String) -> String {
         lang == .en ? "Moved to trash: \(title)" : "已移到回收站:\(title)"
     }
