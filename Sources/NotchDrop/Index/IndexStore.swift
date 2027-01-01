@@ -28,6 +28,21 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
         }
     }
 
+    /// S3 review 第 1 轮 必改 2: generic meta read/write — the trash
+    /// auto-clean activation stamp (TrashService.cleanActivatedKey) lives
+    /// here, alongside embedding_model.
+    func metaValue(_ key: String) -> String? {
+        var v: String?
+        _ = try? db.stmt("SELECT value FROM meta WHERE key=?")
+            .bind(1, key).each { v = $0.string(0) }
+        return v
+    }
+
+    func setMeta(_ key: String, _ value: String) {
+        _ = try? db.stmt("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)")
+            .bind(1, key).bind(2, value).run()
+    }
+
     init(path: String) throws {
         db = try DB(path: path)
         try Self.migrate(db)

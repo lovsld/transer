@@ -57,6 +57,13 @@ final class S3AutoCleanTests: XCTestCase {
         try FileManager.default.setAttributes(
             [.modificationDate: now.addingTimeInterval(-60 * 86400)], ofItemAtPath: nostamp.path)
 
+        // S3 review 第 1 轮 必改 2: 首次启用自动清理时，回收站里已有的旧文件
+        // 从启用日起算（max(trashed_at, 启用时间)）——「启用当天就把 31 天前
+        // 的文件清掉」不再是正确行为，那条语义由
+        // S3Round1Tests.testFirstEnableGivesOldTrashAFreshWindow 钉住。这里
+        // 测的是到期计算与首轮接线，所以把启用时间预钉到 60 天前：31 天前的
+        // 文件窗口早已走完，仍须被清掉。
+        services.trash.setCleanActivated(now.addingTimeInterval(-60 * 86400))
         services.startTrashAutoClean()
         // 第一轮在后台队列异步跑。等过期文件消失——补时间戳和清理在
         // 同一轮里先后执行（runTrashPass），所以过期文件一消失，下面
@@ -98,6 +105,11 @@ final class S3AutoCleanTests: XCTestCase {
         try "---\nid: first\ntitle: First\ntrashed_at: \(iso.string(from: now.addingTimeInterval(-31 * 86400)))\n---\n正文\n"
             .write(to: expired, atomically: true, encoding: .utf8)
 
+        // S3 review 第 1 轮 必改 2: 同上——「第一轮必须跑」的断言要求 31 天前
+        // 的文件已到期，把启用时间预钉到 60 天前。后面 late.md 的等待断言
+        // 不受影响：多跑的一轮清理会把它吃掉（它同样已到期），死循环定时器
+        // 依旧会被抓住。
+        services.trash.setCleanActivated(now.addingTimeInterval(-60 * 86400))
         services.startTrashAutoClean()
         let deadline = Date().addingTimeInterval(10)
         while Date() < deadline, FileManager.default.fileExists(atPath: expired.path) {

@@ -204,8 +204,42 @@ final class TrashService {
     /// file seconds after auto-clean was first enabled. And the path must
     /// still be inside THIS library's trash/, so a stale row or a moved
     /// directory cannot make the purge reach outside it.
+    ///
+    /// S3 review 第 1 轮 必改 2: the due date is `max(trashed_at, 启用时间)`
+    /// — see the activation-window section below.
     @discardableResult
     func purgeExpired() -> Int { purgeExpired(candidates: trashFiles()) }
+
+    // MARK: auto-clean activation window (S3 review 第 1 轮 必改 2)
+
+    /// The moment auto-clean was first enabled, stamped in the index's meta
+    /// table. Files already sitting in the trash when cleanup is enabled get
+    /// their retention window from THIS day — enabling the 30-day retention
+    /// must never mean "today, delete everything older than 30 days".
+    static let cleanActivatedKey = "trash_autoclean_activated_at"
+
+    /// The activation stamp; nil = auto-clean never ran (or the stamp was
+    /// lost with a rebuilt index): the recorded trashed_at alone decides.
+    func cleanActivatedAt() -> Date? {
+        guard let s = index.metaValue(Self.cleanActivatedKey) else { return nil }
+        return Self.iso.date(from: s)
+    }
+
+    /// Stamps the activation time when none exists yet. The REAL clock — the
+    /// activation moment is a fact about the world, not something the
+    /// injectable test clock should move; tests that need a different window
+    /// pin it with `setCleanActivated`. Idempotent: an existing stamp is
+    /// never moved.
+    func ensureCleanActivated() {
+        guard cleanActivatedAt() == nil else { return }
+        setCleanActivated(Date())
+    }
+
+    /// Test seam: pins the activation stamp (e.g. 60 days ago, so the window
+    /// has already elapsed for files older than that).
+    func setCleanActivated(_ date: Date) {
+        index.setMeta(Self.cleanActivatedKey, Self.iso.string(from: date))
+    }
 
     /// The seam the containment guard is tested through. The daily pass hands
     /// this the trash enumeration, so every candidate is inside trash/ by
@@ -217,14 +251,20 @@ final class TrashService {
         // and must not see "now" move between the cutoff and the comparison.
         let clock = now()
         let cutoff = clock.addingTimeInterval(-Double(retentionDays) * 86400)
+        // S3 review 第 1 轮 必改 2: a file's due date is max(trashed_at,
+        // activation) — already-trashed files get a fresh window when
+        // cleanup is enabled. nil activation (never stamped, or a direct
+        // purgeExpired call in tests) behaves exactly as before: the
+        // recorded timestamp alone decides.
+        let activated = cleanActivatedAt() ?? .distantPast
         var n = 0
         for (url, fm) in candidates {
             // No valid trashed_at → not due. backStampMissingTimestamps()
             // gives these a clock on the next pass; until then they stay.
             guard let at = Self.iso.date(from: fm.string("trashed_at") ?? "") else { continue }
             // A timestamp in the future (the user moved the system clock) is
-            // not yet due — `at < cutoff` excludes it by construction.
-            guard at < cutoff else { continue }
+            // not yet due — `effective < cutoff` excludes it by construction.
+            guard max(at, activated) < cutoff else { continue }
             guard isInsideTrash(url.path) else { continue }
             if (try? FileManager.default.removeItem(at: url)) != nil { n += 1 }
         }

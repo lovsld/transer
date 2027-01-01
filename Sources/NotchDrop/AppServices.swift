@@ -371,6 +371,10 @@ final class AppServices {
             debugLog("AppServices: trash pass skipped — settings unreadable (\(reason))")
             return
         }
+        // S3 review 第 1 轮 必改 2: stamp the first-enable moment BEFORE the
+        // purge — already-trashed files get their retention window from this
+        // day (max(trashed_at, activation)), never from their old timestamp.
+        trash.ensureCleanActivated()
         trash.backStampMissingTimestamps()
         trash.purgeExpired()
     }
