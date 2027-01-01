@@ -9,6 +9,9 @@ func makeKnowledgeBaseModel(services: AppServices) -> KnowledgeBaseModel {
                                    search: services.search, review: services.review,
                                    cleanup: services.cleanup, trash: services.trash,
                                    storage: services.storage, gateway: services.gateway)
+    // S3 review 第 1 轮 必改 1: carry the corrupt-settings notice into the
+    // window (nil on a normal start).
+    model.settingsNotice = services.settingsNotice
     return model
 }
 

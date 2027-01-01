@@ -86,6 +86,9 @@ final class KnowledgeBaseModel {
     /// Review #3: the indexer stopped on a write failure / no-progress round
     /// — the window shows the reason until the next successful pass.
     var indexerError: String?
+    /// S3 review 第 1 轮 必改 1: settings.json could not be decoded — the
+    /// window shows why trash auto-clean is paused (defaults are in use).
+    var settingsNotice: String?
     /// Review #7: countsInFlight/lastCountsAt/pendingForceRefresh are only
     /// ever touched on the main thread (the entry hops through
     /// dispatchMain); a forced request arriving during an in-flight refresh

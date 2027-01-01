@@ -112,18 +112,36 @@ struct AppSettings: Codable {
     }
 }
 
+/// S3 review 第 1 轮 必改 1: the THREE outcomes of reading settings.json,
+/// kept apart instead of folded into one silent default. `.corrupt` drives
+/// the auto-clean guard (AppServices) and the UI notice — an undecodable
+/// file must never masquerade as "the user chose the defaults".
+enum SettingsLoadState {
+    case absent
+    case ok(AppSettings)
+    case corrupt(String)
+}
+
 enum SettingsStore {
     static var url: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/NotchDrop/settings.json")
     }
 
+    static func loadState() -> SettingsLoadState {
+        guard FileManager.default.fileExists(atPath: url.path) else { return .absent }
+        let data: Data
+        do { data = try Data(contentsOf: url) }
+        catch { return .corrupt(error.localizedDescription) }
+        do { return .ok(try JSONDecoder().decode(AppSettings.self, from: data)) }
+        catch { return .corrupt(error.localizedDescription) }
+    }
+
     static func load() -> AppSettings {
-        guard let data = try? Data(contentsOf: url),
-              let s = try? JSONDecoder().decode(AppSettings.self, from: data) else {
-            return AppSettings()
+        switch loadState() {
+        case .absent, .corrupt: return AppSettings()
+        case .ok(let s): return s
         }
-        return s
     }
 
     static func save(_ s: AppSettings) throws {

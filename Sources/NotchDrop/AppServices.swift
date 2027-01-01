@@ -35,6 +35,10 @@ final class AppServices {
     /// S3: library directories that existed and are now gone. Empty on a
     /// normal start. The UI surfaces this instead of recreating them.
     private(set) var libraryDirsMissing: [String] = []
+    /// S3 review 第 1 轮 必改 1: settings.json exists but cannot be decoded
+    /// — the assembly carries the notice (KB window banner) and every trash
+    /// pass refuses to run until the file is readable again. nil normally.
+    private(set) var settingsNotice: String?
     let index: IndexStore
     let embCache: EmbeddingCache
     /// Resident matrix for the CURRENT embedding model, loaded from the
@@ -115,6 +119,15 @@ final class AppServices {
             debugLog("AppServices: library directories missing, not recreated: \(gone.joined(separator: ", "))")
         case .created, .alreadyThere:
             self.libraryDirsMissing = []
+        }
+        // S3 review 第 1 轮 必改 1: a settings file that exists but cannot be
+        // decoded used to fall back to defaults in silence — retention days
+        // and thresholds became invisible choices the user never made.
+        // Carry the notice here; runTrashPass re-checks per pass, so a
+        // fixed file re-enables cleanup without a restart.
+        if case .corrupt(let reason) = SettingsStore.loadState() {
+            self.settingsNotice = Strings.settingsCorrupt(reason)
+            debugLog("AppServices: settings unreadable — \(reason); trash auto-clean paused")
         }
         // S3 item 5: hold the advisory lock on `.index/` for the life of the
         // assembly, so a `rebuild-index` command refuses to run against a
@@ -206,6 +219,13 @@ final class AppServices {
     /// once at launch — documented in the handoff).
     func applySettings(_ s: AppSettings) {
         settings = s
+        // S3 review 第 1 轮 必改 1: re-check the file after a save — the
+        // notice clears as soon as settings.json decodes again.
+        if case .corrupt(let reason) = SettingsStore.loadState() {
+            settingsNotice = Strings.settingsCorrupt(reason)
+        } else {
+            settingsNotice = nil
+        }
         // S1 review#3 必改 2: capture the model the gateway had BEFORE the
         // update. Comparing only against vectors.currentModel misses the
         // clear-and-re-enter path: the user clears the embedding config
@@ -343,6 +363,14 @@ final class AppServices {
     /// trash before timestamps existed get the current time, so the retention
     /// window starts now instead of their modification time), then purge.
     private func runTrashPass() {
+        // S3 review 第 1 轮 必改 1: never act on defaults the user never
+        // chose. An unreadable settings file blocks the WHOLE pass —
+        // back-stamping writes to files too. Re-checked per pass, so fixing
+        // the file re-enables the next scheduled pass without a restart.
+        if case .corrupt(let reason) = SettingsStore.loadState() {
+            debugLog("AppServices: trash pass skipped — settings unreadable (\(reason))")
+            return
+        }
         trash.backStampMissingTimestamps()
         trash.purgeExpired()
     }

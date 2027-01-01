@@ -58,6 +58,16 @@ struct KnowledgeBaseView: View {
                 .padding(24)
             } else {
                 VStack(spacing: 0) {
+                    if let notice = model.settingsNotice {
+                        // S3 review 第 1 轮 必改 1: settings unreadable —
+                        // defaults in use, auto-clean paused. Stays visible
+                        // until the file decodes again.
+                        Text(notice)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4)
+                    }
                     if let err = model.indexerError {
                         // Review #3: the indexer stopped on a write failure —
                         // the reason stays visible until the next good pass.
