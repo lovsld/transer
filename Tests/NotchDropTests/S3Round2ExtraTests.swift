@@ -121,4 +121,88 @@ final class S3Round2ExtraTests: XCTestCase {
         XCTAssertEqual(backupNames().subtracting(before).count, 0,
                        "a healthy save must not leave another backup behind")
     }
+
+    /// 应改 4 情况一（按已删除）：在 Finder 里把整个月份文件夹删掉后重投
+    /// 同一份内容。旧文档的行成了指向不存在文件的幽灵行，判重时读旧路径
+    /// 报「父目录缺失」——库根与 library/ 都完好，这说明是用户删了这份
+    /// 文档，应判已删除：清幽灵行、新文件正常入库。修复前这个错误被一律
+    /// 判「读不到」：新任务永远 pending、幽灵行永远留在索引里、搜索一直
+    /// 命中不存在的路径。
+    func testReDropAfterMonthFolderDeletedIndexesNormally() throws {
+        let v = try services()
+        try v.lib.writeNew(id: "04A", title: "栽培手册", sourceType: "file", source: "/src/04A",
+                           body: Data("同一份正文".utf8))
+        try v.indexer!.sweepInbox()
+        _ = v.indexer!.run(limit: 10)
+        var pathA = ""
+        _ = try? v.index.db.stmt("SELECT path FROM documents WHERE id='04A'")
+            .each { pathA = $0.string(0) ?? "" }
+        XCTAssertFalse(pathA.isEmpty, "04A must be indexed before the folder disappears")
+        let monthDir = URL(fileURLWithPath: pathA).deletingLastPathComponent()
+        try FileManager.default.removeItem(at: monthDir)   // 整个月份文件夹被删
+        // 重投同一份内容（新 id）：判重命中幽灵行 04A，读旧路径报父目录缺失。
+        try v.lib.writeNew(id: "04B", title: "栽培手册", sourceType: "file", source: "/src/04B",
+                           body: Data("同一份正文".utf8))
+        try v.indexer!.sweepInbox()
+        let r = v.indexer!.run(limit: 10)
+        XCTAssertEqual(r.processed, 1, "the re-dropped file must be processed, not requeued forever")
+        XCTAssertEqual(r.inaccessible, 0)
+        XCTAssertEqual(v.index.jobState(docId: "04B", stage: "process"), "done")
+        XCTAssertEqual(v.index.documentCount(), 1, "the ghost row is cleared; only the new doc remains")
+        var ghosts = -1
+        _ = try? v.index.db.stmt("SELECT COUNT(*) FROM documents WHERE id='04A'")
+            .each { ghosts = $0.int(0) }
+        XCTAssertEqual(ghosts, 0, "the ghost row must not survive")
+        // 索引行必须指向真实存在的文件（月份文件夹被重建）。
+        var pathB = ""
+        _ = try? v.index.db.stmt("SELECT path FROM documents WHERE id='04B'")
+            .each { pathB = $0.string(0) ?? "" }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pathB),
+                      "the index row must point at a real file")
+    }
+
+    /// 应改 4 情况二（仍按读不到）：library/ 本身被删（根目录还在）。此时
+    /// 「父目录缺失」不再是用户删了某份文档，而是整个库不可达——必须仍判
+    /// 「读不到」：任务重挂、不花预算、索引行保留。与情况一的区别只在库
+    /// 自身的完整性，判定规则不能把两种情况混为一谈。
+    func testMissingLibraryFolderIsInaccessibleNotDeleted() throws {
+        let v = try services()
+        try v.lib.writeNew(id: "05A", title: "权限", sourceType: "file", source: "/src/05A",
+                           body: Data("正文 未".utf8))
+        try v.indexer!.sweepInbox()
+        _ = v.indexer!.run(limit: 10)
+        var pathA = ""
+        _ = try? v.index.db.stmt("SELECT path FROM documents WHERE id='05A'")
+            .each { pathA = $0.string(0) ?? "" }
+        XCTAssertFalse(pathA.isEmpty)
+        try FileManager.default.removeItem(at: v.lib.library)   // library/ 本身没了
+        try v.index.enqueueJob(docId: "05A", stage: "process", payload: pathA)
+        let r = v.indexer!.run(limit: 10)
+        XCTAssertEqual(r.inaccessible, 1, "the whole library missing is unreadable, not deleted")
+        XCTAssertEqual(r.deleted, 0)
+        XCTAssertEqual(v.index.jobState(docId: "05A", stage: "process"), "pending")
+        XCTAssertEqual(v.index.documentCount(), 1, "the index row must survive")
+    }
+
+    /// 应改 4 的判定规则直接钉在 readDocument 层面：根与 library/ 都可读时，
+    /// 子文件夹缺失（如整月份文件夹被删）→ 已删除；根目录本身没了（如卷
+    /// 被卸载），同样的「父目录缺失」错误 → 仍读不到。两个方向不能颠倒。
+    func testMissingParentClassifiedByLibraryIntegrity() throws {
+        let v = try services()
+        // 根 + library/ 完好：子文件夹缺失 → 已删除。
+        let subfolderGhost = v.lib.library.appendingPathComponent("2099/12/gone.md")
+        XCTAssertThrowsError(try v.lib.readDocument(at: subfolderGhost)) { error in
+            guard case LibraryStore.ReadError.notFound = error else {
+                return XCTFail("a missing subfolder under an intact library is deleted, got \(error)")
+            }
+        }
+        // 根本身没了：同样的「父目录缺失」，但含义是库不可达 → 读不到。
+        let phantom = LibraryStore(root: root.appendingPathComponent("phantom-unmounted"))
+        let rootGhost = phantom.library.appendingPathComponent("2099/12/gone.md")
+        XCTAssertThrowsError(try phantom.readDocument(at: rootGhost)) { error in
+            guard case LibraryStore.ReadError.inaccessible = error else {
+                return XCTFail("a missing root is unreadable, got \(error)")
+            }
+        }
+    }
 }

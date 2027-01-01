@@ -94,20 +94,26 @@ final class S3DataTests: XCTestCase {
 
     /// 缺陷：目录不见了，读文件失败被当成「已删除」，任务完成、失败历史
     /// 被清掉，文档再也没被索引。
-    func testInaccessibleFileIsRequeuedNotCompleted() throws {
+    ///
+    /// 第 2 轮 review 应改 4 在此细化了规则：库根目录与 library/ 都可读时，
+    /// 它们下面的子目录缺失（如整个月份文件夹被在 Finder 里删掉）说明是
+    /// 用户删了这份文档——判「已删除」，任务正常完成，不再永远挂着；真正
+    /// 「读不到」的情况（根目录或 library/ 本身缺失、权限不足、iCloud 占位
+    /// 未下载）仍重挂，见 testUnreadableDirectoryIsInaccessibleNotDeleted
+    /// 与 S3Round2ExtraTests 的应改 4 用例。本用例是第 1 轮「目录缺失」
+    /// 缺陷的代理场景，第 2 轮把它重新定义为删除。
+    func testMonthFolderDeletionUnderIntactLibraryIsDeleted() throws {
         try addDoc("fff", title: "Gone", body: "正文 戊")
         try indexer.sweepInbox()
         _ = indexer.run(limit: 10)
         let file = docPath("fff")
         let dir = file.deletingLastPathComponent()
-        try FileManager.default.removeItem(at: dir)        // the whole directory is gone
+        try FileManager.default.removeItem(at: dir)        // the whole month folder is gone
         try idx.enqueueJob(docId: "fff", stage: "process", payload: file.path)
         let r = indexer.run(limit: 10)
-        XCTAssertEqual(r.inaccessible, 1, "a missing directory is inaccessible, not deleted")
-        XCTAssertEqual(r.deleted, 0)
-        XCTAssertEqual(jobState("fff"), "pending", "the job must be requeued, not completed")
-        XCTAssertEqual(jobAttempts("fff"), 0, "an inaccessible file must not spend the budget")
-        XCTAssertEqual(docCount(), 1, "the index row must survive")
+        XCTAssertEqual(r.deleted, 1, "a month folder deleted under an intact library is deleted")
+        XCTAssertEqual(r.inaccessible, 0)
+        XCTAssertEqual(jobState("fff"), "done", "the job must complete, not requeue forever")
         XCTAssertEqual(trashFiles().count, 0)
     }
 

@@ -163,14 +163,14 @@ final class LibraryStore {
         do {
             resource = try url.resourceValues(forKeys: [dlKey]).allValues
         } catch {
-            throw Self.classify(error, url: url)
+            throw classify(error, url: url)
         }
         if let downloaded = resource[dlKey] as? Bool, downloaded == false {
             // iCloud "optimize storage" placeholder: materialize it. The old
             // code threw the result away, so "not downloaded yet" and "download
             // failed" both fell through to the read below and read as nil.
             do { _ = try Data(contentsOf: url) }
-            catch { throw Self.classify(error, url: url) }
+            catch { throw classify(error, url: url) }
             let after = (try? url.resourceValues(forKeys: [dlKey]))?.allValues[dlKey] as? Bool
             if after == false {
                 throw ReadError.inaccessible(url, "icloud not downloaded")
@@ -178,7 +178,7 @@ final class LibraryStore {
         }
         let data: Data
         do { data = try Data(contentsOf: url) }
-        catch { throw Self.classify(error, url: url) }
+        catch { throw classify(error, url: url) }
         guard let fm = Frontmatter.parse(data) else {
             return LibraryDocument(id: url.deletingPathExtension().lastPathComponent,
                                    title: url.lastPathComponent, body: data, url: url)
@@ -192,22 +192,40 @@ final class LibraryStore {
     }
 
     /// Map a Foundation read error onto the tri-state. A missing file whose
-    /// parent directory exists is `notFound`; anything else — EACCES, a
-    /// missing or unmounted parent, I/O error — is `inaccessible`.
-    static func classify(_ error: Error, url: URL) -> ReadError {
+    /// parent directory exists is `notFound`. A missing PARENT needs the
+    /// library's own state to judge (S3 review 第 2 轮 应改 4): when the
+    /// root AND library/ are both present and readable, the missing parent
+    /// is a subfolder the user deleted (e.g. the whole month folder in
+    /// Finder) — the file is `notFound`, so a re-drop can clear the ghost
+    /// row and index normally. When the root or library/ itself is missing
+    /// or unreadable (volume unmounted, library moved, permissions), the
+    /// error says nothing about the file — `inaccessible`, requeue, never
+    /// treat as gone.
+    func classify(_ error: Error, url: URL) -> ReadError {
         let ns = error as NSError
         if ns.domain == NSCocoaErrorDomain, ns.code == 260 {
-            // NSFileReadNoSuchFileError: the file is gone. Distinguish a
-            // missing PARENT (the directory is not there — inaccessible) from
-            // a missing file under a live parent (deleted).
+            // NSFileReadNoSuchFileError: the file is gone.
             let parent = url.deletingLastPathComponent()
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: parent.path, isDirectory: &isDir), isDir.boolValue {
                 return .notFound(url)
             }
+            if isUsableDir(root), isUsableDir(library) {
+                return .notFound(url)
+            }
             return .inaccessible(url, "directory missing: \(parent.path)")
         }
         return .inaccessible(url, "\(ns.domain) \(ns.code): \(ns.localizedDescription)")
+    }
+
+    /// 应改 4: exists, is a directory, and can be read. A missing or
+    /// chmod-000 root/library makes every "parent missing" below it
+    /// ambiguous — that is the unmounted-volume case, not a deletion.
+    private func isUsableDir(_ url: URL) -> Bool {
+        var isDir: ObjCBool = false
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return false }
+        return fm.isReadableFile(atPath: url.path)
     }
 
     /// Update frontmatter fields of an existing file, preserving everything
