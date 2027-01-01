@@ -1885,7 +1885,13 @@ let controller = NotchController()
 controller.run()
 let kbWindow = KnowledgeBaseWindowController(model: kbModel)
 KnowledgeBaseWindowController.shared = kbWindow
-KnowledgeBaseMenu.install { kbWindow.show() }
+// S4 A4: hold the settings window controller — the status-bar "设置…" and the
+// env-var hook share ONE instance (the closures retain it), so repeated clicks
+// reuse the same window instead of stacking new ones.
+let settingsController = SettingsWindowController()
+KnowledgeBaseMenu.installMainMenu()
+KnowledgeBaseMenu.install(openKB: { kbWindow.show() },
+                          openSettings: { settingsController.show() })
 #if DEBUG
 if ProcessInfo.processInfo.environment["NOTCH_OPEN_KB"] != nil
     || ProcessInfo.processInfo.environment["NOTCH_KB_SHOT"] != nil {
@@ -1894,7 +1900,7 @@ if ProcessInfo.processInfo.environment["NOTCH_OPEN_KB"] != nil
 #endif
 
 if ProcessInfo.processInfo.environment["NOTCH_OPEN_SETTINGS"] != nil {
-    SettingsWindowController().show()
+    settingsController.show()
 }
 // Step S2 (建议并入): stop the engine when the app exits. Without this the
 // Python process was orphaned on every quit.

@@ -247,14 +247,18 @@ final class StubChatProvider: ModelProvider {
 }
 #endif
 
-/// Menu-bar (status item) entry: "打开知识库…" + "退出". Built once at launch.
-/// The app is LSUIElement (.accessory), so this NSStatusItem IS the menu-bar
-/// entry (there is no main menu to hang items on).
+/// Menu-bar (status item) entry: "打开知识库…" + "设置…" + "退出". Built once
+/// at launch. The app is LSUIElement (.accessory), so this NSStatusItem IS the
+/// menu-bar entry (there is no main menu to hang items on).
 enum KnowledgeBaseMenu {
     private static var statusItem: NSStatusItem?
+    /// S4 A4: expose the built menu so tests can pin its structure.
+    static var installedMenu: NSMenu?
     static let actionBox = ActionBox()
 
-    static func install(openKB: @escaping () -> Void) {
+    static func install(openKB: @escaping () -> Void, openSettings: @escaping () -> Void) {
+        actionBox.install(openKb: openKB, openSettings: openSettings)
+        guard statusItem == nil else { return }   // re-install only refreshes the actions
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = NSImage(systemSymbolName: "books.vertical",
                                      accessibilityDescription: "NotchDrop")
@@ -263,6 +267,14 @@ enum KnowledgeBaseMenu {
                                   action: #selector(ActionBox.openKbAction), keyEquivalent: "")
         openItem.target = actionBox
         menu.addItem(openItem)
+        // S4 A4: the only settings entry used to be the NOTCH_OPEN_SETTINGS
+        // env var; the status menu now offers it, and main.swift holds the
+        // window controller so repeated clicks reuse one window.
+        let settingsItem = NSMenuItem(title: "设置…",
+                                      action: #selector(ActionBox.openSettingsAction),
+                                      keyEquivalent: ",")
+        settingsItem.target = actionBox
+        menu.addItem(settingsItem)
         menu.addItem(.separator())
         let quitItem = NSMenuItem(title: "退出 NotchDrop",
                                   action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -270,13 +282,41 @@ enum KnowledgeBaseMenu {
         menu.addItem(quitItem)
         item.menu = menu
         statusItem = item
-        actionBox.install(openKB)
+        installedMenu = menu
+    }
+
+    /// S4 A4: an LSUIElement app has no main menu, and without an Edit menu
+    /// ⌘V cannot paste into text fields — the settings page's key fields
+    /// would be unpasteable. Install a minimal main menu (Edit).
+    static func installMainMenu() {
+        let mainMenu = NSMenu()
+        let editItem = NSMenuItem()
+        editItem.title = "Edit"
+        mainMenu.addItem(editItem)
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(NSMenuItem(title: "Undo", action: Selector(("undo:")), keyEquivalent: "z"))
+        edit.addItem(NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "Z"))
+        edit.addItem(.separator())
+        edit.addItem(NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
+        edit.addItem(NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        edit.addItem(NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
+        edit.addItem(NSMenuItem(title: "Delete", action: #selector(NSText.delete(_:)), keyEquivalent: ""))
+        edit.addItem(NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        editItem.submenu = edit
+        // NSApplication.shared (not the NSApp global): the xctest process has
+        // no pre-bootstrapped app object, and NSApp would be nil there.
+        NSApplication.shared.mainMenu = mainMenu
     }
 
     /// Menu target holder (NSMenuItem.target is weak — the box is static).
     final class ActionBox: NSObject {
-        private var action: (() -> Void)?
-        func install(_ a: @escaping () -> Void) { action = a }
-        @objc func openKbAction() { action?() }
+        private var openKb: (() -> Void)?
+        private var openSettings: (() -> Void)?
+        func install(openKb: @escaping () -> Void, openSettings: @escaping () -> Void) {
+            self.openKb = openKb
+            self.openSettings = openSettings
+        }
+        @objc func openKbAction() { openKb?() }
+        @objc func openSettingsAction() { openSettings?() }
     }
 }
