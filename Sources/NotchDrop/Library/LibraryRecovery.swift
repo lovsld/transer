@@ -86,13 +86,49 @@ enum LibraryRecovery {
     static func enclosingLibrary(of target: String) -> String? {
         func standardized(_ p: String) -> String { (p as NSString).standardizingPath }
         let t = standardized(target)
-        let current = standardized(AppServices.resolveRoot(settings: SettingsStore.load()).path)
-        if t != current && t.hasPrefix(current + "/") { return current }
-        for p in LibraryRegistry.all() {
-            let c = standardized(p)
-            if t != c && t.hasPrefix(c + "/") { return c }
+        let targetURL = URL(fileURLWithPath: target).resolvingSymlinksInPath()
+        func check(_ c: String) -> Bool {
+            let cur = standardized(c)
+            // 词法：严格位于库根内部（库根本身不算）。
+            if t != cur && t.hasPrefix(cur + "/") { return true }
+            // S4 合并前第 2 项：文件系统实际身份。词法比较被两条绕过
+            // 打穿过（实测）：库外符号链接指向库内空目录——解析后其
+            // 父目录就是库根；大小写不同的路径（macOS 默认不区分大
+            // 小写，LiveLib 与 livelib 同一个目录）——hasPrefix 区分
+            // 大小写。现在比较前解析符号链接，把目标逐级向上的父目录
+            // 与库根按 (dev, inode) 比对；任何一级父目录身份等于库根
+            // → 库内。不一律转小写：大小写敏感的文件系统（Linux）上
+            // 不会把两个只差大小写的目录误判成同一个。
+            guard let rootID = fileResourceID(URL(fileURLWithPath: c).resolvingSymlinksInPath()) else {
+                return false
+            }
+            var ancestor = targetURL.deletingLastPathComponent()
+            while true {
+                if let aid = fileResourceID(ancestor), aid == rootID { return true }
+                let parent = ancestor.deletingLastPathComponent()
+                if parent.path == ancestor.path { break }   // 到了 "/"
+                ancestor = parent
+            }
+            return false
         }
+        if check(AppServices.resolveRoot(settings: SettingsStore.load()).path) {
+            return AppServices.resolveRoot(settings: SettingsStore.load()).path
+        }
+        for p in LibraryRegistry.all() where check(p) { return p }
         return nil
+    }
+
+    /// 文件系统实际身份——同一个目录经符号链接、大小写不同的路径、
+    /// "/tmp" 与 "/private/tmp" 访问都得到同一串字节（实测稳定）；
+    /// 不存在或读不到返回 nil。fileResourceIdentifier 是运行时的
+    /// __NSCFData，按 NSData 取字节串比较。
+    private static func fileResourceID(_ url: URL) -> String? {
+        guard let v = try? url.resourceValues(forKeys: [.fileResourceIdentifierKey]),
+              let raw = v.fileResourceIdentifier else { return nil }
+        if let nsdata = raw as? NSData {
+            return nsdata.map { String(format: "%02x", $0) }.joined()
+        }
+        return String(describing: raw)
     }
 
     /// S4 review 第 2 轮 必改 1:「这个目录确实是知识库吗」——以

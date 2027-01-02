@@ -574,4 +574,56 @@ final class S4Round2Tests: XCTestCase {
         c2.saveAll()
         XCTAssertEqual(SettingsStore.load().library_dir, missing.path)
     }
+
+    // MARK: 合并前第 2 项 —— 符号链接与大小写差异的绕过
+
+    /// enclosingLibrary 旧写法只做词法前缀比较，两条绕过实测成立
+    /// （/tmp/s4qa/S4Round2BypassTests.swift）：
+    /// 1) 库外符号链接指向库内空目录（trash/）——词法不在内部 → 放行，
+    ///    嵌套库建在真库 trash/ 里；
+    /// 2) 大小写不同的路径（macOS 默认不区分大小写，LiveLib 与 livelib
+    ///    是同一个目录）——hasPrefix 区分大小写 → 放行。
+    /// 现在：比较前解析符号链接，并按文件系统实际身份（dev:inode）判断
+    /// ——不一律转小写（大小写敏感的文件系统上不会误判）。
+    func testEnclosingLibraryCatchesSymlinkAndCaseBypasses() throws {
+        let libRoot = dir.appendingPathComponent("LiveLib")
+        var live: AppServices? = try makeLive(libRoot)   // 组装过 → 被记录
+
+        // 1) 库外符号链接 → 库内空 trash/：必须判为库内并拒绝。
+        let link = dir.appendingPathComponent("ext-trash")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: live!.lib.trash)
+        live = nil
+        let o1 = LibraryRecovery.pointLibrary(to: link)
+        XCTAssertNil(o1.services, "指向库内空目录的符号链接也必须判为库内")
+        XCTAssertTrue(o1.error?.contains(libRoot.path) == true,
+                      "拒绝理由必须点名所在库：\(o1.error ?? "")")
+
+        // 2) 大小写不同的路径：同一个目录，必须判为库内并拒绝。
+        let caseDiff = libRoot.path.replacingOccurrences(of: "LiveLib", with: "livelib") + "/trash"
+        let o2 = LibraryRecovery.pointLibrary(to: URL(fileURLWithPath: caseDiff))
+        XCTAssertNil(o2.services, "大小写不同的路径在 macOS 上是同一个目录")
+        XCTAssertTrue(o2.error?.contains(libRoot.path) == true,
+                      "拒绝理由必须点名所在库：\(o2.error ?? "")")
+
+        // 3) 库根本身（符号链接或大小写差异指到根）→ 不算「内部」，照常。
+        var s = AppSettings()
+        s.library_dir = libRoot.path
+        try SettingsStore.save(s)
+        let rootLink = dir.appendingPathComponent("live-link")
+        try FileManager.default.createSymbolicLink(at: rootLink, withDestinationURL: libRoot)
+        var o3 = LibraryRecovery.pointLibrary(to: rootLink)
+        XCTAssertNil(o3.error, "符号链接指到库根本身必须接受")
+        XCTAssertNotNil(o3.services)
+        o3.services?.stopTrashAutoClean()
+        // pointLibrary 成功时会把组装放进 AppServices.shared——锁跟着它。
+        // 清掉 shared 和 outcome 里的引用，o4 才能再次组装同一个库根
+        // （生产里恢复发生在失败态、没有活组装，测试员同款伪影）。
+        o3.services = nil
+        AppServices.shared = nil
+        let caseRoot = libRoot.path.replacingOccurrences(of: "LiveLib", with: "livelib")
+        var o4 = LibraryRecovery.pointLibrary(to: URL(fileURLWithPath: caseRoot))
+        XCTAssertNil(o4.error, "大小写差异指到库根本身必须接受")
+        XCTAssertNotNil(o4.services)
+        o4.services?.stopTrashAutoClean()
+    }
 }
