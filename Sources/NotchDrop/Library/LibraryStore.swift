@@ -104,6 +104,12 @@ final class LibraryStore {
         case libraryMoved(URL)
     }
 
+    // S4 A10: LocalizedError conformance lives at file scope below — a
+    // nested type's extension is only valid there. Without it the enum
+    // bridges to a bare NSError and every drop failure shows
+    // "WriteError error 0" (Queue's finishWrite formats
+    // `(failure as NSError).localizedDescription`).
+
     // MARK: hashing
 
     /// content_hash covers the **body only** — AI frontmatter updates
@@ -320,5 +326,17 @@ final class LibraryStore {
         while s.hasSuffix("-") { s.removeLast() }
         if s.isEmpty { s = "doc" }
         return String(s.prefix(60))
+    }
+}
+
+/// S4 A10: the refusal must reach the user as readable text. Without this
+/// conformance the enum bridges to a bare NSError and every drop failure
+/// shows "WriteError error 0" (Queue's finishWrite formats
+/// `(failure as NSError).localizedDescription`).
+extension LibraryStore.WriteError: LocalizedError {
+    var errorDescription: String? {
+        switch self {
+        case .libraryMoved(let root): return Strings.libraryMoved(root.path)
+        }
     }
 }
