@@ -220,4 +220,63 @@ final class S4Round1Tests: XCTestCase {
                       "报错必须可读并说明原因：\(outcome.error ?? "")")
         XCTAssertEqual(SettingsStore.load().library_dir, "", "被拒绝的选择不得落盘")
     }
+
+    // MARK: 必改 3 —— 失败页恢复后，刘海拖入必须走新接线
+
+    /// 评审场景：旧库被移走（记过名、根没了）→ 启动组装失败（shared = nil）
+    /// → 刘海接线是启动时的离线写入器。恢复（pointLibrary 到新根）→ 生产
+    /// 接线重跑 → 经队列写一个结果必须进新库 inbox，跑完调度后文档入库。
+    /// 旧写法：恢复后只换知识库窗口的模型，queue.resultWriter 仍指向旧路径
+    /// 的离线写入器——拖入的结果落进输出目录，不入库，启动扫描也没触发。
+    func testRecoveryRewiresQueueIntoTheNewLibrary() throws {
+        let oldRoot = dir.appendingPathComponent("oldlib")   // 记过名、不存在
+        let newRoot = dir.appendingPathComponent("newlib")
+        var s = AppSettings()
+        s.library_dir = oldRoot.path
+        s.output_mode = "library"
+        try SettingsStore.save(s)
+        LibraryRegistry.remember(oldRoot.path)
+        // 启动组装：记过名的根没了 → .moved → 失败页。
+        XCTAssertThrowsError(try AppServices(settings: s))
+        AppServices.shared = nil
+
+        // 启动时的刘海接线（生产离线分支）。
+        let q = Queue()
+        NotchController.wireLibrary(q, shared: AppServices.shared, settings: SettingsStore.load())
+
+        // 旧接线的前置事实：库移走后写入被拒 → 结果落输出目录。
+        let oldPath = try q.resultWriter?("/src/old-note.md", "旧接线内容") ?? ""
+        XCTAssertTrue(oldPath.hasPrefix(Output.folder.path),
+                      "前置：旧接线的结果应落输出目录，实际：\(oldPath)")
+
+        // 恢复：选到新根（生产的 pointLibrary）。
+        let outcome = LibraryRecovery.pointLibrary(to: newRoot)
+        XCTAssertNil(outcome.error)
+
+        // 失败页出路的编排 → onRecovered 带着新组装 → 生产重接线。
+        let failureModel = makeIndexFailureModel("library moved")
+        var recovered: AppServices?
+        completeLibraryRecovery(outcome, model: failureModel) { services in
+            recovered = services
+            NotchController.wireLibrary(q, shared: services, settings: SettingsStore.load())
+        }
+        XCTAssertNotNil(recovered, "onRecovered 必须带着新组装被调用")
+        XCTAssertNil(failureModel.recoveryError)
+        let services = try XCTUnwrap(recovered)
+
+        // 经重接线后的队列写一个结果：必须进新库 inbox，不再是输出目录。
+        let path = try q.resultWriter?("/src/recovered.md", "恢复内容") ?? ""
+        XCTAssertTrue(path.hasPrefix(services.lib.inbox.path),
+                      "恢复后结果必须进新库 inbox，实际：\(path)")
+
+        // 并且入库：跑完扫描与调度，文档在库里、文件已进 library/。
+        try services.indexer?.sweepInbox()
+        _ = services.indexer?.run()
+        XCTAssertEqual(count(services.index.db, "SELECT COUNT(*) FROM documents"), 1,
+                       "恢复后拖入的文档必须入库")
+        var docPath: String?
+        _ = try? services.index.db.stmt("SELECT path FROM documents").each { docPath = $0.string(0) }
+        XCTAssertTrue(docPath?.hasPrefix(services.lib.library.path) == true,
+                      "文档必须已移入 library/，实际：\(docPath ?? "?")")
+    }
 }

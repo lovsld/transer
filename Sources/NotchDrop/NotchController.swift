@@ -172,17 +172,34 @@ final class NotchController {
     /// legacy Output folder (Queue default). Indexing runs on the
     /// scheduler's utility queue so the UI never blocks.
     private func wireLibrary() {
+        Self.wireLibrary(queue, shared: AppServices.shared, settings: SettingsStore.load())
+    }
+
+    /// S4 review 第 1 轮 必改 3: the in-place library recovery must re-run
+    /// the PRODUCTION wiring against the new assembly — the startup call
+    /// pointed `queue.resultWriter` at the old (missing) root's offline
+    /// writer, so every drop kept landing in the Output folder instead of
+    /// the recovered library, and the recovered scheduler's startup sweep
+    /// never ran. The instance method only re-reads `AppServices.shared`
+    /// (pointLibrary already swapped it) and re-applies this wiring.
+    func rewireLibraryAfterRecovery() {
+        wireLibrary()
+    }
+
+    /// S4 review 第 1 轮 必改 3: the queue↔library wiring in one testable
+    /// place — the startup path, the recovery path (rewireLibraryAfterRecovery)
+    /// and the tests all drive THIS code, not a copy of it.
+    static func wireLibrary(_ queue: Queue, shared: AppServices?, settings: AppSettings) {
         // S1: the notch consumes the ONE assembly (AppServices.shared) — no
         // second IndexStore/gateway/matrix here, so db.critical serializes
         // against the KB window and the indexer shares the resident matrix.
-        guard let services = AppServices.shared else {
+        guard let services = shared else {
             // Review (小问题): the index could not be opened — dropped files
             // still go to the library inbox (never silently to the legacy
             // Output folder); the next launch's startup sweep indexes them
             // once the index is reachable. The KB window shows the reason
             // (indexError banner).
             debugLog("wireLibrary: no AppServices (index open failed) — drops go to inbox")
-            let settings = SettingsStore.load()
             let lib = LibraryStore(root: AppServices.resolveRoot(settings: settings))
             _ = try? lib.ensureDirs()
             queue.resultWriter = NotchController.offlineResultWriter(

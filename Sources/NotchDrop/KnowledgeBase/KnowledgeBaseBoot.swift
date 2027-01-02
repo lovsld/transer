@@ -48,7 +48,10 @@ func makeIndexFailureModel(_ reason: String) -> KnowledgeBaseModel {
 /// Once a directory is chosen, `LibraryRecovery.pointLibrary` persists the
 /// choice and retries the assembly in place — on success the window swaps in
 /// a healthy model (replaceModel) instead of staying on the dead screen.
-func presentLibraryPanel(model: KnowledgeBaseModel, allowCreate: Bool) {
+/// `onRecovered` runs with the new assembly so the caller can re-wire the
+/// rest of the app (S4 review 第 1 轮 必改 3: the notch's queue wiring).
+func presentLibraryPanel(model: KnowledgeBaseModel, allowCreate: Bool,
+                         onRecovered: ((AppServices) -> Void)? = nil) {
     let panel = NSOpenPanel()
     panel.canChooseDirectories = true
     panel.canChooseFiles = false
@@ -60,16 +63,30 @@ func presentLibraryPanel(model: KnowledgeBaseModel, allowCreate: Bool) {
         // S4 review 第 1 轮 必改 2: the「新建」variant creates the library
         // structure in the chosen folder; the「选择」variant validates it.
         let outcome = LibraryRecovery.pointLibrary(to: url, explicitNew: allowCreate)
-        if let services = outcome.services {
-            let newModel = makeKnowledgeBaseModel(services: services)
-            wireIndexingToKB(services: services, model: newModel)
-            // The failed start never got here — start the retention pass now.
-            services.startTrashAutoClean()
-            KnowledgeBaseWindowController.shared?.replaceModel(with: newModel)
-        } else {
-            model.recoveryError = outcome.error
-        }
+        completeLibraryRecovery(outcome, model: model, onRecovered: onRecovered)
     }
+}
+
+/// S4 review 第 1 轮 必改 3: everything that happens AFTER a directory was
+/// chosen — extracted from the panel callback so tests drive the same
+/// orchestration without NSOpenPanel. On success: swap in a healthy KB model,
+/// wire indexing, start the retention pass (the failed start never reached
+/// it), replace the dead failure screen, and hand the new assembly to
+/// `onRecovered` — the notch's queue must be re-wired to it, or every drop
+/// keeps using the startup wiring's old-path offline writer.
+func completeLibraryRecovery(_ outcome: LibraryRecovery.Outcome,
+                             model: KnowledgeBaseModel,
+                             onRecovered: ((AppServices) -> Void)? = nil) {
+    guard let services = outcome.services else {
+        model.recoveryError = outcome.error
+        return
+    }
+    let newModel = makeKnowledgeBaseModel(services: services)
+    wireIndexingToKB(services: services, model: newModel)
+    // The failed start never got here — start the retention pass now.
+    services.startTrashAutoClean()
+    KnowledgeBaseWindowController.shared?.replaceModel(with: newModel)
+    onRecovered?(services)
 }
 
 /// S1 review#6: the indexing↔KB wiring in one testable place — onPass

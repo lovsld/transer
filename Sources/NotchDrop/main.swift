@@ -1895,9 +1895,18 @@ KnowledgeBaseMenu.install(openKB: { kbWindow.show() },
 // S4 A9: the failure page's way out — open settings, or pick / create a
 // library location and retry the assembly in place (replaceModel swaps the
 // dead failure screen for the real window).
+// S4 review 第 1 轮 必改 3: recovery must also re-wire the notch — without
+// this the queue keeps the startup wiring's old-path offline writer and
+// every drop lands in the Output folder instead of the recovered library.
 kbModel.onOpenSettings = { settingsController.show() }
-kbModel.onChooseLibrary = { presentLibraryPanel(model: kbModel, allowCreate: false) }
-kbModel.onNewLibrary = { presentLibraryPanel(model: kbModel, allowCreate: true) }
+kbModel.onChooseLibrary = {
+    presentLibraryPanel(model: kbModel, allowCreate: false,
+                        onRecovered: { _ in controller.rewireLibraryAfterRecovery() })
+}
+kbModel.onNewLibrary = {
+    presentLibraryPanel(model: kbModel, allowCreate: true,
+                        onRecovered: { _ in controller.rewireLibraryAfterRecovery() })
+}
 #if DEBUG
 if ProcessInfo.processInfo.environment["NOTCH_OPEN_KB"] != nil
     || ProcessInfo.processInfo.environment["NOTCH_KB_SHOT"] != nil {
