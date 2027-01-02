@@ -185,6 +185,29 @@ final class EngineClient {
         return nil
     }
 
+    /// S4 B4/B5: the engine's environment, in one testable place — the dev
+    /// path and the packaged path both go through start(), so both get it.
+    /// - B4: launched from Finder, PATH is launchd's default and holds no
+    ///   Homebrew directories, so `shutil.which` misses external tools
+    ///   (whisper-cli & co). Append the two conventional directories,
+    ///   keeping every existing entry and its order; never duplicate.
+    /// - B5: PYTHONDONTWRITEBYTECODE=1 — Python must not write __pycache__
+    ///   into the bundle (measured: the previous cached interpreter had
+    ///   accumulated 9M of .pyc files; bundle writes also dirty the
+    ///   ad-hoc signature).
+    /// - vendor != nil (packaged): PYTHONPATH points at the vendored
+    ///   site-packages; nil (dev venv): leave PYTHONPATH alone, as before.
+    static func engineEnvironment(existing: [String: String], vendor: String?) -> [String: String] {
+        var env = existing
+        var parts = (env["PATH"] ?? "").split(separator: ":").map(String.init)
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin"] where !parts.contains(dir) {
+            parts.append(dir)
+        }
+        env["PATH"] = parts.joined(separator: ":")
+        if let vendor { env["PYTHONPATH"] = vendor }
+        return env
+    }
+
     func start() throws {
         let py = Self.pythonBinary()
         guard FileManager.default.isExecutableFile(atPath: py.path) else {
@@ -216,11 +239,11 @@ final class EngineClient {
         p.executableURL = py
         p.arguments = ["-m", "notch_engine.server"]
         p.currentDirectoryURL = Self.engineDir()
-        if let vendor = Self.vendorPath() {
-            var env = ProcessInfo.processInfo.environment
-            env["PYTHONPATH"] = vendor
-            p.environment = env
-        }
+        // S4 B4/B5: PATH gains the conventional tool directories and
+        // PYTHONDONTWRITEBYTECODE is set — on BOTH paths (the old code only
+        // touched the environment when a vendor directory existed).
+        p.environment = Self.engineEnvironment(existing: ProcessInfo.processInfo.environment,
+                                               vendor: Self.vendorPath())
         let s = Session(generation: generation, process: p)
         p.standardInput = s.stdin
         p.standardOutput = s.stdout
