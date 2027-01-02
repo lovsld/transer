@@ -180,6 +180,12 @@ final class SettingsWindowController {
         libraryDirField.stringValue = s.library_dir
         summarizeCheck.state = s.summarize ? .on : .off
         refreshCalLabel()
+        // S4 review 第 2 轮 应改 3：排重建任务失败的原因显示在这里。失败
+        // 发生在保存之后的异步 apply 里——知识库窗口的横幅实时显示，设置
+        // 页在每次打开时显示；再次保存即重试，成功后提示清除。
+        if let notice = AppServices.shared?.reembedNotice {
+            testLabel.stringValue = notice
+        }
     }
 
     /// "未标定" / "已标定(时间)" for the CURRENT embedding model.

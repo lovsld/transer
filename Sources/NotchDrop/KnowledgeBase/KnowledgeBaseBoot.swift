@@ -15,6 +15,8 @@ func makeKnowledgeBaseModel(services: AppServices) -> KnowledgeBaseModel {
     model.settingsNotice = services.settingsNotice
     // S3 review 第 1 轮 必改 4: missing-subdirectory notice (nil normally).
     model.libraryNotice = services.libraryNotice
+    // S4 review 第 2 轮 应改 3: a failed rebuild enqueue (nil normally).
+    model.reembedNotice = services.reembedNotice
     return model
 }
 
@@ -109,6 +111,11 @@ func wireIndexingToKB(services: AppServices, model: KnowledgeBaseModel) {
     // only in the debug log — the matrix sat empty with nothing on screen.
     services.onIndexError = { [weak model] msg in
         model?.dispatchMain { model?.indexerError = msg }
+    }
+    // S4 review 第 2 轮 应改 3: a failed rebuild enqueue shows here and
+    // clears when a later save re-queues it successfully.
+    services.onReembedNotice = { [weak model] msg in
+        model?.dispatchMain { model?.reembedNotice = msg }
     }
     model.onReindex = { [weak services] in services?.scheduler?.trigger() }
 }

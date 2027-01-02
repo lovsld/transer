@@ -99,6 +99,10 @@ final class KnowledgeBaseModel {
     /// not recreated — the window shows which ones (the old
     /// libraryDirsMissing array had no UI reader at all).
     var libraryNotice: String?
+    /// S4 review 第 2 轮 应改 3: the rebuild enqueue after an embedding-model
+    /// switch failed — the window shows why, and it clears when a later save
+    /// re-queues the jobs successfully.
+    var reembedNotice: String?
     /// Review #7: countsInFlight/lastCountsAt/pendingForceRefresh are only
     /// ever touched on the main thread (the entry hops through
     /// dispatchMain); a forced request arriving during an in-flight refresh

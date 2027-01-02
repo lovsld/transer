@@ -341,4 +341,77 @@ final class S4Round2Tests: XCTestCase {
         }
         services.stopTrashAutoClean()
     }
+
+    // MARK: 应改 3 —— 排重建任务失败时必须有提示、可重试
+
+    /// 触发器让 jobs 插入失败 → applySettings 里的 enqueueReembedJobs 抛错：
+    /// - AppServices.reembedNotice 留下用户可见的原因，onReembedNotice 被调；
+    /// - 知识库窗口（wireIndexingToKB 之后）model.reembedNotice 收到同一原因；
+    /// - 设置页打开（refreshFromDisk）时 testLabel 显示该原因；
+    /// - 去掉触发器后再次 applySettings（再次保存）→ 任务排出、提示清除。
+    /// 旧写法：失败只有 debugLog——矩阵已按新模型清空，文档从向量检索
+    /// 里消失而无从得知原因，也没有重试入口。
+    func testReembedEnqueueFailureIsSurfacedAndRetryable() throws {
+        let services = try makeServices(model: "m1")
+        AppServices.shared = services
+        let body = Data("正文".utf8)
+        try services.lib.writeNew(id: "d1", title: "苹果", sourceType: "file",
+                                  source: "/src/d1", body: body)
+        _ = try services.indexer!.sweepInbox()
+        XCTAssertEqual(try services.indexer!.run().processed, 1)
+
+        // 知识库窗口先接好线（生产接线），dispatchMain 同步化便于断言。
+        let model = makeKnowledgeBaseModel(services: services)
+        model.dispatchMain = { $0() }
+        wireIndexingToKB(services: services, model: model)
+
+        var notices: [String?] = []
+        let previousNotice = services.onReembedNotice
+        services.onReembedNotice = { msg in
+            previousNotice?(msg)   // 保留 wireIndexingToKB 的接线
+            notices.append(msg)
+        }
+
+        // 触发器：jobs 一插入就报错。
+        try services.index.db.stmt("""
+            CREATE TRIGGER r2_fail_jobs BEFORE INSERT ON jobs
+            BEGIN SELECT RAISE(ABORT, 'r2-enqueue-fail'); END
+            """).run()
+
+        var s2 = services.settings
+        s2.embedding.model = "m2"
+        try SettingsStore.save(s2)
+        services.applySettings(s2)   // enqueueReembedJobs 在这里抛错
+
+        XCTAssertNotNil(services.reembedNotice, "排任务失败必须留下用户可见的原因")
+        XCTAssertTrue(services.reembedNotice?.contains("r2-enqueue-fail") == true,
+                      "原因必须含底层错误：\(services.reembedNotice ?? "")")
+        XCTAssertEqual(notices.count, 1, "onReembedNotice 必须被调用")
+        XCTAssertNotNil(model.reembedNotice, "知识库窗口必须显示同一原因")
+        XCTAssertEqual(model.reembedNotice, services.reembedNotice)
+
+        // 设置页：打开时（refreshFromDisk）显示失败原因。
+        let c = SettingsWindowController()
+        c.refreshFromDisk()
+        XCTAssertTrue(c.testResultLabel().contains("r2-enqueue-fail"),
+                      "设置页必须显示失败原因：\(c.testResultLabel())")
+
+        // 重试：去掉触发器，再次保存（同一模型 + 有未清除的提示 → 重排）。
+        try services.index.db.stmt("DROP TRIGGER r2_fail_jobs").run()
+        services.applySettings(s2)
+        XCTAssertNil(services.reembedNotice, "重排成功后提示必须清除")
+        XCTAssertNil(model.reembedNotice, "知识库窗口的提示随之清除")
+        // 重排的任务由 applySettings 末尾的 trigger 立刻开跑——等到 d1
+        // 真的拿到新模型向量（jobs 表里还有首次索引的已完成任务，只数
+        // 行数分不清，等终态才确定）。
+        var m2 = 0
+        let deadline = Date().addingTimeInterval(15)
+        while Date() < deadline {
+            m2 = count(services.index.db, "SELECT COUNT(*) FROM vectors WHERE model='m2'")
+            if m2 > 0 { break }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        XCTAssertGreaterThan(m2, 0, "重试必须真的排出重建任务并跑完")
+        services.stopTrashAutoClean()
+    }
 }

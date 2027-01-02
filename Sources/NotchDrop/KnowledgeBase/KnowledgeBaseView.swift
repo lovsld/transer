@@ -91,6 +91,17 @@ struct KnowledgeBaseView: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 4)
                     }
+                    if let notice = model.reembedNotice {
+                        // S4 review 第 2 轮 应改 3: the rebuild enqueue after
+                        // a model switch failed — stays until a save re-queues
+                        // it successfully.
+                        Text(notice)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.orange)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4)
+                    }
                     if let err = model.indexerError {
                         // Review #3: the indexer stopped on a write failure —
                         // the reason stays visible until the next good pass.

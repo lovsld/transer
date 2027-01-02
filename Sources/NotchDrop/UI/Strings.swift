@@ -144,6 +144,13 @@ enum Strings {
     static var newLibrary: String {
         pick("新建知识库…", "New library…")
     }
+    /// S4 review 第 2 轮 应改 3：确认换模型后排重建任务失败的用户可见
+    /// 原因（知识库窗口横幅 + 设置页），并告诉用户重试方式。
+    static func reembedEnqueueFailed(_ reason: String) -> String {
+        lang == .en
+            ? "Rebuild could not be queued: \(reason). The old model's vectors are still in the database — save again to retry."
+            : "重建任务排队失败:\(reason)。旧模型的向量仍在数据库里——再次保存可重试。"
+    }
     /// S4 review 第 2 轮 必改 1：「新建知识库」只接受空目录或不存在的
     /// 目录——非空目录里的东西会被建成库的子目录结构包围，用户会以为
     /// 那就是库，自动清理随后可能永久删除其中的文件。
