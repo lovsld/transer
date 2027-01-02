@@ -285,6 +285,10 @@ final class SettingsWindowController {
         // in — the confirmation gate below compares the new value against it.
         let oldEmbModel = s.embedding.model
         var keychainFailed = false
+        /// S4 review 第 1 轮 应改 5：钥匙串写入不在这个循环里——旧接线在
+        /// 确认框之前就写了钥匙串，用户点「取消」时新密钥已经进了钥匙串。
+        /// 现在只收集，确认且设置保存成功后才写（见下方 pendingKeys 的落点）。
+        var pendingKeys: [(account: String, value: String)] = []
         for row in rows {
             var cfg: CapabilitySettings
             switch row.account {
@@ -299,11 +303,7 @@ final class SettingsWindowController {
             if row.account == "transcribe" {
                 cfg.mode = transcribeMode?.titleOfSelectedItem ?? cfg.mode
             }
-            // S4 A3: an empty field clears the stored key (the old wiring kept
-            // the old key silently); failures are reported in the feedback.
-            if !Keychain.setOrClear(row.key.stringValue, account: "\(row.account)-key") {
-                keychainFailed = true
-            }
+            pendingKeys.append((row.account, row.key.stringValue))
             switch row.account {
             case "vision": s.vision = cfg
             case "transcribe": s.transcribe = cfg
@@ -359,7 +359,16 @@ final class SettingsWindowController {
         // db.critical. Hop to the serial background queue; consecutive saves
         // apply in order and the last one wins.
         var feedback = SettingsSave.attempt(s) { AppServices.shared?.applySettingsOnBackground($0) }
-        if keychainFailed { feedback += "；密钥写入失败" }
+        // S4 review 第 1 轮 应改 5：钥匙串在确认（上面已 return）并且设置
+        // 保存成功之后才写。S4 A3：空值清除、失败并入按钮反馈。
+        if !feedback.hasPrefix("保存失败") {
+            for k in pendingKeys {
+                if !Keychain.setOrClear(k.value, account: "\(k.account)-key") {
+                    keychainFailed = true
+                }
+            }
+            if keychainFailed { feedback += "；密钥写入失败" }
+        }
         testLabel.stringValue = feedback
     }
 

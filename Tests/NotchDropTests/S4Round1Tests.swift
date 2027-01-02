@@ -312,4 +312,44 @@ final class S4Round1Tests: XCTestCase {
         XCTAssertEqual(after.trash_retention_days, 30)
         XCTAssertEqual(after.daily_call_limit, 7, "未动的字段保持外部值")
     }
+
+    // MARK: 应改 5 —— 取消重建时密钥不得已经改了
+
+    /// 旧写法：钥匙串写入发生在确认框之前——用户点了「取消」，密钥字段里
+    /// 的新值已经写进钥匙串。现在：确认并且设置保存成功后才写钥匙串。
+    func testCancelledSaveDoesNotTouchKeychain() throws {
+        try Keychain.set("old-key", account: "chat-key")
+        var s = AppSettings()
+        s.embedding.model = "m1"
+        s.embedding.base_url = "http://a.test/v1"
+        try SettingsStore.save(s)
+        let c = SettingsWindowController()
+        XCTAssertEqual(c.field(named: "chat-key")?.stringValue, "old-key")
+        c.field(named: "chat-key")?.stringValue = "new-key"
+        c.field(named: "embedding-model")?.stringValue = "m2"
+        c.reembedGate = { _ in false }   // 取消
+        c.reembedEstimate = { _ in (chunks: 0, calls: 0) }
+        c.saveAll()
+        XCTAssertEqual(c.testResultLabel(), "已取消：嵌入模型未更换")
+        XCTAssertEqual(Keychain.get("chat-key"), "old-key",
+                       "取消时钥匙串不得被碰——写入发生在确认且保存成功之后")
+        XCTAssertEqual(SettingsStore.load().embedding.model, "m1", "取消也不写盘")
+    }
+
+    /// 设置保存失败 → 密钥同样不写（要求：确认并且保存成功后才写）。
+    func testFailedSaveDoesNotWriteKeys() throws {
+        try Keychain.set("old-key", account: "chat-key")
+        // 设置文件路径指到目录 → 保存必失败。
+        let dirPath = dir.appendingPathComponent("settings-as-dir")
+        try FileManager.default.createDirectory(at: dirPath, withIntermediateDirectories: true)
+        SettingsStore.injectedURL = dirPath
+        let c = SettingsWindowController()
+        XCTAssertEqual(c.field(named: "chat-key")?.stringValue, "old-key")
+        c.field(named: "chat-key")?.stringValue = "new-key"
+        c.saveAll()
+        XCTAssertTrue(c.testResultLabel().contains("保存失败"),
+                      "保存失败必须显示：\(c.testResultLabel())")
+        XCTAssertEqual(Keychain.get("chat-key"), "old-key",
+                       "设置保存失败时密钥不得写进钥匙串")
+    }
 }
