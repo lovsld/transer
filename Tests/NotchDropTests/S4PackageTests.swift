@@ -56,10 +56,96 @@ final class S4PackageTests: XCTestCase {
 
     // MARK: S4 B6 — 密钥经 stdin 交给引擎
 
-    /// 应用从自己的钥匙串读出密钥（测试服务名，不碰 io.lovsld.notchdrop），
-    /// 组成发给引擎的 keys 表：非空的账户才进表；一个都没有 → nil
-    /// （不发空消息）。引擎侧先查这份表、查不到才回落 security CLI
-    /// ——临时签名每次构建都变，security 子进程可能弹授权框或超时。
+    /// S4 B6 回归：密钥只在引擎启动时发一次——设置页保存新密钥或清除
+    /// 密钥后，运行中的引擎继续用旧值，要重启应用才生效（S4 要求保存
+    /// 立即生效）。现在：保存成功且密钥写入后，把当前完整的密钥集合
+    /// 重新发给引擎（清空也要发——引擎整表替换，空表让旧值失效）；
+    /// 引擎重启后照常发。本测试走生产接线：
+    /// saveAll → onKeysSaved → Queue.refreshEngineKeys → 引擎 stdin，
+    /// 假引擎把收到的每一行记进文件。
+    func testSaveAllResendsKeysToRunningEngine() throws {
+        let root = URL(fileURLWithPath: "/tmp/notchdrop-s4b6r-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("notch_engine"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent(".venv/bin"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent(".venv/bin/python"),
+            withDestinationURL: URL(fileURLWithPath: "/opt/homebrew/bin/python3"))
+        try """
+        import json, os, sys
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        log = open(os.path.join(root, "received"), "a")
+        while True:
+            line = sys.stdin.readline()
+            if not line:
+                break
+            log.write(line)
+            log.flush()
+            try:
+                m = json.loads(line)
+            except Exception:
+                continue
+            if m.get("kind") == "ping":
+                sys.stdout.write(json.dumps({"kind": "pong", "id": m.get("id")}) + "\\n")
+                sys.stdout.flush()
+        """.write(to: root.appendingPathComponent("notch_engine/server.py"),
+                  atomically: true, encoding: .utf8)
+        let savedEngineDir = ProcessInfo.processInfo.environment["NOTCH_ENGINE_DIR"]
+        setenv("NOTCH_ENGINE_DIR", root.path, 1)
+        let service = "io.lovsld.notchdrop.s4b6r-\(UUID().uuidString)"
+        Keychain.injectedService = service
+        SettingsStore.injectedURL = root.appendingPathComponent("settings.json")
+        let receivedURL = root.appendingPathComponent("received")
+
+        func receivedText() -> String {
+            (try? String(contentsOf: receivedURL, encoding: .utf8)) ?? ""
+        }
+        func waitFor(_ cond: @escaping () -> Bool, _ timeout: TimeInterval = 10) -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !cond(), Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+            return cond()
+        }
+
+        defer {
+            for account in ["vision-key", "transcribe-key", "summary-key",
+                            "chat-key", "embedding-key"] {
+                Keychain.delete(account)
+            }
+            Keychain.injectedService = nil
+            SettingsStore.injectedURL = nil
+            if let savedEngineDir { setenv("NOTCH_ENGINE_DIR", savedEngineDir, 1) }
+            else { unsetenv("NOTCH_ENGINE_DIR") }
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        // 启动前已有密钥 → 引擎启动时发出（既有行为，回归保护）。
+        XCTAssertTrue(Keychain.set("sk-boot", account: "chat-key"))
+        let q = Queue(engineLogURL: root.appendingPathComponent("engine.log"))
+        try q.start()
+        XCTAssertTrue(waitFor { receivedText().contains("sk-boot") },
+                      "引擎启动时必须收到当前密钥集合")
+
+        // 生产接线（main.swift 同款）：saveAll → onKeysSaved → 重发。
+        let c = SettingsWindowController()
+        c.onKeysSaved = { q.refreshEngineKeys() }
+        c.field(named: "chat-key")?.stringValue = "sk-new"
+        c.saveAll()
+        XCTAssertTrue(waitFor { receivedText().contains("sk-new") },
+                      "保存新密钥后，运行中的引擎必须收到新密钥集合（旧写法要重启才生效）")
+
+        // 清除密钥 → 引擎必须收到空集合：整表替换让旧值失效，
+        // 之后不得再用 sk-new。
+        c.field(named: "chat-key")?.stringValue = ""
+        c.saveAll()
+        XCTAssertTrue(waitFor { receivedText().contains("\"keys\":{}") },
+                      "清除密钥后必须发出空集合，旧值失效")
+        q.shutdown()
+    }
+
+    /// 应用从自己的钥匙串读出密钥（测试服务名，不碰 io.lovsld.notchdrop）：
+    /// engineKeys() 只收非空账户，一个都没有 → nil；发送处（sendKeysMessage）
+    /// 把 nil 换成空集合发出——引擎整表替换，空集合让旧值失效。
     func testEngineKeysFromKeychain() throws {
         let service = "io.lovsld.notchdrop.s4b6-\(UUID().uuidString)"
         Keychain.injectedService = service

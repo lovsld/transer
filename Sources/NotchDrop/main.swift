@@ -1889,6 +1889,10 @@ KnowledgeBaseWindowController.shared = kbWindow
 // env-var hook share ONE instance (the closures retain it), so repeated clicks
 // reuse the same window instead of stacking new ones.
 let settingsController = SettingsWindowController()
+// S4 B6 回归修复：设置页保存（写入/清除密钥）后把当前完整的密钥集合
+// 重发给运行中的引擎——旧行为只在引擎启动时发一次，保存新密钥或清除
+// 密钥要重启应用才生效；S4 要求保存立即生效。
+settingsController.onKeysSaved = { controller.refreshEngineKeys() }
 KnowledgeBaseMenu.installMainMenu()
 KnowledgeBaseMenu.install(openKB: { kbWindow.show() },
                           openSettings: { settingsController.show() })

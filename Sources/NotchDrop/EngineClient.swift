@@ -336,9 +336,18 @@ final class EngineClient {
         // falls back to the `security` CLI (dev path), at worst the old
         // behavior; the send itself uses the same pipe mechanism as every
         // request, so nothing lands in argv, env or logs.
-        if let keys = Self.engineKeys() {
-            try? send(["kind": "keys", "keys": keys])
-        }
+        sendKeysMessage()
+    }
+
+    /// S4 B6 回归修复：把当前完整的密钥集合发给引擎。启动时发一次，
+    /// 之后设置页每次成功保存（写入或清除密钥）再发一次——引擎对 keys
+    /// 消息整表替换，所以清除后的空集合也会让旧值失效，运行中的引擎
+    /// 不必等应用重启。一个密钥都没有时发空集合同样是有意的：旧写法
+    /// 发 nil（什么都不发），引擎会一直用着上一个会话的旧密钥。
+    /// 密钥仍只走 stdin：不进参数、不进环境、不进日志。
+    func sendKeysMessage() {
+        let keys = Self.engineKeys() ?? [:]
+        try? send(["kind": "keys", "keys": keys])
     }
 
     func send(_ msg: [String: Any]) throws {

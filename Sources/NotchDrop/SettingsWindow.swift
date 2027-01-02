@@ -34,6 +34,11 @@ final class SettingsWindowController {
     /// S4 A7: estimate source — injected in tests; production reads the
     /// live index and embedding cache through AppServices.
     var reembedEstimate: ((String) -> (chunks: Int, calls: Int))?
+    /// S4 B6 回归修复：一次成功保存把密钥写入（或清除）之后调用——
+    /// main.swift 接到「把当前完整密钥集合重发给运行中的引擎」。
+    /// 引擎只在启动时收一次密钥的旧行为下，保存新密钥或清除密钥要
+    /// 重启应用才生效；S4 要求保存立即生效。
+    var onKeysSaved: (() -> Void)?
 
     init() {
         window.title = "NotchDrop 设置"
@@ -416,6 +421,10 @@ final class SettingsWindowController {
                 }
             }
             if keychainFailed { feedback += "；密钥写入失败" }
+            // S4 B6 回归修复：运行中的引擎只从这里得知密钥变化——把当前
+            // 完整的密钥集合重发过去（清除后的空集合也发，让旧值失效），
+            // 保存/清除立即生效，不必重启应用。
+            onKeysSaved?()
         }
         testLabel.stringValue = feedback
     }

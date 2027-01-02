@@ -75,6 +75,12 @@ final class NotchController {
         queue.shutdown()
     }
 
+    /// S4 B6 回归修复：设置页保存密钥后由 main.swift 的 onKeysSaved 调到
+    /// 这里——把当前完整的密钥集合重发给运行中的引擎（见 Queue）。
+    func refreshEngineKeys() {
+        queue.refreshEngineKeys()
+    }
+
     func run() {
         panel.orderFront(nil)
         debugLog("panel frame after orderFront: \(panel.frame)")

@@ -80,6 +80,17 @@ class DeliveredKeysTests(unittest.TestCase):
         server._handle_keys({"kind": "keys"})
         self.assertIsNone(providers.keychain_get("transcribe-key"))
 
+    def test_explicit_empty_map_clears(self):
+        # S4 B6 回归修复：Swift 侧在一个密钥都没有时发 {"keys": {}}——
+        # 整表替换，旧值必须失效（清除密钥后引擎不得再用旧值）。
+        providers.set_delivered_keys({"chat-key": "stale"})
+        server._handle_keys({"kind": "keys", "keys": {}})
+        self.assertIsNone(providers.keychain_get("chat-key"),
+                          "清除后不得再返回旧值")
+        # 清除后回落 security CLI（spy 返回「查无此项」）——这是设计
+        # 行为：没有送达的密钥时查钥匙串，而不是继续用内存里的旧值。
+        self.assertEqual(len(self.spy.calls), 1)
+
 
 class CapKeyOrderTests(unittest.TestCase):
     """_cap 的密钥优先级：环境变量 > 送达的密钥 > security CLI。"""
