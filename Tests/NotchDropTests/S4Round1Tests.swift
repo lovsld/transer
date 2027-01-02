@@ -19,6 +19,12 @@ final class S4Round1Tests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        // 清掉本测试自建的钥匙串条目（应改 5/6 的测试会真的写入密钥）——
+        // CFFIXED_USER_HOME 隔离不了钥匙串，测试条目不能留给下一轮。
+        for account in ["vision-key", "transcribe-key", "summary-key",
+                        "chat-key", "embedding-key"] {
+            Keychain.delete(account)
+        }
         AppServices.shared = savedShared
         Keychain.injectedService = nil
         Keychain.injectedGetFailure = false
