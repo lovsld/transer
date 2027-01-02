@@ -155,6 +155,12 @@ final class SettingsWindowController {
     /// silently overwritten by the stale startup values on the next save:
     /// `library_dir` went back to the old path and the next launch failed
     /// again. init and show() both go through this one method.
+    /// S4 review 第 1 轮 应改 6：本窗口打开时钥匙串给出的值（nil → ""）。
+    /// saveAll 只在字段值与它不同时才写或删密钥——钥匙串读不出
+    /// （拒绝授权、上锁）时字段显示为空，一次无关的保存不得把这个
+    /// 「空」当成「清除」把存着的密钥删掉。
+    private var openedKeys: [String: String] = [:]
+
     func refreshFromDisk() {
         let s = SettingsStore.load()
         for row in rows {
@@ -164,7 +170,9 @@ final class SettingsWindowController {
             if row.account == "transcribe" {
                 transcribeMode?.selectItem(withTitle: cfg.mode)
             }
-            row.key.stringValue = Keychain.get("\(row.account)-key") ?? ""
+            let stored = Keychain.get("\(row.account)-key") ?? ""
+            openedKeys[row.account] = stored
+            row.key.stringValue = stored
         }
         dailyCallField.stringValue = s.daily_call_limit > 0 ? String(s.daily_call_limit) : ""
         dailyTokenField.stringValue = s.daily_token_limit > 0 ? String(s.daily_token_limit) : ""
@@ -303,7 +311,11 @@ final class SettingsWindowController {
             if row.account == "transcribe" {
                 cfg.mode = transcribeMode?.titleOfSelectedItem ?? cfg.mode
             }
-            pendingKeys.append((row.account, row.key.stringValue))
+            // S4 review 第 1 轮 应改 6：只有字段值与打开时读到的不同才排队
+            // 写或删（A3 的空值清除、失败并入反馈的行为不变）。
+            if row.key.stringValue != (openedKeys[row.account] ?? "") {
+                pendingKeys.append((row.account, row.key.stringValue))
+            }
             switch row.account {
             case "vision": s.vision = cfg
             case "transcribe": s.transcribe = cfg

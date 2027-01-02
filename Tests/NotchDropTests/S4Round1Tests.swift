@@ -21,6 +21,7 @@ final class S4Round1Tests: XCTestCase {
     override func tearDownWithError() throws {
         AppServices.shared = savedShared
         Keychain.injectedService = nil
+        Keychain.injectedGetFailure = false
         SettingsStore.injectedURL = nil
         try? FileManager.default.removeItem(at: dir)
     }
@@ -351,5 +352,37 @@ final class S4Round1Tests: XCTestCase {
                       "保存失败必须显示：\(c.testResultLabel())")
         XCTAssertEqual(Keychain.get("chat-key"), "old-key",
                        "设置保存失败时密钥不得写进钥匙串")
+    }
+
+    // MARK: 应改 6 —— 读不出密钥时，保存不得把它删掉
+
+    /// Keychain.get 返回 nil（拒绝授权、钥匙串锁定）时字段为空；旧接线把
+    /// 空字段按「清除」处理，一次无关的保存就删掉了存着的密钥。现在：
+    /// 只有字段值与打开时读到的不同才写或删。
+    func testUnreadableKeychainDoesNotClearOnSave() throws {
+        try Keychain.set("secret", account: "chat-key")
+        try SettingsStore.save(AppSettings())
+        Keychain.injectedGetFailure = true   // 模拟拒绝授权 / 钥匙串上锁
+        let c = SettingsWindowController()
+        XCTAssertEqual(c.field(named: "chat-key")?.stringValue, "",
+                       "读不出时字段为空——这正是缺陷的入口")
+        c.saveAll()                          // 用户没碰密钥字段
+        Keychain.injectedGetFailure = false
+        XCTAssertEqual(Keychain.get("chat-key"), "secret",
+                       "读不出的密钥不得因为字段为空而被清除")
+    }
+
+    /// 对照：字段值与打开时读到的不同（用户真的改了/清了）→ 照常写或删。
+    func testChangedKeyFieldIsStillWrittenAndCleared() throws {
+        try Keychain.set("old-key", account: "chat-key")
+        try SettingsStore.save(AppSettings())
+        let c = SettingsWindowController()
+        XCTAssertEqual(c.field(named: "chat-key")?.stringValue, "old-key")
+        c.field(named: "chat-key")?.stringValue = "new-key"
+        c.saveAll()
+        XCTAssertEqual(Keychain.get("chat-key"), "new-key", "改动必须写入")
+        c.field(named: "chat-key")?.stringValue = ""
+        c.saveAll()
+        XCTAssertNil(Keychain.get("chat-key"), "清空必须删除")
     }
 }

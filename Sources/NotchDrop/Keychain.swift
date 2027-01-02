@@ -10,6 +10,10 @@ enum Keychain {
     static var injectedService: String?
     static var serviceName: String { injectedService ?? service }
 
+    /// S4 review 第 1 轮 应改 6 / 测试安全：置 true 时 get() 一律报「读不出」
+    /// （nil），模拟拒绝授权、钥匙串上锁——不用真锁钥匙串。
+    static var injectedGetFailure: Bool = false
+
     /// S4 A3：先更新、不存在才新增，不再先删后加——更新或新增失败时
     /// 旧值原样保留，不会把用户的密钥删丢。返回钥匙串是否报告成功。
     @discardableResult
@@ -49,6 +53,7 @@ enum Keychain {
     }
 
     static func get(_ account: String) -> String? {
+        if injectedGetFailure { return nil }
         let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
