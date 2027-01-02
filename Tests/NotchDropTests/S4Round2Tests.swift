@@ -61,6 +61,66 @@ final class S4Round2Tests: XCTestCase {
         return services
     }
 
+    /// 确定性假嵌入（与 S4Round1Tests 同款）：文本哈希 → 固定 8 维向量。
+    private final class FakeEmbed: ModelProvider {
+        let capability = "embedding"
+        var baseURL = "stub"
+        var model = "m1"
+        var isConfigured = true
+        func chat(messages: [[String: Any]], maxTokens: Int,
+                  completion: @escaping (Result<ChatReply, Error>) -> Void) {
+            completion(.failure(GatewayError.notConfigured("chat")))
+        }
+        func embed(texts: [String], completion: @escaping (Result<[[Float]], Error>) -> Void) {
+            completion(.success(texts.map { t in
+                var h: UInt64 = 1469598103934665603
+                for b in t.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }
+                var v = [Float](repeating: 0, count: 8)
+                for d in 0..<8 {
+                    h = h &* 6364136223846793005 &+ 1442695040888963407
+                    v[d] = 1.0 + Float(h & 7) * 0.001
+                }
+                return v
+            }))
+        }
+        func testConnection(completion: @escaping (Result<String, Error>) -> Void) {
+            completion(.success("stub"))
+        }
+    }
+
+    private func makeServices(model: String) throws -> AppServices {
+        var s = AppSettings()
+        s.library_dir = dir.appendingPathComponent("lib").path
+        s.embedding.model = model
+        s.embedding.base_url = "http://stub/v1"
+        try SettingsStore.save(s)
+        let services = try AppServices(settings: s)
+        services.stopTrashAutoClean()
+        services.gateway.providerFactory = { cap, st in
+            if cap == "embedding" { let p = FakeEmbed(); p.model = st.model; return p }
+            return OpenAICompatibleProvider(capability: cap, settings: st)
+        }
+        services.gateway.updateSettings(s)
+        return services
+    }
+
+    /// 等某个文档的 process 任务不再是 pending/running（没有任务也算 settled）。
+    private func settle(_ services: AppServices, _ ids: [String]) {
+        let deadline = Date().addingTimeInterval(20)
+        var waiting = Set(ids)
+        while !waiting.isEmpty && Date() < deadline {
+            for id in waiting {
+                if let st = services.index.jobState(docId: id, stage: "process"),
+                   st != "running" && st != "pending" {
+                    waiting.remove(id)
+                } else if services.index.jobState(docId: id, stage: "process") == nil {
+                    waiting.remove(id)
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+    }
+
     // MARK: 必改 1 —— 用户自己的文件不得被永久删除
 
     /// 「选择」只接受空目录或确实是知识库的目录：含用户自己文件的普通
@@ -195,5 +255,90 @@ final class S4Round2Tests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: userStamped.path),
                       "没有 id、带着 trashed_at 的文件也不得被永久删除")
         svc.stopTrashAutoClean()
+    }
+
+    // MARK: 必改 2 —— 重建嵌入不得移动用户文档
+
+    /// 两篇正文完全相同、都已入库、没记 dismissed 的文档，确认换模型
+    /// 重建后：两篇都留在库里、都有新模型向量。旧写法：重建排的 process
+    /// 任务带入库判重——后处理的一篇发现同 hash 的另一篇，把自己的文件
+    /// 移进回收站（评审实测：一篇被删）。
+    func testRebuildDoesNotDeduplicateIndexedDocuments() throws {
+        let services = try makeServices(model: "m1")
+        AppServices.shared = services
+        let body = Data("完全相同的正文内容".utf8)
+
+        // 第一篇走完整管道入库。
+        try services.lib.writeNew(id: "d1", title: "苹果", sourceType: "file",
+                                  source: "/src/d1", body: body)
+        _ = try services.indexer!.sweepInbox()
+        XCTAssertEqual(try services.indexer!.run().processed, 1)
+
+        // 第二篇：正文完全相同，直接写库登记（绕过入库判重）——两篇都已入库。
+        let d2URL = try services.lib.writeNew(id: "d2", title: "苹果 副本", sourceType: "file",
+                                              source: "/src/d2", body: body)
+        try services.index.upsertDocument(
+            .init(id: "d2", path: d2URL.path, title: "苹果 副本", sourceType: "file",
+                  contentHash: LibraryStore.contentHash(body), status: "indexed"),
+            category: nil, tags: [], language: nil, generated: false, kind: "original")
+        try services.index.setChunks(docId: "d2", texts: ["完全相同的正文内容"])
+        XCTAssertEqual(count(services.index.db, "SELECT COUNT(*) FROM documents"), 2,
+                       "前置：两篇都已入库")
+        XCTAssertTrue(services.index.dismissedSet().isEmpty, "前置：没有 dismissed")
+
+        // 换嵌入模型并确认重建（生产路径：applySettings 排任务 → 调度跑完）。
+        var s2 = services.settings
+        s2.embedding.model = "m2"
+        try SettingsStore.save(s2)
+        services.applySettings(s2)
+        services.scheduler?.trigger()
+        settle(services, ["d1", "d2"])
+
+        XCTAssertEqual(count(services.index.db, "SELECT COUNT(*) FROM documents"), 2,
+                       "重建判重不得把已入库的文档移走")
+        XCTAssertEqual(files(in: services.lib.trash).count, 0,
+                       "重建期间不得有任何文件进回收站：\(files(in: services.lib.trash).map { $0.lastPathComponent })")
+        let chunks = count(services.index.db, "SELECT COUNT(*) FROM chunks")
+        var m2 = 0
+        _ = try? services.index.db.stmt("SELECT COUNT(*) FROM vectors WHERE model='m2'")
+            .each { m2 = $0.int(0) }
+        XCTAssertEqual(m2, chunks, "两篇都必须拿到新模型向量")
+        for id in ["d1", "d2"] {
+            var path: String?
+            _ = try? services.index.db.stmt("SELECT path FROM documents WHERE id=?")
+                .bind(1, id).each { path = $0.string(0) }
+            XCTAssertTrue(path?.hasPrefix(services.lib.library.path) == true,
+                          "文档 \(id) 必须仍在 library/ 下：\(path ?? "?")")
+        }
+        services.stopTrashAutoClean()
+    }
+
+    /// 新拖入的重复文件照旧判重进回收站——必改 2 只豁免「已入库文档的
+    /// 重新处理」，不动拖入路径。
+    func testFreshDropStillDeduplicates() throws {
+        let services = try makeServices(model: "m1")
+        AppServices.shared = services
+        let body = Data("完全相同的正文内容".utf8)
+        try services.lib.writeNew(id: "d1", title: "苹果", sourceType: "file",
+                                  source: "/src/d1", body: body)
+        _ = try services.indexer!.sweepInbox()
+        XCTAssertEqual(try services.indexer!.run().processed, 1)
+
+        // 同内容再拖入一次：新 id、没有索引行——照旧判重。
+        try services.lib.writeNew(id: "d3", title: "苹果 副本", sourceType: "file",
+                                  source: "/src/d3", body: body)
+        _ = try services.indexer!.sweepInbox()
+        _ = services.indexer!.run()
+        settle(services, ["d3"])
+
+        XCTAssertEqual(count(services.index.db, "SELECT COUNT(*) FROM documents"), 1,
+                       "新拖入的重复文档不得入库")
+        let trash = files(in: services.lib.trash)
+        XCTAssertEqual(trash.count, 1, "重复文件必须进回收站")
+        if let f = trash.first {
+            let text = (try? String(contentsOf: f, encoding: .utf8)) ?? ""
+            XCTAssertTrue(text.contains("trashed_at:"), "进回收站必须带 trashed_at")
+        }
+        services.stopTrashAutoClean()
     }
 }

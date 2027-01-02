@@ -207,7 +207,12 @@ final class IndexerService {
         // new file indexes normally. .inaccessible — the file exists but
         // cannot be read: neither judged nor cleared (the S3 item 3 rule —
         // never act on a file we cannot see); the job requeues.
-        if let existingId = existingDuplicate(hash: hash, exceptId: docId),
+        // S4 review 第 2 轮 必改 2：已入库文档的重新处理（换模型重建、
+        // 重试、恢复）不做入库判重——两篇同正文、都已入库的文档应都
+        // 留在库里，而不是被重建把一篇移进回收站。判重只属于首次处理
+        // （新拖入/扫描：还没有索引行）；重新处理的文档已有索引行。
+        let isReprocess = documentPath(docId) != nil
+        if !isReprocess, let existingId = existingDuplicate(hash: hash, exceptId: docId),
            !dismissed(a: docId, b: existingId) {
             switch lookupDocument(existingId) {
             case .found:
