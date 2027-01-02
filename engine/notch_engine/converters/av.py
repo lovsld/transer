@@ -118,6 +118,61 @@ def video(target: str, options: dict, progress) -> str:
 
 _VTT_TIME = re.compile(r"^\d{2}:")
 
+# S5 item 7: subtitle priority — the video's OWN language first, then
+# Chinese, Japanese, English (the only languages requested below). The old
+# sorted(vtts)[0] picked English whenever English subs existed (en sorts
+# before ja and zh), so a Chinese video with English auto-subs came out
+# in English.
+_SUB_LANG_PRIORITY = ("zh", "ja", "en")
+
+
+def _vtt_language(path: str) -> str:
+    """The Language header of a yt-dlp .vtt file, lowercased; "" absent.
+    The header is the lines before the first cue timestamp — "WEBVTT" and
+    blank lines do NOT end it (a first cut broke on the first non-empty
+    line and never saw Language: at all)."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                stripped = line.strip()
+                low = stripped.lower()
+                if low.startswith("language:"):
+                    return low[len("language:"):].strip()
+                if "-->" in stripped:
+                    break   # cue section — the header is over
+    except OSError:
+        pass
+    return ""
+
+
+def _video_language(stdout) -> str:
+    """yt-dlp's `--print "%(language)s"` output — the last non-empty line
+    that looks like a language tag; "" when unavailable (older yt-dlp, or
+    the field is missing/"NA" — "NA" simply matches no priority)."""
+    if not stdout:
+        return ""
+    for line in reversed(stdout.strip().splitlines()):
+        cand = line.strip().lower()
+        if cand and len(cand) <= 16 and all(c.isalnum() or c in "-_" for c in cand):
+            return cand
+    return ""
+
+
+def _pick_subtitle(tmpd: str, vtts, ytdlp_stdout) -> str:
+    """Choose one .vtt: video language → zh → ja → en. Files whose Language
+    header cannot be parsed match nothing; if NO file has a usable header
+    the old alphabetical pick is the fallback (better than nothing)."""
+    langs = {v: _vtt_language(os.path.join(tmpd, v)) for v in vtts}
+    video = _video_language(ytdlp_stdout)
+    priorities = ([video] if video else []) + list(_SUB_LANG_PRIORITY)
+    for want in priorities:
+        key = want.split("-")[0]
+        for v in sorted(vtts):
+            lang = langs[v]
+            if lang and lang.split("-")[0] == key:
+                return v
+    return sorted(vtts)[0]
+
 
 @register("online")
 def online(target: str, options: dict, progress) -> str:
@@ -134,12 +189,16 @@ def online(target: str, options: dict, progress) -> str:
     try:
         r = proc.run([ytdlp, "--skip-download", "--write-subs", "--write-auto-subs",
                       "--sub-langs", "zh.* ,ja.*,en.*", "--sub-format", "vtt",
+                      # S5 item 7: the video's own language, from the SAME
+                      # call — no extra network round trip.
+                      "--print", "%(language)s",
                       "-o", os.path.join(tmpd, "sub"), target],
                      cancel=cancel, timeout=600)
         vtts = [f for f in os.listdir(tmpd) if f.endswith(".vtt")]
         if vtts:
             lines, seen = [], set()
-            with open(os.path.join(tmpd, sorted(vtts)[0]), encoding="utf-8") as f:
+            chosen = _pick_subtitle(tmpd, vtts, r.stdout)
+            with open(os.path.join(tmpd, chosen), encoding="utf-8") as f:
                 for line in f:
                     line = line.strip()
                     if not line or _VTT_TIME.match(line) or line in ("WEBVTT",) or line.startswith(("Kind:", "Language:")):
