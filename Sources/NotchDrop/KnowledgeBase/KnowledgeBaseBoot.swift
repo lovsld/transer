@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 
 /// S1: assembles the KnowledgeBaseModel from the ONE AppServices assembly
 /// (shared DB connection, matrix, gateway, services — all carrying the
@@ -40,6 +41,33 @@ func makeIndexFailureModel(_ reason: String) -> KnowledgeBaseModel {
                                    gateway: gw)
     model.indexError = Strings.indexOpenFailed(reason)
     return model
+}
+
+/// S4 A9: the failure page's way out. Both buttons open a directory picker;
+/// the "new library" variant lets the user create a folder inside the panel.
+/// Once a directory is chosen, `LibraryRecovery.pointLibrary` persists the
+/// choice and retries the assembly in place — on success the window swaps in
+/// a healthy model (replaceModel) instead of staying on the dead screen.
+func presentLibraryPanel(model: KnowledgeBaseModel, allowCreate: Bool) {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = false
+    panel.allowsMultipleSelection = false
+    panel.canCreateDirectories = allowCreate
+    panel.prompt = allowCreate ? "新建" : "选择"
+    panel.begin { resp in
+        guard resp == .OK, let url = panel.url else { return }
+        let outcome = LibraryRecovery.pointLibrary(to: url)
+        if let services = outcome.services {
+            let newModel = makeKnowledgeBaseModel(services: services)
+            wireIndexingToKB(services: services, model: newModel)
+            // The failed start never got here — start the retention pass now.
+            services.startTrashAutoClean()
+            KnowledgeBaseWindowController.shared?.replaceModel(with: newModel)
+        } else {
+            model.recoveryError = outcome.error
+        }
+    }
 }
 
 /// S1 review#6: the indexing↔KB wiring in one testable place — onPass

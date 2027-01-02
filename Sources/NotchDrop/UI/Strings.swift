@@ -133,6 +133,23 @@ enum Strings {
             : "索引文件打不开:\(reason)。文档仍在库目录里,没有被删除。"
     }
 
+    // MARK: library failure-page escape hatches (S4 A9)
+
+    static var openSettings: String {
+        pick("打开设置…", "Open Settings…")
+    }
+    static var chooseLibraryLocation: String {
+        pick("选择知识库位置…", "Choose library location…")
+    }
+    static var newLibrary: String {
+        pick("新建知识库…", "New library…")
+    }
+    /// The settings-page hint for the library-location field (S4 A9).
+    static var libraryDirHint: String {
+        pick("留空 = 默认 ~/NotchDropLibrary;修改后重启生效,库被移走时可在失败页直接改",
+             "Empty = default ~/NotchDropLibrary. Takes effect on restart; if the library was moved, use the failure page to change it directly.")
+    }
+
     // MARK: corrupt settings (S3 review 第 1 轮 必改 1)
 
     /// Shown when settings.json exists but cannot be decoded: the app is

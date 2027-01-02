@@ -21,6 +21,8 @@ final class SettingsWindowController {
     private var dailyCallField: NSTextField!
     private var dailyTokenField: NSTextField!
     private var trashDaysField: NSTextField!
+    /// S4 A9: knowledge-base location (empty = default ~/NotchDropLibrary).
+    private var libraryDirField: NSTextField!
     private var summarizeCheck: NSButton!
     private var testLabel: NSTextField!
     /// Step 2f: calibration entry — "未标定" hint + "立即标定" (cost estimate
@@ -96,6 +98,26 @@ final class SettingsWindowController {
         trashRow.addArrangedSubview(trashTitle)
         trashRow.addArrangedSubview(trashDaysField)
         stack.addArrangedSubview(trashRow)
+
+        // S4 A9: 知识库位置 — 留空 = 默认 ~/NotchDropLibrary。改路径在运行中的
+        // 应用里不立即换根（重启生效）；库被移走时的原地出路在失败页。
+        let libRow = NSStackView()
+        libRow.orientation = .horizontal
+        libRow.spacing = 6
+        let libTitle = NSTextField(labelWithString: "知识库位置")
+        libTitle.font = .boldSystemFont(ofSize: 12)
+        libraryDirField = NSTextField(string: s.library_dir)
+        libraryDirField.placeholderString = "~/NotchDropLibrary(留空=默认)"
+        let libPick = NSButton(title: "选择…", target: self, action: #selector(pickLibraryDir))
+        libRow.addArrangedSubview(libTitle)
+        libRow.addArrangedSubview(libraryDirField)
+        libRow.addArrangedSubview(libPick)
+        stack.addArrangedSubview(libRow)
+        let libHint = NSTextField(labelWithString: Strings.libraryDirHint)
+        libHint.font = .systemFont(ofSize: 10)
+        libHint.textColor = .secondaryLabelColor
+        libHint.maximumNumberOfLines = 2
+        stack.addArrangedSubview(libHint)
 
         summarizeCheck = NSButton(checkboxWithTitle: "输出追加总结", target: nil, action: nil)
         summarizeCheck.state = s.summarize ? .on : .off
@@ -199,6 +221,7 @@ final class SettingsWindowController {
         case "daily-call-limit": return dailyCallField
         case "daily-token-limit": return dailyTokenField
         case "trash-days": return trashDaysField
+        case "library-dir": return libraryDirField
         default: break
         }
         for row in rows {
@@ -211,6 +234,20 @@ final class SettingsWindowController {
 
     /// S4 A5: the transcribe local/cloud selector.
     func modePopup() -> NSPopUpButton? { transcribeMode }
+
+    /// S4 A9: 「选择…」— pick the library directory. UI-only (NSOpenPanel);
+    /// the persisted value goes through saveAll like any field.
+    @objc func pickLibraryDir() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "选择"
+        panel.begin { [weak self] resp in
+            guard resp == .OK, let url = panel.url else { return }
+            self?.libraryDirField?.stringValue = url.path
+        }
+    }
 
     @objc func saveAll() {
         var s = SettingsStore.load()
@@ -250,6 +287,9 @@ final class SettingsWindowController {
         if let v = Int(dailyCallField.stringValue) { s.daily_call_limit = max(0, v) }
         if let v = Int(dailyTokenField.stringValue) { s.daily_token_limit = max(0, v) }
         if let v = Int(trashDaysField.stringValue) { s.trash_retention_days = max(0, v) }
+        // S4 A9: 知识库位置——去空白后落盘；空串 = 默认 ~/NotchDropLibrary。
+        s.library_dir = libraryDirField?.stringValue
+            .trimmingCharacters(in: .whitespaces) ?? s.library_dir
         s.summarize = summarizeCheck.state == .on
         // S4 A7: switching the embedding model rebuilds the index and costs
         // paid embedding calls — confirm first (estimate minus cache hits);

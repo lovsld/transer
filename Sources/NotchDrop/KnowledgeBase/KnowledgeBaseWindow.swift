@@ -31,7 +31,10 @@ import SwiftUI
 final class KnowledgeBaseWindowController: NSWindowController {
     static var shared: KnowledgeBaseWindowController?
 
-    let model: KnowledgeBaseModel
+    /// S4 A9: `private(set) var` — the failure page can swap in a healthy
+    /// model after an in-place library recovery (replaceModel), so the
+    /// window stops showing the dead failure screen.
+    private(set) var model: KnowledgeBaseModel
     private var shotWork: DispatchWorkItem?
 
     init(model: KnowledgeBaseModel) {
@@ -48,6 +51,13 @@ final class KnowledgeBaseWindowController: NSWindowController {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// S4 A9: swap in a healthy model after an in-place library recovery —
+    /// rebuild the content view so the failure screen is replaced.
+    func replaceModel(with newModel: KnowledgeBaseModel) {
+        model = newModel
+        window?.contentView = NSHostingView(rootView: KnowledgeBaseView(model: newModel))
+    }
 
     func show() {
         NSApp.activate(ignoringOtherApps: true)

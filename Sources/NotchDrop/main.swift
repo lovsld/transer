@@ -1892,6 +1892,12 @@ let settingsController = SettingsWindowController()
 KnowledgeBaseMenu.installMainMenu()
 KnowledgeBaseMenu.install(openKB: { kbWindow.show() },
                           openSettings: { settingsController.show() })
+// S4 A9: the failure page's way out — open settings, or pick / create a
+// library location and retry the assembly in place (replaceModel swaps the
+// dead failure screen for the real window).
+kbModel.onOpenSettings = { settingsController.show() }
+kbModel.onChooseLibrary = { presentLibraryPanel(model: kbModel, allowCreate: false) }
+kbModel.onNewLibrary = { presentLibraryPanel(model: kbModel, allowCreate: true) }
 #if DEBUG
 if ProcessInfo.processInfo.environment["NOTCH_OPEN_KB"] != nil
     || ProcessInfo.processInfo.environment["NOTCH_KB_SHOT"] != nil {

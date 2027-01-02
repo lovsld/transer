@@ -79,6 +79,12 @@ final class KnowledgeBaseModel {
     /// prompt instead of content (the old silent `:memory:` fallback is
     /// gone; the user sees WHY the library looks empty).
     var indexError: String?
+    /// S4 A9: 失败页出路（打开设置 / 选择知识库位置 / 新建知识库）与恢复
+    /// 失败原因。由 main.swift 接线；失败页在 indexError 非空时渲染。
+    var onOpenSettings: (() -> Void)?
+    var onChooseLibrary: (() -> Void)?
+    var onNewLibrary: (() -> Void)?
+    var recoveryError: String?
     /// S1: set by the app wiring — retry/restore route through the index
     /// scheduler so the re-enqueued job runs without waiting for the next
     /// external trigger.

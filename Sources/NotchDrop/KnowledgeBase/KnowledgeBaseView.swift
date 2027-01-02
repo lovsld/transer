@@ -46,6 +46,8 @@ struct KnowledgeBaseView: View {
         Group {
             if let err = model.indexError {
                 // S1: index open failure — explicit prompt, no content.
+                // S4 A9: plus the way out — open settings, or point the
+                // library at a new location / create one right here.
                 VStack(spacing: 8) {
                     Text(Strings.indexOpenFailedTitle)
                         .font(.system(size: 14, weight: .semibold))
@@ -53,6 +55,18 @@ struct KnowledgeBaseView: View {
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
+                    if let recErr = model.recoveryError {
+                        Text(recErr)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.red)
+                            .multilineTextAlignment(.center)
+                    }
+                    HStack(spacing: 12) {
+                        Button(Strings.openSettings) { model.onOpenSettings?() }
+                        Button(Strings.chooseLibraryLocation) { model.onChooseLibrary?() }
+                        Button(Strings.newLibrary) { model.onNewLibrary?() }
+                    }
+                    .padding(.top, 8)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(24)
