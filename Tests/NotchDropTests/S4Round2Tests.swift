@@ -478,4 +478,100 @@ final class S4Round2Tests: XCTestCase {
         XCTAssertTrue(outcome.error?.contains(recorded.path) == true,
                       "拒绝理由必须点名记录过的库：\(outcome.error ?? "")")
     }
+
+    // MARK: 缺口 —— 设置页手填位置必须走与「选择知识库位置」同一套检查
+
+    /// 设置页直接填一个普通文件夹（含自己的 trash/，不是知识库）再保存：
+    /// 旧写法绕过 pointLibrary 的准入检查，照样落盘、重启后生效。现在
+    /// 经 saveAll 保存被拒绝：页面显示原因，设置与钥匙串都不写。
+    func testSaveAllRejectsPlainFolderAsLibraryLocation() throws {
+        try SettingsStore.save(AppSettings())
+        try Keychain.set("old-key", account: "chat-key")
+        let plain = dir.appendingPathComponent("plain-folder")
+        try FileManager.default.createDirectory(at: plain.appendingPathComponent("trash"),
+                                                withIntermediateDirectories: true)
+        try writeNote(plain.appendingPathComponent("user-note.md"), title: "我的笔记")
+        let c = SettingsWindowController()
+        XCTAssertEqual(c.field(named: "library-dir")?.stringValue, "")
+        c.field(named: "library-dir")?.stringValue = plain.path
+        c.field(named: "chat-key")?.stringValue = "new-key"   // 被拒绝时不得写入
+        c.saveAll()
+        let label = c.testResultLabel()
+        XCTAssertTrue(label.contains("知识库") || label.lowercased().contains("librar"),
+                      "页面必须显示拒绝原因：\(label)")
+        XCTAssertEqual(SettingsStore.load().library_dir, "", "被拒绝时设置不得写入")
+        XCTAssertEqual(Keychain.get("chat-key"), "old-key", "被拒绝时钥匙串不得写入")
+    }
+
+    /// 设置页填到知识库内部的目录（当前库的 trash/）：同样经 saveAll 拒绝，
+    /// 理由点名所在库，设置不写。
+    func testSaveAllRejectsDirectoryInsideLibrary() throws {
+        let libRoot = dir.appendingPathComponent("live")
+        var live: AppServices? = try makeLive(libRoot)   // 组装过 → 被记录
+        live = nil
+        var s = AppSettings()
+        s.library_dir = libRoot.path
+        try SettingsStore.save(s)
+        let c = SettingsWindowController()
+        XCTAssertEqual(c.field(named: "library-dir")?.stringValue, libRoot.path)
+        c.field(named: "library-dir")?.stringValue = libRoot.appendingPathComponent("trash").path
+        c.saveAll()
+        let label = c.testResultLabel()
+        XCTAssertTrue(label.contains(libRoot.path), "拒绝理由必须点名所在库：\(label)")
+        XCTAssertEqual(SettingsStore.load().library_dir, libRoot.path, "被拒绝时设置不得写入")
+    }
+
+    /// 照常保存的四种情形：位置未改动（哪怕现有库缺子目录、哪怕盘上是个
+    /// 会被检查拒绝的普通文件夹）、留空（默认）、空目录、不存在的路径。
+    /// 「未改动不检查」是对过度收紧的钉子：改动才走检查。
+    func testSaveAllAcceptsUnchangedEmptyAndMissingLocations() throws {
+        // 1) 现有库缺子目录（trash/ 被删）——位置未改动，不得因此拒绝。
+        let libRoot = dir.appendingPathComponent("gapped")
+        var live: AppServices? = try makeLive(libRoot)
+        live = nil
+        try FileManager.default.removeItem(at: LibraryStore(root: libRoot).trash)
+        var s = AppSettings()
+        s.library_dir = libRoot.path
+        s.daily_call_limit = 5
+        try SettingsStore.save(s)
+        let c = SettingsWindowController()
+        XCTAssertEqual(c.field(named: "library-dir")?.stringValue, libRoot.path)
+        c.saveAll()
+        XCTAssertTrue(c.testResultLabel().contains("已保存"),
+                      "位置未改动不得因缺子目录被拒绝：\(c.testResultLabel())")
+        XCTAssertEqual(SettingsStore.load().library_dir, libRoot.path)
+        XCTAssertEqual(SettingsStore.load().daily_call_limit, 5)
+
+        // 2) 盘上是个会被检查拒绝的普通文件夹——位置未改动，照样保存成功。
+        let plain = dir.appendingPathComponent("plain-unchanged")
+        try FileManager.default.createDirectory(at: plain.appendingPathComponent("trash"),
+                                                withIntermediateDirectories: true)
+        try writeNote(plain.appendingPathComponent("note.md"), title: "我的")
+        var s2 = AppSettings()
+        s2.library_dir = plain.path
+        try SettingsStore.save(s2)
+        let c2 = SettingsWindowController()
+        c2.saveAll()
+        XCTAssertTrue(c2.testResultLabel().contains("已保存"),
+                      "位置未改动就不做准入检查：\(c2.testResultLabel())")
+        XCTAssertEqual(SettingsStore.load().library_dir, plain.path)
+
+        // 3) 留空（默认）→ 照常保存。
+        c2.field(named: "library-dir")?.stringValue = ""
+        c2.saveAll()
+        XCTAssertEqual(SettingsStore.load().library_dir, "")
+
+        // 4) 空目录（存在但空）→ 照常保存（首用创建）。
+        let empty = dir.appendingPathComponent("emptydir")
+        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        c2.field(named: "library-dir")?.stringValue = empty.path
+        c2.saveAll()
+        XCTAssertEqual(SettingsStore.load().library_dir, empty.path)
+
+        // 5) 不存在的路径 → 照常保存。
+        let missing = dir.appendingPathComponent("not-yet")
+        c2.field(named: "library-dir")?.stringValue = missing.path
+        c2.saveAll()
+        XCTAssertEqual(SettingsStore.load().library_dir, missing.path)
+    }
 }

@@ -23,17 +23,18 @@ enum LibraryRecovery {
     ///   files became a library and auto-clean later deleted their files).
     ///   The SELECT flow accepts empty, nonexistent, or a directory that
     ///   IS a library (`looksLikeLibrary`).
-    static func pointLibrary(to dir: URL,
-                             explicitNew: Bool = false,
-                             assemble: (AppSettings) throws -> AppServices = { try AppServices(settings: $0) }) -> Outcome {
-        // S4 review 第 2 轮 应改 4：不可以在知识库内部再建一个知识库——
-        // 目标在当前或记录过的库根内部时拒绝（库根本身不算「内部」，
-        // 重新选择当前库照常）。库内建库会让外层的清理与扫描套进内层
-        // 结构，评审实测 trash/、inbox/、topics/ 都能就地建出嵌套库。
+    /// S4 缺口：「选择知识库位置」与设置页「知识库位置」字段共用的准入
+    /// 检查——返回可读的拒绝理由，nil = 可以接受。两条入口走同一份代码，
+    /// 不再各判各的：
+    /// - 不存在的目录：接受（首用创建）。
+    /// - 空目录（忽略 .DS_Store）：接受。
+    /// - 位于当前或记录过的库根内部：拒绝（第 2 轮 应改 4）。
+    /// - 非空且不是知识库：拒绝（第 2 轮 必改 1）。
+    /// - `explicitNew`（「新建知识库」）：非空一律拒绝，不管是不是库。
+    static func validateLibraryChoice(of dir: URL, explicitNew: Bool = false) -> String? {
         let target = dir.standardizedFileURL.path
         if let enclosing = enclosingLibrary(of: target) {
-            return Outcome(services: nil,
-                           error: Strings.libraryInsideLibrary(target, enclosing))
+            return Strings.libraryInsideLibrary(target, enclosing)
         }
         let fm = FileManager.default
         var isDir: ObjCBool = false
@@ -41,17 +42,24 @@ enum LibraryRecovery {
             let entries = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? [])
                 .filter { $0 != ".DS_Store" }
             if !entries.isEmpty {
-                // S4 review 第 2 轮 必改 1: a folder that holds content is
-                // only a library if it IS one — never by having a folder
-                // with a library-ish name in it.
                 if explicitNew {
-                    return Outcome(services: nil, error: Strings.libraryNewNeedsEmpty(dir.path))
+                    return Strings.libraryNewNeedsEmpty(dir.path)
                 }
                 if !looksLikeLibrary(dir) {
-                    return Outcome(services: nil,
-                                   error: Strings.libraryNotAKnowledgeBase(dir.path))
+                    return Strings.libraryNotAKnowledgeBase(dir.path)
                 }
             }
+        }
+        return nil
+    }
+
+    static func pointLibrary(to dir: URL,
+                             explicitNew: Bool = false,
+                             assemble: (AppSettings) throws -> AppServices = { try AppServices(settings: $0) }) -> Outcome {
+        // 准入检查与设置页共用 validateLibraryChoice（第 2 轮 应改 4 /
+        // 必改 1 的判定都在里面）。
+        if let reason = validateLibraryChoice(of: dir, explicitNew: explicitNew) {
+            return Outcome(services: nil, error: reason)
         }
         if explicitNew {
             // Create the structure NOW: a later assembly failure must leave

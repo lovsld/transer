@@ -336,8 +336,21 @@ final class SettingsWindowController {
         if let v = Int(dailyTokenField.stringValue) { s.daily_token_limit = max(0, v) }
         if let v = Int(trashDaysField.stringValue) { s.trash_retention_days = max(0, v) }
         // S4 A9: 知识库位置——去空白后落盘；空串 = 默认 ~/NotchDropLibrary。
-        s.library_dir = libraryDirField?.stringValue
+        // S4 缺口：手填位置旧写法绕过 pointLibrary 的准入检查，普通文件夹
+        // （含自己的 trash/）和知识库内部目录照样落盘、重启后生效。现在
+        // 位置有改动且非空时，保存前走与「选择知识库位置」同一套检查
+        // （LibraryRecovery.validateLibraryChoice，共用函数）；被拒绝时
+        // 整次保存中止——设置与钥匙串都不写，页面显示原因。留空（默认）、
+        // 未改动、不存在的路径照常保存；未改动时不因现有库缺子目录拒绝。
+        let newLibDir = libraryDirField?.stringValue
             .trimmingCharacters(in: .whitespaces) ?? s.library_dir
+        if newLibDir != s.library_dir && !newLibDir.isEmpty {
+            if let reason = LibraryRecovery.validateLibraryChoice(of: URL(fileURLWithPath: newLibDir)) {
+                testLabel.stringValue = reason
+                return
+            }
+        }
+        s.library_dir = newLibDir
         s.summarize = summarizeCheck.state == .on
         // S4 A7: switching the embedding model rebuilds the index and costs
         // paid embedding calls — confirm first (estimate minus cache hits);
