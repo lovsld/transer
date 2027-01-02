@@ -26,6 +26,15 @@ enum LibraryRecovery {
     static func pointLibrary(to dir: URL,
                              explicitNew: Bool = false,
                              assemble: (AppSettings) throws -> AppServices = { try AppServices(settings: $0) }) -> Outcome {
+        // S4 review 第 2 轮 应改 4：不可以在知识库内部再建一个知识库——
+        // 目标在当前或记录过的库根内部时拒绝（库根本身不算「内部」，
+        // 重新选择当前库照常）。库内建库会让外层的清理与扫描套进内层
+        // 结构，评审实测 trash/、inbox/、topics/ 都能就地建出嵌套库。
+        let target = dir.standardizedFileURL.path
+        if let enclosing = enclosingLibrary(of: target) {
+            return Outcome(services: nil,
+                           error: Strings.libraryInsideLibrary(target, enclosing))
+        }
         let fm = FileManager.default
         var isDir: ObjCBool = false
         if fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue {
@@ -60,6 +69,22 @@ enum LibraryRecovery {
         } catch {
             return Outcome(services: nil, error: error.localizedDescription)
         }
+    }
+
+    /// S4 review 第 2 轮 应改 4：`target` 严格位于当前或某个记录过的库根
+    /// 内部时返回那个库根；等于库根不算「内部」。当前库根按生产的解析
+    /// 规则（NOTCH_LIBRARY_DIR → 设置 → 默认），记录过的库根来自
+    /// LibraryRegistry——卸载后残留的挂载点也算。
+    static func enclosingLibrary(of target: String) -> String? {
+        func standardized(_ p: String) -> String { (p as NSString).standardizingPath }
+        let t = standardized(target)
+        let current = standardized(AppServices.resolveRoot(settings: SettingsStore.load()).path)
+        if t != current && t.hasPrefix(current + "/") { return current }
+        for p in LibraryRegistry.all() {
+            let c = standardized(p)
+            if t != c && t.hasPrefix(c + "/") { return c }
+        }
+        return nil
     }
 
     /// S4 review 第 2 轮 必改 1:「这个目录确实是知识库吗」——以

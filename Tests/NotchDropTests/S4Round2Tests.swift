@@ -414,4 +414,68 @@ final class S4Round2Tests: XCTestCase {
         XCTAssertGreaterThan(m2, 0, "重试必须真的排出重建任务并跑完")
         services.stopTrashAutoClean()
     }
+
+    // MARK: 应改 4 —— 不可以在知识库内部再建一个知识库
+
+    /// 目标在当前知识库内部（trash/、inbox/、更深的 library/2027/01）时，
+    /// 「选择」与「新建」都拒绝并说明原因；库根本身不算「内部」——
+    /// 重新选择当前库照常接受。旧写法：库内空子目录走首用/forceCreate
+    /// 分支就地建出嵌套库（评审实测 trash/、inbox/、topics/ 都能建）。
+    func testPointInsideCurrentLibraryRejected() throws {
+        let libRoot = dir.appendingPathComponent("live")
+        var live: AppServices? = try makeLive(libRoot)
+        live = nil
+        for sub in ["trash", "inbox"] {
+            let outcome = LibraryRecovery.pointLibrary(
+                to: libRoot.appendingPathComponent(sub))
+            XCTAssertNil(outcome.services, "库内 \(sub)/ 的「选择」必须被拒绝")
+            XCTAssertTrue(outcome.error?.contains(libRoot.path) == true,
+                          "拒绝理由必须点名所在的知识库：\(outcome.error ?? "")")
+        }
+        let outcome2 = LibraryRecovery.pointLibrary(
+            to: libRoot.appendingPathComponent("topics"), explicitNew: true)
+        XCTAssertNil(outcome2.services, "库内 topics/ 的「新建」必须被拒绝")
+        XCTAssertTrue(outcome2.error?.contains(libRoot.path) == true,
+                      "拒绝理由必须点名所在的知识库：\(outcome2.error ?? "")")
+
+        // 更深一层（library/2027/01，已存在）同样拒绝。
+        let deep = libRoot.appendingPathComponent("library/2027/01")
+        try FileManager.default.createDirectory(at: deep, withIntermediateDirectories: true)
+        let outcome3 = LibraryRecovery.pointLibrary(to: deep)
+        XCTAssertNil(outcome3.services, "库内更深的目录也必须被拒绝")
+
+        // 库根本身：不是「内部」，重新选择当前库照常接受。
+        let outcome4 = LibraryRecovery.pointLibrary(to: libRoot)
+        XCTAssertNil(outcome4.error, "重新选择当前库本身必须接受")
+        outcome4.services?.stopTrashAutoClean()
+
+        // 纯「当前」情形：设置指向一个从没组装过（因此没被记录）的库根，
+        // 它的子目录只有「当前库」判定能拦住。
+        let libRoot2 = dir.appendingPathComponent("current-only")
+        try FileManager.default.createDirectory(
+            at: libRoot2.appendingPathComponent("trash"), withIntermediateDirectories: true)
+        var s2 = AppSettings()
+        s2.library_dir = libRoot2.path
+        try SettingsStore.save(s2)
+        let outcome5 = LibraryRecovery.pointLibrary(to: libRoot2.appendingPathComponent("trash"))
+        XCTAssertNil(outcome5.services, "当前库（未记录过）的子目录也必须被拒绝")
+        XCTAssertTrue(outcome5.error?.contains(libRoot2.path) == true,
+                      "拒绝理由必须点名当前库：\(outcome5.error ?? "")")
+    }
+
+    /// 目标在「记录过的库」内部（当前设置指向别处）同样拒绝。
+    func testPointInsideRecordedLibraryRejected() throws {
+        let recorded = dir.appendingPathComponent("recorded")
+        var live: AppServices? = try makeLive(recorded)   // recorded 成为当前库并被记录
+        live = nil
+        // 当前设置改指第三个目录——recorded 只剩「记录过」的身份。
+        var s3 = AppSettings()
+        s3.library_dir = dir.appendingPathComponent("third").path
+        try SettingsStore.save(s3)
+        let outcome = LibraryRecovery.pointLibrary(
+            to: recorded.appendingPathComponent("trash"))
+        XCTAssertNil(outcome.services, "记录过的库的子目录必须被拒绝")
+        XCTAssertTrue(outcome.error?.contains(recorded.path) == true,
+                      "拒绝理由必须点名记录过的库：\(outcome.error ?? "")")
+    }
 }

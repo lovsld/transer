@@ -144,6 +144,13 @@ enum Strings {
     static var newLibrary: String {
         pick("新建知识库…", "New library…")
     }
+    /// S4 review 第 2 轮 应改 4：目标位于当前或记录过的知识库内部时的
+    /// 拒绝理由——点名所在的知识库，说明库内不能再建库。
+    static func libraryInsideLibrary(_ target: String, _ root: String) -> String {
+        lang == .en
+            ? "That directory is inside a knowledge library: \(target) lies within \(root). A library cannot live inside another — choose a location outside the library."
+            : "这个目录在知识库内部:\(target) 位于 \(root) 之内——知识库里面不能再建一个知识库。请选择知识库外面的位置。"
+    }
     /// S4 review 第 2 轮 应改 3：确认换模型后排重建任务失败的用户可见
     /// 原因（知识库窗口横幅 + 设置页），并告诉用户重试方式。
     static func reembedEnqueueFailed(_ reason: String) -> String {
