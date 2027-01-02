@@ -104,13 +104,19 @@ def _blocker(target, options, progress):
 def _archive_like(target, options, progress):
     """Mirrors archive()'s member loop: _recurse per member, cancel checked
     inside _recurse. Uses the real _recurse so the test exercises the real
-    per-member ConverterError handler, not a copy of it."""
+    per-member ConverterError handler, not a copy of it. (S5 item 1 changed
+    the signature: the SHARED Budget object and the member depth travel in
+    the options / as the third argument.)"""
     parts = []
+    budget = archive.Budget(1 << 20)
     for m in options["_members"]:
         PROCESSED.append(m)
         if m == BLOCK_ON:
             BLOCK_RELEASE.wait(10)
-        parts.append(f"--- {m} ---\n" + archive._recurse(m, options, 0, [1 << 20]))
+        sub = dict(options)
+        sub["_budget"] = budget
+        sub["_depth"] = 1
+        parts.append(f"--- {m} ---\n" + archive._recurse(m, sub, budget))
     return "\n\n".join(parts)
 
 
