@@ -14,8 +14,31 @@ from .registry import ConverterError
 
 KEYCHAIN_SERVICE = "io.lovsld.notchdrop"
 
+# S4 B6: keys the app handed us over stdin at startup ({"kind":"keys",
+# "keys":{account: value}}). Checked BEFORE shelling out to `security` —
+# that old path could raise an authorization dialog or time out after 5 s,
+# and the app's ad-hoc signature changes with every build, so the keychain
+# ACL the `security` child process matches against is not stable. The
+# values arrive on the stdin pipe only: never argv, never the environment,
+# never logged. Replaced wholesale on every delivery — the app resends at
+# every start, and a stale key from a previous session must not linger.
+_delivered_keys: dict = {}
+
+
+def set_delivered_keys(keys) -> None:
+    global _delivered_keys
+    _delivered_keys = {k: v for k, v in (keys or {}).items()
+                       if isinstance(k, str) and isinstance(v, str)}
+
+
+def delivered_keys() -> dict:
+    return dict(_delivered_keys)
+
 
 def keychain_get(account: str):
+    delivered = _delivered_keys.get(account)
+    if delivered:
+        return delivered
     try:
         r = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE,
                             "-a", account, "-w"], capture_output=True, text=True, timeout=5)

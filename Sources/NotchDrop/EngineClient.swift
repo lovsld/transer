@@ -197,6 +197,27 @@ final class EngineClient {
     ///   ad-hoc signature).
     /// - vendor != nil (packaged): PYTHONPATH points at the vendored
     ///   site-packages; nil (dev venv): leave PYTHONPATH alone, as before.
+    /// S4 B6: the API keys the engine should use, handed to it over STDIN
+    /// at startup. The engine's old path shelled out to `security
+    /// find-generic-password` per lookup — the ad-hoc signature changes
+    /// with every build, so that child process can raise an authorization
+    /// dialog or time out after 5 s and be treated as "no key". The app
+    /// reads its OWN keychain entries (SecItemCopyMatching from the
+    /// creator app — no dialog) and sends the values on the stdin pipe:
+    /// never in argv, never in the environment, never in logs. Empty
+    /// accounts are omitted; nil when there is nothing to deliver (the
+    /// engine then falls back to the `security` CLI, dev path unchanged).
+    static let keychainKeyAccounts = ["vision-key", "transcribe-key", "summary-key",
+                                      "chat-key", "embedding-key"]
+
+    static func engineKeys() -> [String: String]? {
+        var keys: [String: String] = [:]
+        for account in keychainKeyAccounts {
+            if let v = Keychain.get(account), !v.isEmpty { keys[account] = v }
+        }
+        return keys.isEmpty ? nil : keys
+    }
+
     static func engineEnvironment(existing: [String: String], vendor: String?) -> [String: String] {
         var env = existing
         var parts = (env["PATH"] ?? "").split(separator: ":").map(String.init)
@@ -310,6 +331,14 @@ final class EngineClient {
             throw error
         }
         appendLog("[engine] started pid=\(p.processIdentifier)\n")
+        // S4 B6: hand the engine its keys over stdin BEFORE any convert
+        // that might need one. Failure to write is not fatal — the engine
+        // falls back to the `security` CLI (dev path), at worst the old
+        // behavior; the send itself uses the same pipe mechanism as every
+        // request, so nothing lands in argv, env or logs.
+        if let keys = Self.engineKeys() {
+            try? send(["kind": "keys", "keys": keys])
+        }
     }
 
     func send(_ msg: [String: Any]) throws {

@@ -83,6 +83,14 @@ def _convert(mid: str, msg: dict, cancel: threading.Event) -> None:
         _cancels.pop(mid, None)
 
 
+def _handle_keys(msg: dict) -> None:
+    """S4 B6: store the keys the app delivered over stdin. A missing or
+    non-object `keys` field clears the map — the app resends at every
+    start, so a stale key from a previous session must not linger."""
+    keys = msg.get("keys")
+    providers.set_delivered_keys(keys if isinstance(keys, dict) else {})
+
+
 def main() -> None:
     while True:
         msg = read_line()
@@ -99,6 +107,11 @@ def main() -> None:
         mid = msg.get("id")
         if kind == "ping":
             _emit({"kind": "pong", "id": mid})
+        elif kind == "keys":
+            # S4 B6: the app hands its API keys over stdin at startup —
+            # no response line (the app does not wait for one), and the
+            # values never touch argv/env/logs.
+            _handle_keys(msg)
         elif kind == "convert":
             # Registered HERE, in the main loop, not inside the worker: a
             # cancel that arrives before the pool picks the task up would

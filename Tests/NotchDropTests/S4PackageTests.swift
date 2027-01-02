@@ -53,4 +53,32 @@ final class S4PackageTests: XCTestCase {
         XCTAssertEqual(noVendor["PYTHONDONTWRITEBYTECODE"], "1",
                        "B5 对开发与打包两条路径都要生效")
     }
+
+    // MARK: S4 B6 — 密钥经 stdin 交给引擎
+
+    /// 应用从自己的钥匙串读出密钥（测试服务名，不碰 io.lovsld.notchdrop），
+    /// 组成发给引擎的 keys 表：非空的账户才进表；一个都没有 → nil
+    /// （不发空消息）。引擎侧先查这份表、查不到才回落 security CLI
+    /// ——临时签名每次构建都变，security 子进程可能弹授权框或超时。
+    func testEngineKeysFromKeychain() throws {
+        let service = "io.lovsld.notchdrop.s4b6-\(UUID().uuidString)"
+        Keychain.injectedService = service
+        defer {
+            for account in ["vision-key", "transcribe-key", "summary-key",
+                            "chat-key", "embedding-key"] {
+                Keychain.delete(account)
+            }
+            Keychain.injectedService = nil
+        }
+        XCTAssertNil(EngineClient.engineKeys(), "什么也没存 → nil，不发空消息")
+        XCTAssertTrue(Keychain.set("sk-chat", account: "chat-key"))
+        XCTAssertTrue(Keychain.set("sk-emb", account: "embedding-key"))
+        // 空值条目（存过又清空）也不得进表。
+        XCTAssertTrue(Keychain.set("", account: "vision-key"))
+        let keys = EngineClient.engineKeys()
+        XCTAssertEqual(keys?["chat-key"], "sk-chat")
+        XCTAssertEqual(keys?["embedding-key"], "sk-emb")
+        XCTAssertNil(keys?["vision-key"], "空值账户不得进表")
+        XCTAssertEqual(keys?.count, 2)
+    }
 }
