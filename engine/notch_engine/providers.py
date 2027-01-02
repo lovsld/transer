@@ -236,4 +236,12 @@ def transcribe_cloud(path: str) -> str:
                                  headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
                                           "Authorization": "Bearer " + key})
     with urllib.request.urlopen(req, timeout=600) as resp:
-        return _json.load(resp).get("text", "")
+        data = _json.load(resp)
+    text = data.get("text", "")
+    # S5 item 5: 云端转写也上报用量——预算账本（Swift Gateway）要看得见
+    # 云端转写的花费。服务返回 usage 就用服务的；没有就按结果文本估算
+    # （与 chat 路径同一约定）。
+    model = cfg.get("model") or "whisper-1"
+    tokens = (data.get("usage") or {}).get("total_tokens") or estimate_tokens(text)
+    _record_usage("transcribe", model, tokens)
+    return text

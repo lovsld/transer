@@ -50,8 +50,10 @@ def _transcribe(wav: str, language: str | None = None, mode: str = "local") -> s
             f"whisper model missing at {MODEL} — download ggml-medium-q5_0.bin from "
             "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q5_0.bin")
     cmd = [wb, "-m", MODEL, "-f", wav, "-nt", "-np"]
-    if language:
-        cmd += ["-l", language]
+    # S5 item 5: whisper-cli's default language is en (checked on this
+    # machine's help output) — a Chinese or Japanese recording came out as
+    # English. Default to `-l auto`; the user's explicit language wins.
+    cmd += ["-l", language or "auto"]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
     if r.returncode != 0:
         raise ConverterError(f"whisper failed: {r.stderr.strip()[-300:]}")
