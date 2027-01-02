@@ -7,6 +7,7 @@ No personal defaults: an unconfigured capability raises a readable error.
 import json
 import os
 import subprocess
+import sys
 import threading
 import urllib.request
 
@@ -93,7 +94,14 @@ class Provider:
         self.model = model
         self.capability = capability
 
-    def chat(self, messages, max_tokens: int = 1200) -> str:
+    # S5 item 4: OCR continuation limits.
+    _MAX_CONTINUATIONS = 3
+    _CONTINUE_TAIL = 400
+
+    def _chat_once(self, messages, max_tokens: int):
+        """One request. Returns (content, finish_reason); finish_reason is
+        None when the service omits the field. Usage is recorded per call —
+        every continuation is a paid call."""
         body = json.dumps({"model": self.model, "messages": messages,
                            "max_tokens": max_tokens}).encode()
         req = urllib.request.Request(
@@ -102,10 +110,57 @@ class Provider:
                      "Authorization": "Bearer " + self.api_key})
         with urllib.request.urlopen(req, timeout=120) as resp:
             data = json.load(resp)
-        content = data["choices"][0]["message"]["content"]
+        choice = data["choices"][0]
+        content = choice["message"]["content"] or ""
         tokens = (data.get("usage") or {}).get("total_tokens") or estimate_tokens(content)
         _record_usage(self.capability, self.model, tokens)
+        return content, choice.get("finish_reason")
+
+    def chat(self, messages, max_tokens: int = 1200) -> str:
+        content, _fr = self._chat_once(messages, max_tokens)
         return content
+
+    def chat_ocr(self, messages, max_tokens: int = 1200):
+        """S5 item 4: transcription/OCR that checks `finish_reason`.
+
+        "length" (max_tokens exhausted) means the page was cut off: continue
+        up to _MAX_CONTINUATIONS times, each continuation carrying the text
+        produced so far, and merge with the repeated tail removed (a service
+        may or may not repeat it — both shapes are covered by tests).
+        Returns (text, complete). When the service omits finish_reason
+        entirely, the response is treated as complete — but the omission is
+        recorded (PLAN: 没有这个字段时按正常结束处理，但记录下来).
+        """
+        content, fr = self._chat_once(messages, max_tokens)
+        continuations = 0
+        while fr == "length" and continuations < self._MAX_CONTINUATIONS:
+            continuations += 1
+            more = list(messages) + [
+                {"role": "assistant", "content": content},
+                {"role": "user",
+                 "content": ("请从下面这段的结尾继续输出剩下的内容，"
+                             "不要重复已给出的部分：\n"
+                             + content[-self._CONTINUE_TAIL:])},
+            ]
+            piece, fr = self._chat_once(more, max_tokens)
+            content = _merge_continuation(content, piece)
+        if fr is None:
+            sys.stderr.write("note: finish_reason missing from response — "
+                             "treated as complete\n")
+            sys.stderr.flush()
+        return content, fr != "length"
+
+
+def _merge_continuation(prev: str, cont: str) -> str:
+    """S5 item 4: a continuation may repeat the tail of the previous segment.
+    Remove the longest overlap (a suffix of prev equal to a prefix of cont);
+    with no overlap, concatenate as-is. The scan is capped so a pathological
+    long text cannot make merging O(n²) over megabytes."""
+    max_k = min(len(prev), len(cont), 2000)
+    for k in range(max_k, 0, -1):
+        if prev.endswith(cont[:k]):
+            return prev + cont[k:]
+    return prev + cont
 
 
 SETTINGS_PATH = os.path.expanduser(

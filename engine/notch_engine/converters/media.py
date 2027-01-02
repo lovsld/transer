@@ -20,13 +20,20 @@ def image(target: str, options: dict, progress) -> str:
     mime = {"jpg": "jpeg", "jpeg": "jpeg", "png": "png", "gif": "gif",
             "webp": "webp", "heic": "heic"}.get(ext, "png")
     p = vision_provider()
-    return p.chat([{
+    # S5 item 4: check finish_reason — a truncated transcription (max_tokens
+    # exhausted) used to look identical to a complete one. Continuations
+    # happen inside chat_ocr; a page that is STILL cut off gets the marker.
+    # (图片单独拖入与扫描版 PDF 是两段代码，都要改。)
+    text, complete = p.chat_ocr([{
         "role": "user",
         "content": [
             {"type": "text", "text": "逐字转录图中所有文字,保持原语言与换行,不要解释。"},
             {"type": "image_url", "image_url": {"url": f"data:image/{mime};base64,{b64}"}},
         ],
     }])
+    if not complete:
+        text += "\n\n[内容可能不完整]"
+    return text
 
 
 def _which(*names):
@@ -69,13 +76,18 @@ def pdf(target: str, options: dict, progress) -> str:
                 raise Cancelled()
             with open(os.path.join(tmpd, pg), "rb") as f:
                 b64 = base64.b64encode(f.read()).decode()
-            parts.append(f"--- page {i} ---\n" + p.chat([{
+            # S5 item 4: per-page truncation check; a page that is still cut
+            # off after the continuations is marked, not passed off as whole.
+            page_text, complete = p.chat_ocr([{
                 "role": "user",
                 "content": [
                     {"type": "text", "text": "逐字转录图中所有文字,保持原语言,不要解释。"},
                     {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
                 ],
-            }]))
+            }])
+            if not complete:
+                page_text += "\n[本页可能不完整]"
+            parts.append(f"--- page {i} ---\n" + page_text)
         return "\n\n".join(parts)
     finally:
         shutil.rmtree(tmpd, ignore_errors=True)
