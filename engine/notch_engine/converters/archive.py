@@ -67,12 +67,12 @@ def _recurse(path: str, opts: dict, budget: Budget) -> str:
     if kind == "unknown":
         return f"[skip: unknown type {path}]"
     depth = opts.get("_depth", 0)
-    size = os.path.getsize(path)
-    if size > budget.remaining:
-        return f"[skip: {path} exceeds size budget]"
+    # S5 item 2: byte charging moved to the PRODUCERS — streaming extraction
+    # and mail-attachment writes charge the bytes they actually put on disk
+    # (the archive's declared sizes are never consulted). _recurse guards
+    # the file-count quota and the depth cap here.
     if not budget.charge_file():
         return f"[skip: {path} file count budget]"
-    budget.charge(size)
     # S5 item 1: the depth cap stops NESTING — a container member (archive or
     # mail, the two kinds that recurse into other members) at or beyond the
     # cap is not opened. Plain members (text, office, images…) at that depth
@@ -98,52 +98,141 @@ def _recurse(path: str, opts: dict, budget: Budget) -> str:
         return f"[fail: {path}: {e}]"
 
 
+# S5 item 2: extraction reads and writes in bounded blocks, charging every
+# block against the shared budget. One block of overshoot past the cap is
+# the acceptance bound ("不超过上限加一个读写块").
+EXTRACT_CHUNK = 64 * 1024
+
+
+def _extract_stream(src, dst_path: str, budget: Budget, cancel):
+    """Copy a file object to dst_path chunk by chunk, charging each chunk.
+    Returns (bytes_written, stopped_early). A member cut off mid-way is NOT
+    content: the partial file is removed and the caller records the skip.
+    Raises Cancelled when the task was cancelled."""
+    written = 0
+    stopped = False
+    with open(dst_path, "wb") as out:
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            chunk = src.read(EXTRACT_CHUNK)
+            if not chunk:
+                break
+            if not budget.charge(len(chunk)):
+                stopped = True
+                break
+            out.write(chunk)
+            written += len(chunk)
+    if stopped:
+        try:
+            os.remove(dst_path)
+        except OSError:
+            pass
+    return written, stopped
+
+
 @register("archive")
 def archive(target: str, options: dict, progress) -> str:
     if not os.path.exists(target):
         raise ConverterError(f"file not found: {target}")
+    # S5 item 1: the SHARED quota — a nested archive (or anything else
+    # dispatched from here) receives the same Budget in its options, so
+    # nesting no longer restarts the counters. Members live one level
+    # deeper than this archive file itself.
+    budget = options.get("_budget") or Budget()
+    depth = options.get("_depth", 0)
+    cancel = options.get("_cancel")
     tmpd = tempfile.mkdtemp(prefix="notchdrop_arch_")
     try:
-        members = []
+        root = os.path.realpath(tmpd)
+        extracted = []   # (name inside the archive, absolute path)
+        notes = []       # skip reasons, in encounter order
+        exhausted = False   # the byte budget hit during extraction
+
+        def _inside(name):
+            # Path-traversal guard: `../` entries and absolute paths must not
+            # escape the extraction dir.
+            dest = os.path.realpath(os.path.join(tmpd, name))
+            if dest == root or dest.startswith(root + os.sep):
+                return dest
+            return None
+
+        def _take(name, dest, opener):
+            """Extract one member through the shared budget; returns True
+            when it is content (appended to `extracted`)."""
+            nonlocal exhausted
+            if exhausted:
+                notes.append(f"[skip: {name} — size budget exhausted]")
+                return False
+            parent = os.path.dirname(dest)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with opener() as src:
+                _written, stopped = _extract_stream(src, dest, budget, cancel)
+            if stopped:
+                exhausted = True
+                notes.append(f"[skip: {name} — size budget exhausted]")
+                return False
+            extracted.append((name, dest))
+            return True
+
         if zipfile.is_zipfile(target):
             with zipfile.ZipFile(target) as z:
-                z.extractall(tmpd)
-                members = []
-                root = os.path.realpath(tmpd)
-                for n in z.namelist():
-                    if n.endswith("/"):
+                for info in z.infolist():
+                    name = info.filename
+                    if name.endswith("/"):
                         continue
-                    # Path-traversal guard: `../` entries and absolute paths
-                    # must not escape the extraction dir (zipfile.extractall
-                    # keeps them, unlike tarfile's data filter).
-                    p = os.path.realpath(os.path.join(tmpd, n))
-                    if p != root and not p.startswith(root + os.sep):
-                        continue  # silently skip escapees
-                    members.append(p)
+                    dest = _inside(name)
+                    if dest is None:
+                        notes.append(f"[skip: {name} — escapes extraction dir]")
+                        continue
+                    # S5 item 2: symlinks are not content — the old
+                    # extractall materialised them as plain files holding
+                    # the target path, and that string got converted.
+                    mode = info.external_attr >> 16
+                    if mode and (mode & 0o170000) == 0o120000:
+                        notes.append(f"[skip: {name} — symlink]")
+                        continue
+                    _take(name, dest, lambda info=info: z.open(info))
         elif tarfile.is_tarfile(target):
             with tarfile.open(target) as t:
-                t.extractall(tmpd, filter="data")
-                members = [os.path.join(tmpd, m.name) for m in t.getmembers() if m.isfile()]
+                for m in t.getmembers():
+                    name = m.name
+                    if m.isdir():
+                        continue
+                    # S5 item 2: links and special files are skipped with a
+                    # reason. (The old extractall(filter="data") RAISED on a
+                    # fifo — one special member killed the whole tar.)
+                    if m.issym():
+                        notes.append(f"[skip: {name} — symlink]")
+                        continue
+                    if m.islnk():
+                        notes.append(f"[skip: {name} — hardlink]")
+                        continue
+                    if not m.isfile():
+                        notes.append(f"[skip: {name} — special file]")
+                        continue
+                    dest = _inside(name)
+                    if dest is None:
+                        notes.append(f"[skip: {name} — escapes extraction dir]")
+                        continue
+                    _take(name, dest, lambda m=m: t.extractfile(m))
         elif target.endswith(".gz") and not target.endswith(".tar.gz"):
             import gzip
-            out = os.path.join(tmpd, os.path.basename(target)[:-3])
-            with gzip.open(target, "rb") as src, open(out, "wb") as dst:
-                shutil.copyfileobj(src, dst)
-            members = [out]
+            rel = os.path.basename(target)[:-3]
+            out_path = os.path.join(tmpd, rel)
+            # S5 item 2: the copy is budgeted chunk by chunk — a gzip bomb
+            # (10 KB file, 10 MB content) no longer fills the disk first.
+            _take(rel, out_path, lambda: gzip.open(target, "rb"))
         else:
             raise ConverterError(f"unsupported archive: {target}")
-        # S5 item 1: the SHARED quota — a nested archive (or anything else
-        # dispatched from here) receives the same Budget in its options, so
-        # nesting no longer restarts the counters. Members live one level
-        # deeper than this archive file itself.
-        budget = options.get("_budget") or Budget()
-        depth = options.get("_depth", 0)
-        parts = []
-        for m in sorted(members):
+
+        parts = list(notes)
+        for rel, m in sorted(extracted):
             sub = dict(options)
             sub["_budget"] = budget
             sub["_depth"] = depth + 1
-            parts.append(f"--- {os.path.basename(m)} ---\n" + _recurse(m, sub, budget))
+            parts.append(f"--- {rel} ---\n" + _recurse(m, sub, budget))
         return "\n\n".join(parts)
     finally:
         shutil.rmtree(tmpd, ignore_errors=True)
@@ -167,13 +256,19 @@ def mail(target: str, options: dict, progress) -> str:
         tmpd = tempfile.mkdtemp(prefix="notchdrop_mail_")
         try:
             for i, a in enumerate(m.attachments):
-                p = os.path.join(tmpd, f"att{i}_{os.path.basename(a.longFilename or 'att')}")
+                # S5 item 2: the attachment's bytes are charged BEFORE they
+                # hit the disk (producers charge; _recurse no longer does).
+                name = os.path.basename(a.longFilename or "att")
+                if not budget.charge(len(a.data or b"")):
+                    parts.append(f"[skip: {name} — size budget exhausted]")
+                    continue
+                p = os.path.join(tmpd, f"att{i}_{name}")
                 with open(p, "wb") as f:
                     f.write(a.data)
                 sub = dict(options)
                 sub["_budget"] = budget
                 sub["_depth"] = depth + 1
-                parts.append(f"--- {os.path.basename(p)} ---\n" + _recurse(p, sub, budget))
+                parts.append(f"--- {name} ---\n" + _recurse(p, sub, budget))
         finally:
             shutil.rmtree(tmpd, ignore_errors=True)
         return "\n\n".join(parts)
@@ -199,6 +294,10 @@ def mail(target: str, options: dict, progress) -> str:
     tmpd = tempfile.mkdtemp(prefix="notchdrop_mail_")
     try:
         for fn, data in attachments:
+            # S5 item 2: charge before writing (producers charge).
+            if not budget.charge(len(data)):
+                parts.append(f"[skip: {fn} — size budget exhausted]")
+                continue
             p = os.path.join(tmpd, os.path.basename(fn))  # basename: no ../ escape
             with open(p, "wb") as f:
                 f.write(data)
