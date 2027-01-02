@@ -106,5 +106,12 @@ mv "$APP/Contents/Resources/python.tmp" "$APP/Contents/Resources/python"
 rm -rf "$APP/Contents/Resources/engine/_vendor"
 cp -R "$VENDOR" "$APP/Contents/Resources/engine/_vendor"
 
+# S4 B5 follow-up: don't SHIP caches either. Dev-time runs of the cached
+# interpreter (measured: 4300 .pyc files, +10M of stdlib __pycache__ back
+# into the bundle) and pip leave caches behind; the bundle should start
+# clean — at runtime the app itself sets PYTHONDONTWRITEBYTECODE=1, so
+# nothing new is written into the package.
+find "$APP/Contents/Resources" -name "__pycache__" -type d -prune -exec rm -rf {} + 2>/dev/null || true
+
 codesign --force --sign - "$APP"
 echo "built: $APP ($(du -sh "$APP" | cut -f1))"
