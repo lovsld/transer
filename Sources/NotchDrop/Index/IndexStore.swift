@@ -444,6 +444,37 @@ class IndexStore { // non-final: fix4test subclasses setChunks to inject failure
             .bind(4, nowEpoch()).bind(5, payload).run()
     }
 
+    /// S4 review 第 1 轮 必改 1：确认更换嵌入模型后，必须真的重建。
+    /// process 阶段的任务只为「刚拖入 / 刚扫描到」的文档排——已入库的文档
+    /// 没有任务，换模型后不会重新嵌入，旧文档从向量检索里消失。这里给每个
+    /// 缺目标模型向量的已入库文档排一个 process 任务（payload nil：process
+    /// 走已记录路径读文件）。任务进的是同一张持久 jobs 表：重启不丢、受每日
+    /// 预算限制（调度器到预算即暂停）、失败照常重试。已有目标模型向量的文档
+    /// 和已有 pending/running 任务的文档跳过，重复调用不会堆重复任务。
+    @discardableResult
+    func enqueueReembedJobs(forModel model: String) throws -> Int {
+        guard !model.isEmpty else { return 0 }
+        var ids: [String] = []
+        try db.stmt("""
+        SELECT DISTINCT c.doc_id FROM chunks c
+        WHERE NOT EXISTS (
+            SELECT 1 FROM chunks c2 JOIN vectors v ON v.chunk_id = c2.id
+            WHERE c2.doc_id = c.doc_id AND v.model = ?)
+          AND c.doc_id NOT IN (
+            SELECT doc_id FROM jobs
+            WHERE stage = 'process' AND state IN ('pending', 'running'))
+        """).bind(1, model).each { ids.append($0.string(0) ?? "") }
+        try db.transaction { db in
+            let payload: String? = nil
+            for id in ids {
+                try db.stmt("INSERT INTO jobs(doc_id,stage,state,attempts,next_at,payload) VALUES(?,?,?,0,?,?)")
+                    .bind(1, id).bind(2, "process").bind(3, "pending")
+                    .bind(4, nowEpoch()).bind(5, payload).run()
+            }
+        }
+        return ids.count
+    }
+
     /// S1 review#3: throws instead of swallowing — a failed transaction
     /// returns NO jobs (the old `try?` handed back the SELECT-phase rows
     /// even when the claim UPDATE rolled back, so the same job ran again

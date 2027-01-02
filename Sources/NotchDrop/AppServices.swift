@@ -273,6 +273,20 @@ final class AppServices {
         let newModel = gateway.provider("embedding").model
         if newModel != oldModel || newModel != vectors.currentModel {
             reloadMatrix(model: newModel)
+            // S4 review 第 1 轮 必改 1：确认换模型后必须真的重建——给每个
+            // 缺新模型向量的已入库文档排一个持久 process 任务（重启不丢、
+            // 受每日预算限制、失败照常重试）。本方法末尾的 scheduler
+            // trigger 会立刻开始跑。清空嵌入（newModel ""）没有向量可排，
+            // 跳过。「清空再填回同一模型」（newModel == oldModel）时数据库
+            // 里已有该模型的向量，reloadMatrix 会装回来，同样不用排。
+            if newModel != oldModel {
+                do {
+                    let n = try index.enqueueReembedJobs(forModel: newModel)
+                    debugLog("applySettings: enqueued \(n) re-embed jobs for model \(newModel)")
+                } catch {
+                    debugLog("applySettings: re-embed enqueue failed — \(error.localizedDescription)")
+                }
+            }
         }
         // Review #2: a settings change is an explicit event — it resurrects
         // failed jobs once (the user's per-job retry stays retryFailedJob).
