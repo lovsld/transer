@@ -7,7 +7,7 @@
 - Swift 侧不使用第三方依赖
 - 状态：**开发中，尚未达到日常可用**。请先看[当前状态与已知问题](#当前状态与已知问题)
 
-> 本文按 S4 设置部分合并后的 `main` 编写。
+> 本文按 S4 合并后的 `main` 编写。
 
 ## 目录
 
@@ -60,14 +60,12 @@
 
 阶段 1（转换与索引）和阶段 2（知识库窗口）的功能代码已经写完。目前在做 S1–S6 修复，目标是让各模块真正接通，再开始剪贴板等新功能。
 
-**S1、S2、S3 和 S4 的设置部分已合并，当前在做 S4 的打包部分。** 详情见 `docs/HANDOFF.md`。
+**S1–S4 已完成并合并，当前在做 S5。** 详情见 `docs/HANDOFF.md`。
 
 ### 影响使用的问题
 
 | 问题 | 计划 |
 |---|---|
-| 打包版缺少 markitdown，不能转换 Office 和 HTML | S4 |
-| 从 Finder 启动时，很可能找不到 Homebrew 安装的工具 | S4，待验证 |
 | 压缩包的深度限制不生效，大小限制在解压后才检查 | S5 |
 | OCR 每页最多 1200 token，长页可能被截断且没有提示 | S5 |
 | 本地转写没有传语言，中文和日文可能按英语处理 | S5，待验证 |
@@ -93,10 +91,10 @@ cd transer
 
 ```bash
 python3.13 -m venv engine/.venv
-engine/.venv/bin/pip install "markitdown[docx,xlsx,pptx]" trafilatura extract_msg beautifulsoup4
+engine/.venv/bin/pip install -r engine/requirements.txt
 ```
 
-目前没有固定版本的依赖清单，S4 会补上。
+依赖版本固定在 `engine/requirements.txt`。
 
 ### 4. 构建并检查引擎
 
@@ -384,8 +382,10 @@ swift build --sanitize=thread --scratch-path .build-tsan
 
 现状：
 - 只做本机临时签名，没有公证，不能直接分发。
-- 没有包含 markitdown（S4 修复）。
-- 下载的 Python 没有校验哈希（S4 修复）。
+- 应用约 305M，包含 `engine/requirements.txt` 里固定版本的依赖。
+- 下载的 Python 校验 SHA-256。
+- 用 `./scripts/smoke_app.sh` 检查打包结果：在最小 PATH 下转换 txt、html、docx、xlsx、pptx、pdf。
+- 从 Finder 双击启动后的完整流程还没有人工验证。
 
 ## 隐私与安全
 
@@ -409,8 +409,8 @@ swift build --sanitize=thread --scratch-path .build-tsan
 | S1 | 共用服务与入库调度 | 已完成 |
 | S2 | 队列恢复、引擎重启与取消 | 已完成 |
 | S3 | 重建、去重、回收站的数据安全 | 已完成 |
-| S4 | 设置入口、打包依赖、PATH | 进行中 |
-| S5 | 压缩包限制、OCR 截断、转写语言 | 未开始 |
+| S4 | 设置入口、打包依赖、PATH | 已完成 |
+| S5 | 压缩包限制、OCR 截断、转写语言 | 进行中 |
 | S6 | 拆分 `main.swift`、CI、文档修正 | 未开始 |
 
 ### 之后：功能阶段

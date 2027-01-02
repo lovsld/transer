@@ -7,12 +7,12 @@
 - 仓库：git@github.com:lovsld/transer.git（公开）
 - 产品：拖文件到 Mac 刘海 → 转成 Markdown → 进入本地知识库 → 搜索和提问。详见 README.md
 - 现在做的事：S1–S6 修复阶段。全部完成前不加新功能
-- 当前位置：S1、S2、S3 和 S4 设置部分已合并到 main，正在做 S4 打包部分
+- 当前位置：S1–S4 已合并到 main，正在做 S5
 
 | 分支 | 说明 |
 |---|---|
-| main | 含 S1（6e7dac1）、S2（683d044）、S3（35eadb7）、S4 设置部分（ca2094b） |
-| stage/s4-package | S4 打包部分，从最新 main 建立 |
+| main | 含 S1（6e7dac1）、S2（683d044）、S3（35eadb7）、S4（ca2094b、2bbf328） |
+| stage/s5-converters | S5 工作分支，从最新 main 建立 |
 
 开始前先 `git fetch`，确认远端是否已有更新的提交。有的话，以仓库里最新的 `docs/handoff/` 记录为准。
 
@@ -53,7 +53,7 @@
 
 分工：开发由 Product builder 做，测试由测试员做，Content lead 调度和复核。
 
-1. 开发：从最新 main 建 `stage/s4-package`，做 PLAN_S2_S6 第 5 节的 B（打包）。打包体积明显变大时先停下问用户。
+1. 开发：从最新 main 建 `stage/s5-converters`，做 PLAN_S2_S6 第 6 节。
 2. 测试：测已提交的版本，用独立的工作副本。
 3. 合并仍需用户确认。
 
@@ -73,11 +73,6 @@
 ## 6. 之后的阶段
 
 完整要求见 docs/WORK_GUIDE.md。这里只列容易忽略的重点。
-
-S4 设置与打包
-
-- build/vendor 只要存在 trafilatura 目录就会跳过安装，所以新增依赖后旧缓存不会更新。
-- 引擎通过 security 命令读取密钥，可能弹出授权框或超时，需要实测。
 
 S5 转换器
 
