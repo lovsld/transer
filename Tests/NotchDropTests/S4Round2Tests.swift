@@ -626,4 +626,39 @@ final class S4Round2Tests: XCTestCase {
         XCTAssertNotNil(o4.services)
         o4.services?.stopTrashAutoClean()
     }
+
+    // MARK: 合并前第 3 项 —— ~ 展开与相对路径拒绝
+
+    /// 设置页手填 "~/xxx" 旧写法按字面落盘：重启后 URL(fileURLWithPath:)
+    /// 把它当相对路径 → 打不开库。相对路径按当前目录解释，重启后同样
+    /// 不可靠。现在：~ 保存时展开为主目录；相对路径拒绝并提示；
+    /// 落盘绝对路径。
+    func testSaveAllExpandsTildeAndRejectsRelativePath() throws {
+        try SettingsStore.save(AppSettings())
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let c = SettingsWindowController()
+        // "~/xxx" → 保存时展开为绝对路径（目录不存在也行——首用创建）。
+        c.field(named: "library-dir")?.stringValue = "~/notchdrop-s4-tilde"
+        c.saveAll()
+        XCTAssertTrue(c.testResultLabel().contains("已保存"),
+                      "可展开的 ~ 路径必须正常保存：\(c.testResultLabel())")
+        XCTAssertEqual(SettingsStore.load().library_dir, home + "/notchdrop-s4-tilde",
+                       "~ 必须在保存时展开为主目录")
+        // 相对路径 → 拒绝并提示点名，不落盘。
+        c.field(named: "library-dir")?.stringValue = "relative/lib"
+        c.saveAll()
+        XCTAssertTrue(c.testResultLabel().contains("relative/lib"),
+                      "提示必须点名相对路径：\(c.testResultLabel())")
+        XCTAssertEqual(SettingsStore.load().library_dir, home + "/notchdrop-s4-tilde",
+                       "被拒绝的相对路径不得落盘")
+        // 单独的 "~" → 展开为主目录本身；主目录非空且不是库 → 按准入拒绝
+        // （与「选择」同一套检查），但落盘比较用的是展开后的路径。
+        c.field(named: "library-dir")?.stringValue = "~"
+        c.saveAll()
+        XCTAssertTrue(c.testResultLabel().contains("知识库")
+                      || c.testResultLabel().lowercased().contains("librar"),
+                      "单独的 ~ 展开后按准入检查给出可读理由：\(c.testResultLabel())")
+        XCTAssertEqual(SettingsStore.load().library_dir, home + "/notchdrop-s4-tilde",
+                       "被拒绝时不得落盘")
+    }
 }

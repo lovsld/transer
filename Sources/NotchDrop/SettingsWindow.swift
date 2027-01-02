@@ -342,8 +342,25 @@ final class SettingsWindowController {
         // （LibraryRecovery.validateLibraryChoice，共用函数）；被拒绝时
         // 整次保存中止——设置与钥匙串都不写，页面显示原因。留空（默认）、
         // 未改动、不存在的路径照常保存；未改动时不因现有库缺子目录拒绝。
-        let newLibDir = libraryDirField?.stringValue
+        //
+        // S4 合并前第 3 项：手填 "~/xxx" 旧写法按字面落盘，重启后
+        // URL(fileURLWithPath:) 把它当相对路径 → 打不开库；相对路径按
+        // 当前目录解释，重启后同样不可靠。现在：~ 展开为主目录；相对
+        // 路径拒绝并提示；落盘一律绝对路径。展开后的路径参与「是否改动」
+        // 比较——盘上已是同一绝对路径时不算改动。
+        let rawLibDir = libraryDirField?.stringValue
             .trimmingCharacters(in: .whitespaces) ?? s.library_dir
+        var newLibDir = rawLibDir
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if newLibDir == "~" {
+            newLibDir = home
+        } else if newLibDir.hasPrefix("~/") {
+            newLibDir = home + newLibDir.dropFirst(1)
+        }
+        if !newLibDir.isEmpty && !newLibDir.hasPrefix("/") {
+            testLabel.stringValue = Strings.libraryRelativePath(newLibDir)
+            return
+        }
         if newLibDir != s.library_dir && !newLibDir.isEmpty {
             if let reason = LibraryRecovery.validateLibraryChoice(of: URL(fileURLWithPath: newLibDir)) {
                 testLabel.stringValue = reason

@@ -144,6 +144,13 @@ enum Strings {
     static var newLibrary: String {
         pick("新建知识库…", "New library…")
     }
+    /// S4 合并前第 3 项：设置页手填的知识库位置是相对路径时的提示——
+    /// 相对路径按当前目录解释，重启后打不开库。
+    static func libraryRelativePath(_ path: String) -> String {
+        lang == .en
+            ? "The library location must be an absolute path: \(path) is relative — it would be resolved against the working directory and break after a restart. Type an absolute path, or use 「Choose…」."
+            : "知识库位置必须是绝对路径:\(path) 是相对路径——会按当前目录解释,重启后打不开库。请填写绝对路径,或用「选择…」。"
+    }
     /// S4 review 第 2 轮 应改 4：目标位于当前或记录过的知识库内部时的
     /// 拒绝理由——点名所在的知识库，说明库内不能再建库。
     static func libraryInsideLibrary(_ target: String, _ root: String) -> String {
