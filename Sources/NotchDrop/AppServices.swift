@@ -45,6 +45,12 @@ final class AppServices {
     /// — the assembly carries the notice (KB window banner) and every trash
     /// pass refuses to run until the file is readable again. nil normally.
     private(set) var settingsNotice: String?
+    /// S4 review 第 2 轮 应改 3：确认换模型后排重建任务失败的用户可见原因。
+    /// 旧写法只有 debugLog——矩阵已按新模型清空，文档从向量检索里消失
+    /// 而无从得知原因。知识库窗口经 onReembedNotice 显示（横幅），设置页
+    /// 经 refreshFromDisk 读取；之后任何一次保存成功重排即清除（重试）。
+    private(set) var reembedNotice: String?
+    var onReembedNotice: ((String?) -> Void)?
     let index: IndexStore
     let embCache: EmbeddingCache
     /// Resident matrix for the CURRENT embedding model, loaded from the
@@ -145,7 +151,10 @@ final class AppServices {
         // Carry the notice here; runTrashPass re-checks per pass, so a
         // fixed file re-enables cleanup without a restart.
         if case .corrupt(let reason) = SettingsStore.loadState() {
-            self.settingsNotice = Strings.settingsCorrupt(reason)
+            // S4 A2: 损坏时先备份再提示——不等用户点保存，检测到这里
+            // 就留下逐字节备份，提示文案指向它。
+            let backup = SettingsStore.backupCorruptIfNeeded()
+            self.settingsNotice = Strings.settingsCorrupt(reason, backupName: backup?.lastPathComponent)
             debugLog("AppServices: settings unreadable — \(reason); trash auto-clean paused")
         }
         // S3 item 5: hold the advisory lock on `.index/` for the life of the
@@ -241,7 +250,8 @@ final class AppServices {
         // S3 review 第 1 轮 必改 1: re-check the file after a save — the
         // notice clears as soon as settings.json decodes again.
         if case .corrupt(let reason) = SettingsStore.loadState() {
-            settingsNotice = Strings.settingsCorrupt(reason)
+            let backup = SettingsStore.backupCorruptIfNeeded()
+            settingsNotice = Strings.settingsCorrupt(reason, backupName: backup?.lastPathComponent)
         } else {
             settingsNotice = nil
         }
@@ -270,6 +280,33 @@ final class AppServices {
         if newModel != oldModel || newModel != vectors.currentModel {
             reloadMatrix(model: newModel)
         }
+        // S4 review 第 1 轮 必改 1：确认换模型后必须真的重建——给每个
+        // 缺新模型向量的已入库文档排一个持久 process 任务（重启不丢、
+        // 受每日预算限制、失败照常重试）。本方法末尾的 scheduler
+        // trigger 会立刻开始跑。清空嵌入（newModel ""）没有向量可排，
+        // 跳过。「清空再填回同一模型」（newModel == oldModel）时数据库
+        // 里已有该模型的向量，reloadMatrix 会装回来，同样不用排。
+        //
+        // S4 review 第 2 轮 应改 3：排任务失败要让用户看见并重试——失败
+        // 留下 reembedNotice（KB 窗口横幅 + 设置页），且只要提示还在，
+        // 之后每一次保存都重排一次（再次保存即可重试；这一步故意放在
+        // reloadMatrix 的 if 之外——同模型重存时外层条件为假，重排仍
+        // 要发生）。重排成功即清除。
+        if newModel != oldModel || reembedNotice != nil {
+            do {
+                let n = try index.enqueueReembedJobs(forModel: newModel)
+                debugLog("applySettings: enqueued \(n) re-embed jobs for model \(newModel)")
+                if reembedNotice != nil {
+                    reembedNotice = nil
+                    onReembedNotice?(nil)
+                }
+            } catch {
+                let msg = Strings.reembedEnqueueFailed(error.localizedDescription)
+                reembedNotice = msg
+                debugLog("applySettings: re-embed enqueue failed — \(error.localizedDescription)")
+                onReembedNotice?(msg)
+            }
+        }
         // Review #2: a settings change is an explicit event — it resurrects
         // failed jobs once (the user's per-job retry stays retryFailedJob).
         _ = index.resurrectFailedJobs()
@@ -286,6 +323,18 @@ final class AppServices {
                                               qos: .utility)
     func applySettingsOnBackground(_ s: AppSettings) {
         settingsQueue.async { [weak self] in self?.applySettings(s) }
+    }
+
+    /// S4 A7: approximate paid-embedding calls after an embedding-model
+    /// switch — total chunks minus what EmbeddingCache already holds for
+    /// the NEW model (the settings confirmation quotes this). Approximate
+    /// by design: stale cache entries for chunks that no longer exist make
+    /// the estimate slightly low, and the stored count is the ceiling of
+    /// real hits.
+    func estimateReembed(newModel: String) -> (chunks: Int, calls: Int) {
+        var chunks = 0
+        _ = try? index.db.stmt("SELECT COUNT(*) FROM chunks").each { chunks = $0.int(0) }
+        return (chunks, max(0, chunks - embCache.count(model: newModel)))
     }
 
     // MARK: trash auto-clean (S3 item 7)

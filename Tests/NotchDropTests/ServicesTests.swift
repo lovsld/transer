@@ -822,10 +822,26 @@ final class ServicesTests: XCTestCase {
             g.leave()
         }
         XCTAssertEqual(g.wait(timeout: .now() + 30), .success)
-        // Let the scheduler settle, then the doc must be indexed + searchable.
-        let deadline = Date().addingTimeInterval(10)
-        while let st = services.index.jobState(docId: "d1", stage: "process"),
-              st == "running" || st == "pending", Date() < deadline {
+        // S4 合并前第 1 项：等「全部重建任务结束」再断言，旧的 10 秒
+        // settle 不够了。换模型排任务（第 1 轮 必改 1）之后，风暴里被
+        // 认领的重建任务会先被 setChunks 抹掉向量、再因矩阵在它脚下
+        // 切换而被拒 → .retry 进 30–60 秒退避。旧循环只盯一个任务的
+        // 状态、10 秒截止：退避比它长，终查落进「抹掉未嵌回」的空窗，
+        // `dbIds.count > 0` 失败（1fe669f 单跑 7/10，main 0/5）。
+        // 现在测试自己排空队列：退避未到期的 pending 任务提前到期
+        // （测试侧拨钟，断言一条不动），到期的全部跑完，running 的
+        // 等到结束——终态断言观察的是重建的「全部结束」。
+        let drainDeadline = Date().addingTimeInterval(60)
+        while Date() < drainDeadline {
+            try? services.index.db.stmt(
+                "UPDATE jobs SET next_at=? WHERE stage='process' AND state='pending'")
+                .bind(1, Int(Date().timeIntervalSince1970)).run()
+            _ = services.indexer?.run()
+            var busy = false
+            _ = try? services.index.db.stmt(
+                "SELECT COUNT(*) FROM jobs WHERE stage='process' AND state IN ('pending','running')")
+                .each { busy = $0.int(0) > 0 }
+            if !busy { break }
             Thread.sleep(forTimeInterval: 0.02)
         }
         XCTAssertGreaterThan(queries.value, 0, "the vector side of search actually ran")

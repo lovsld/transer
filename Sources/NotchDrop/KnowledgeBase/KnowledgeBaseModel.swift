@@ -79,6 +79,12 @@ final class KnowledgeBaseModel {
     /// prompt instead of content (the old silent `:memory:` fallback is
     /// gone; the user sees WHY the library looks empty).
     var indexError: String?
+    /// S4 A9: 失败页出路（打开设置 / 选择知识库位置 / 新建知识库）与恢复
+    /// 失败原因。由 main.swift 接线；失败页在 indexError 非空时渲染。
+    var onOpenSettings: (() -> Void)?
+    var onChooseLibrary: (() -> Void)?
+    var onNewLibrary: (() -> Void)?
+    var recoveryError: String?
     /// S1: set by the app wiring — retry/restore route through the index
     /// scheduler so the re-enqueued job runs without waiting for the next
     /// external trigger.
@@ -93,6 +99,10 @@ final class KnowledgeBaseModel {
     /// not recreated — the window shows which ones (the old
     /// libraryDirsMissing array had no UI reader at all).
     var libraryNotice: String?
+    /// S4 review 第 2 轮 应改 3: the rebuild enqueue after an embedding-model
+    /// switch failed — the window shows why, and it clears when a later save
+    /// re-queues the jobs successfully.
+    var reembedNotice: String?
     /// Review #7: countsInFlight/lastCountsAt/pendingForceRefresh are only
     /// ever touched on the main thread (the entry hops through
     /// dispatchMain); a forced request arriving during an in-flight refresh

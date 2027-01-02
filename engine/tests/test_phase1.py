@@ -48,7 +48,10 @@ class TestProviderConfig(unittest.TestCase):
         self._env = {k: os.environ.pop(k, None) for k in
                      ("NOTCH_VISION_BASE_URL", "NOTCH_VISION_MODEL",
                       "NOTCH_VISION_KEY", "NOTCH_SUMMARY_BASE_URL",
-                      "NOTCH_SUMMARY_MODEL", "NOTCH_SUMMARY_KEY")}
+                      "NOTCH_SUMMARY_MODEL", "NOTCH_SUMMARY_KEY",
+                      # S4 A1: the harness may export the settings path
+                      # override; pop it so "see nothing" holds regardless.
+                      "NOTCH_SETTINGS_PATH")}
         providers.keychain_get = lambda account: None
         # Force settings load to see nothing: point at a missing file.
         self._path = providers.SETTINGS_PATH

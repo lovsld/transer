@@ -1885,7 +1885,28 @@ let controller = NotchController()
 controller.run()
 let kbWindow = KnowledgeBaseWindowController(model: kbModel)
 KnowledgeBaseWindowController.shared = kbWindow
-KnowledgeBaseMenu.install { kbWindow.show() }
+// S4 A4: hold the settings window controller — the status-bar "设置…" and the
+// env-var hook share ONE instance (the closures retain it), so repeated clicks
+// reuse the same window instead of stacking new ones.
+let settingsController = SettingsWindowController()
+KnowledgeBaseMenu.installMainMenu()
+KnowledgeBaseMenu.install(openKB: { kbWindow.show() },
+                          openSettings: { settingsController.show() })
+// S4 A9: the failure page's way out — open settings, or pick / create a
+// library location and retry the assembly in place (replaceModel swaps the
+// dead failure screen for the real window).
+// S4 review 第 1 轮 必改 3: recovery must also re-wire the notch — without
+// this the queue keeps the startup wiring's old-path offline writer and
+// every drop lands in the Output folder instead of the recovered library.
+kbModel.onOpenSettings = { settingsController.show() }
+kbModel.onChooseLibrary = {
+    presentLibraryPanel(model: kbModel, allowCreate: false,
+                        onRecovered: { _ in controller.rewireLibraryAfterRecovery() })
+}
+kbModel.onNewLibrary = {
+    presentLibraryPanel(model: kbModel, allowCreate: true,
+                        onRecovered: { _ in controller.rewireLibraryAfterRecovery() })
+}
 #if DEBUG
 if ProcessInfo.processInfo.environment["NOTCH_OPEN_KB"] != nil
     || ProcessInfo.processInfo.environment["NOTCH_KB_SHOT"] != nil {
@@ -1894,7 +1915,7 @@ if ProcessInfo.processInfo.environment["NOTCH_OPEN_KB"] != nil
 #endif
 
 if ProcessInfo.processInfo.environment["NOTCH_OPEN_SETTINGS"] != nil {
-    SettingsWindowController().show()
+    settingsController.show()
 }
 // Step S2 (建议并入): stop the engine when the app exits. Without this the
 // Python process was orphaned on every quit.

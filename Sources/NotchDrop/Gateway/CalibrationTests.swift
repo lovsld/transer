@@ -309,10 +309,9 @@ func runCalibrationtest() -> Int32 {
 
     let repOver = try! Calibrator.run(gateway: gwOver, index: idx, vectors: vsOver, store: store,
                                       inSource: .chunks(allChunks), outSamples: outSamples)
-    let defs = AppSettings()
     check("5 overlap → conservative defaults kept",
-          repOver.recommendedAskVectorThreshold == defs.ask_vector_threshold
-          && repOver.recommendedSearchMinCosine == defs.search_min_cosine)
+          repOver.recommendedAskVectorThreshold == AppSettings.defaultAskVectorThreshold
+          && repOver.recommendedSearchMinCosine == AppSettings.defaultSearchMinCosine)
     check("5 overlap warning present", repOver.warnings.contains { $0.contains("重叠") })
 
     // MARK: 6. small-sample warning
@@ -327,14 +326,14 @@ func runCalibrationtest() -> Int32 {
 
     // MARK: 7. uncalibrated model + resolved records
 
-    let thUncal = store.thresholds(for: "no-such-model")
+    let thUncal = store.thresholds(for: "no-such-model", settings: AppSettings())
     check("7 uncalibrated flag + defaults",
           !thUncal.calibrated
-          && thUncal.searchMinCosine == defs.search_min_cosine
-          && thUncal.askVectorThreshold == defs.ask_vector_threshold
-          && thUncal.askBM25Threshold == defs.ask_bm25_threshold)
-    let thLow = store.thresholds(for: "calib-low")
-    let thHigh = store.thresholds(for: "calib-high")
+          && thUncal.searchMinCosine == AppSettings.defaultSearchMinCosine
+          && thUncal.askVectorThreshold == AppSettings.defaultAskVectorThreshold
+          && thUncal.askBM25Threshold == AppSettings.defaultAskBM25Threshold)
+    let thLow = store.thresholds(for: "calib-low", settings: AppSettings())
+    let thHigh = store.thresholds(for: "calib-high", settings: AppSettings())
     check("7 calibrated flags + values match records",
           thLow.calibrated && thHigh.calibrated
           && thLow.searchMinCosine == repLow.recommendedSearchMinCosine

@@ -89,10 +89,21 @@ SETTINGS_PATH = os.path.expanduser(
     "~/Library/Application Support/NotchDrop/settings.json")
 
 
+def settings_path() -> str:
+    """S4 A1: NOTCH_SETTINGS_PATH overrides the default here and in Swift's
+    SettingsStore.url (which honors the same variable), so the app and the
+    engine never read different files — and tests point both at a temp dir
+    instead of the user's real settings."""
+    env = os.environ.get("NOTCH_SETTINGS_PATH")
+    if env:
+        return env
+    return SETTINGS_PATH
+
+
 def load_settings() -> dict:
     try:
         import json as _json
-        with open(SETTINGS_PATH) as f:
+        with open(settings_path()) as f:
             return _json.load(f)
     except Exception:
         return {}
