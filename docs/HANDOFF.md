@@ -7,12 +7,12 @@
 - 仓库：git@github.com:lovsld/transer.git（公开）
 - 产品：拖文件到 Mac 刘海 → 转成 Markdown → 进入本地知识库 → 搜索和提问。详见 README.md
 - 现在做的事：S1–S6 修复阶段。全部完成前不加新功能
-- 当前位置：S1、S2、S3 已合并到 main，下一阶段 S4
+- 当前位置：S1、S2、S3 和 S4 设置部分已合并到 main，正在做 S4 打包部分
 
 | 分支 | 说明 |
 |---|---|
-| main | 含 S1（6e7dac1）、S2（683d044）、S3（35eadb7） |
-| stage/s4-settings | S4 工作分支，从最新 main 建立 |
+| main | 含 S1（6e7dac1）、S2（683d044）、S3（35eadb7）、S4 设置部分（ca2094b） |
+| stage/s4-package | S4 打包部分，从最新 main 建立 |
 
 开始前先 `git fetch`，确认远端是否已有更新的提交。有的话，以仓库里最新的 `docs/handoff/` 记录为准。
 
@@ -51,18 +51,11 @@
 
 ## 4. 下一步
 
-如果你是开发会话
+分工：开发由 Product builder 做，测试由测试员做，Content lead 调度和复核。
 
-1. 从最新 main 建 `stage/s4-settings`，跑一次 ./scripts/test_all.sh 作为基线。
-2. S4 分两批。先做 PLAN_S2_S6 第 5 节的 A（设置），推送后停下等 review；B（打包）之后做。
-3. 每个缺陷先写会失败的测试；修完把旧缺陷放回去，确认测试变红。
-4. 写 docs/handoff/s4.md，推送，报告提交号，停下。
-
-如果你是 review 会话
-
-1. 用 `git diff origin/main..origin/stage/s4-settings` 审查。
-2. 对照验收标准，检查测试是否真的走到目标路径。
-3. 给出结论：通过，或「必改」「应改」「小问题」清单。
+1. 开发：从最新 main 建 `stage/s4-package`，做 PLAN_S2_S6 第 5 节的 B（打包）。打包体积明显变大时先停下问用户。
+2. 测试：测已提交的版本，用独立的工作副本。
+3. 合并仍需用户确认。
 
 ## 5. S1 已确认没问题的部分
 

@@ -7,7 +7,7 @@
 - Swift 侧不使用第三方依赖
 - 状态：**开发中，尚未达到日常可用**。请先看[当前状态与已知问题](#当前状态与已知问题)
 
-> 本文按 S3 合并后的 `main` 编写。
+> 本文按 S4 设置部分合并后的 `main` 编写。
 
 ## 目录
 
@@ -60,14 +60,12 @@
 
 阶段 1（转换与索引）和阶段 2（知识库窗口）的功能代码已经写完。目前在做 S1–S6 修复，目标是让各模块真正接通，再开始剪贴板等新功能。
 
-**S1、S2、S3 已完成并合并，当前在做 S4。** 详情见 `docs/HANDOFF.md`。
+**S1、S2、S3 和 S4 的设置部分已合并，当前在做 S4 的打包部分。** 详情见 `docs/HANDOFF.md`。
 
 ### 影响使用的问题
 
 | 问题 | 计划 |
 |---|---|
-| 有意删除或移动知识库后，应用拒绝启动，界面上没有改位置的入口 | S4 |
-| 设置窗口没有正常入口，也不能配置问答和嵌入模型 | S4 |
 | 打包版缺少 markitdown，不能转换 Office 和 HTML | S4 |
 | 从 Finder 启动时，很可能找不到 Homebrew 安装的工具 | S4，待验证 |
 | 压缩包的深度限制不生效，大小限制在解压后才检查 | S5 |
@@ -139,13 +137,7 @@ brew install poppler ffmpeg whisper-cpp yt-dlp pandoc
 
 位置：`~/Library/Application Support/NotchDrop/settings.json`。没有这个文件时全部使用默认值，缺少的字段也会用默认值。
 
-设置窗口目前只能这样打开，而且按钮可能没有反应（S4 修复）：
-
-```bash
-NOTCH_OPEN_SETTINGS=1 .build/debug/NotchDrop
-```
-
-窗口里只有视觉、转写和总结。问答与嵌入模型需要手动写进文件：
+从状态栏菜单的「设置…」打开。可以配置对话、嵌入、视觉、转写（本地或云端）、总结、每日预算、回收站天数和知识库位置。也可以直接编辑文件：
 
 ```json
 {
@@ -157,14 +149,14 @@ NOTCH_OPEN_SETTINGS=1 .build/debug/NotchDrop
 }
 ```
 
-手动修改后需要重启应用。接口需兼容 OpenAI 格式，`base_url` 通常以 `/v1` 结尾。
+在设置窗口里保存立即生效，知识库位置要重启后生效；手动改文件后需要重启应用。接口需兼容 OpenAI 格式，`base_url` 通常以 `/v1` 结尾。
 
 | 字段 | 默认 | 作用 |
 |---|---|---|
 | `chat` | 空 | 入库时的 AI 整理，以及提问 |
 | `embedding` | 空 | 向量检索和疑似重复检测 |
 | `vision` | 空 | 图片和扫描版 PDF 的 OCR |
-| `transcribe` | `mode` 见下方说明 | `local` 用 whisper，`cloud` 用云端接口 |
+| `transcribe` | `mode` 为 `local` | `local` 用 whisper，`cloud` 用云端接口；`cloud` 但没填地址时按 `local` 处理 |
 | `summary`、`summarize` | 空、`false` | 在转换结果末尾追加总结 |
 | `library_dir` | 空 | 知识库目录，空则用 `~/NotchDropLibrary` |
 | `output_mode` | `library` | `file` 表示只输出 Markdown，不入库 |
@@ -177,9 +169,9 @@ NOTCH_OPEN_SETTINGS=1 .build/debug/NotchDrop
 
 容易踩的坑：
 - **费用**：使用收费接口时，请设置每日上限。
-- **转写模式**：没有设置文件时按 `local` 处理；但通过设置窗口保存后，会写入默认值 `cloud`。请明确写出 `mode`。
-- **当前不生效的字段**：`output_dir`、`ask_vector_threshold`、`ask_bm25_threshold`、`search_min_cosine`。后三个实际使用标定结果，没有标定时用内置默认值。
-- **更换嵌入模型**：已有文档需要重建索引，才能重新进入向量检索。
+- **检索阈值**：`ask_vector_threshold`、`ask_bm25_threshold`、`search_min_cosine` 写了就优先使用；没写时用标定结果，没有标定时用内置默认值。
+- **更换嵌入模型**：在设置窗口更换时会提示大致调用量，确认后自动重建，受每日预算限制。手动改文件不会自动重建。
+- **知识库位置**：只接受空文件夹、不存在的路径或已有的知识库；知识库内部的目录会被拒绝。
 
 ### 密钥
 
@@ -203,6 +195,7 @@ security add-generic-password -U -s io.lovsld.notchdrop -a chat-key -w
 | `NOTCH_SUMMARY_BASE_URL`、`_MODEL`、`_KEY` | 总结模型，规则同上 |
 | `NOTCH_DEBUG_LOG` | 输出调试日志到 stderr |
 | `NOTCH_OPEN_SETTINGS` | 启动时打开设置窗口 |
+| `NOTCH_SETTINGS_PATH` | 设置文件路径，应用和引擎共用 |
 | `NOTCH_OPEN_KB`、`NOTCH_KB_*` | 截图和自动化，仅调试版可用 |
 
 ## 数据存放位置
