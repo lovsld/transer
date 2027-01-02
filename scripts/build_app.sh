@@ -63,11 +63,25 @@ if [ ! -x "$PBS/python/bin/python3" ]; then
   tar xzf "$PBS/cpython.tar.gz" -C "$PBS"   # extracts to python/
   rm "$PBS/cpython.tar.gz"
 fi
+# S4 B2: the vendor cache goes stale on the requirements.txt HASH and on the
+# Python version — the old check (does build/vendor/trafilatura exist?) never
+# noticed a changed requirements file or a new interpreter, and installed an
+# unpinned three-package set. Install into a TEMPORARY directory and swap on
+# success: a failed install leaves the previous vendor intact.
 VENDOR="$ROOT/build/vendor"
-if [ ! -d "$VENDOR/trafilatura" ]; then
-  echo "vendoring engine deps (first time)…"
-  "$PBS/python/bin/python3" -m pip install --quiet --target "$VENDOR" \
-    trafilatura extract_msg beautifulsoup4
+STAMP="$ROOT/build/vendor.stamp"
+REQ_SHA=$(shasum -a 256 "$ROOT/engine/requirements.txt" | cut -d' ' -f1)
+PY_ACTUAL=$("$PBS/python/bin/python3" -c 'import sys; print(sys.version.split()[0])')
+if [ -d "$VENDOR" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP" 2>/dev/null)" = "$REQ_SHA:$PY_ACTUAL" ]; then
+  echo "vendor cache up to date ($REQ_SHA / $PY_ACTUAL)"
+else
+  echo "vendoring engine deps from requirements.txt (stale: hash=$REQ_SHA python=$PY_ACTUAL)…"
+  rm -rf "$VENDOR.tmp"
+  "$PBS/python/bin/python3" -m pip install --quiet --target "$VENDOR.tmp" \
+    -r "$ROOT/engine/requirements.txt"
+  rm -rf "$VENDOR"
+  mv "$VENDOR.tmp" "$VENDOR"
+  echo "$REQ_SHA:$PY_ACTUAL" > "$STAMP"
 fi
 rm -rf "$APP/Contents/Resources/python"
 rm -rf "$APP/Contents/Resources/python.tmp"
