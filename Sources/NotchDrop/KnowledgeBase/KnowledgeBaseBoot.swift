@@ -57,7 +57,9 @@ func presentLibraryPanel(model: KnowledgeBaseModel, allowCreate: Bool) {
     panel.prompt = allowCreate ? "新建" : "选择"
     panel.begin { resp in
         guard resp == .OK, let url = panel.url else { return }
-        let outcome = LibraryRecovery.pointLibrary(to: url)
+        // S4 review 第 1 轮 必改 2: the「新建」variant creates the library
+        // structure in the chosen folder; the「选择」variant validates it.
+        let outcome = LibraryRecovery.pointLibrary(to: url, explicitNew: allowCreate)
         if let services = outcome.services {
             let newModel = makeKnowledgeBaseModel(services: services)
             wireIndexingToKB(services: services, model: newModel)

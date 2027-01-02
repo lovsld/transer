@@ -144,6 +144,13 @@ enum Strings {
     static var newLibrary: String {
         pick("新建知识库…", "New library…")
     }
+    /// S4 review 第 1 轮 必改 2：「选择知识库位置」选到非空且不是知识库的
+    /// 目录时的拒绝理由。
+    static func libraryNotAKnowledgeBase(_ path: String) -> String {
+        lang == .en
+            ? "Not a library directory: \(path). It is not empty and holds no library folders — choose an empty folder or an existing library, or use 「New library」."
+            : "不是知识库目录:\(path)。它既不为空、里面也没有知识库目录——请选择空文件夹或已有的知识库,或改用「新建知识库」。"
+    }
     /// The settings-page hint for the library-location field (S4 A9).
     static var libraryDirHint: String {
         pick("留空 = 默认 ~/NotchDropLibrary;修改后重启生效,库被移走时可在失败页直接改",

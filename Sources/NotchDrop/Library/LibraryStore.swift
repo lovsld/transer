@@ -62,10 +62,17 @@ final class LibraryStore {
         case moved
     }
 
+    /// The six top-level directories that make a root a library. ensureDirs
+    /// and the S4 review 第 1 轮 必改 2 validation share this one list.
+    var structureDirs: [URL] { [inbox, library, topics, archiveDir, trash, indexDir] }
+
     @discardableResult
-    func ensureDirs() throws -> EnsureDirsResult {
+    /// - Parameter forceCreate: S4 review 第 1 轮 必改 2 — the user explicitly
+    ///   pressed 「新建知识库」: create the structure inside the chosen folder
+    ///   even when it exists (and even when it holds other files).
+    func ensureDirs(forceCreate: Bool = false) throws -> EnsureDirsResult {
         let fm = FileManager.default
-        let dirs = [inbox, library, topics, archiveDir, trash, indexDir]
+        let dirs = structureDirs
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue else {
             // 必改 4: a remembered root that is gone is a MOVE, not a first
@@ -74,8 +81,25 @@ final class LibraryStore {
             for d in dirs { try fm.createDirectory(at: d, withIntermediateDirectories: true) }
             return .created
         }
+        if forceCreate {
+            for d in dirs { try fm.createDirectory(at: d, withIntermediateDirectories: true) }
+            return .created
+        }
         let gone = dirs.filter { !fm.fileExists(atPath: $0.path) }.map(\.lastPathComponent)
-        return gone.isEmpty ? .alreadyThere : .missing(gone)
+        if gone.isEmpty { return .alreadyThere }
+        // S4 review 第 1 轮 必改 2: an EMPTY (ignoring .DS_Store) folder that
+        // was never recorded is a first use — the user picked or created an
+        // empty directory (「选择知识库位置…」/「新建」面板，或设置页填了空
+        // 文件夹后重启)。旧写法把它当 .missing：子目录一个不建，面板里新建
+        // 的库残缺，界面还提示「可能卷宗已卸载」。记录过的空目录仍按缺失
+        // 处理——那是卸载后挂载点的形状，在挂载点上建空库会盖住真库。
+        let entries = ((try? fm.contentsOfDirectory(atPath: root.path)) ?? ["\0"])
+            .filter { $0 != ".DS_Store" }
+        if entries.isEmpty && !LibraryRegistry.isRemembered(root.path) {
+            for d in dirs { try fm.createDirectory(at: d, withIntermediateDirectories: true) }
+            return .created
+        }
+        return .missing(gone)
     }
 
     /// S3: create ONE directory that a specific operation needs, without

@@ -145,4 +145,79 @@ final class S4Round1Tests: XCTestCase {
         XCTAssertEqual(pending, 0, "取消后不得有排队的重建任务")
         XCTAssertEqual(count(db, "SELECT COUNT(*) FROM vectors WHERE model='m3'"), 0)
     }
+
+    // MARK: 必改 2 —— 「新建知识库」建出来的必须是完整库
+
+    /// 空目录且从没记录过 → 按首次使用创建全部子目录。
+    /// 旧写法：空文件夹已经存在 → 走 .missing 分支，子目录一个不建，
+    /// 界面提示「子目录缺失，可能卷宗已卸载」——面板里新建的库是残缺的。
+    func testEnsureDirsCreatesStructureInEmptyUnrememberedFolder() throws {
+        let empty = dir.appendingPathComponent("emptylib")
+        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        let store = LibraryStore(root: empty)
+        let result = try store.ensureDirs()
+        guard case .created = result else {
+            return XCTFail("空目录且没记录过应按首次使用创建，实际：\(result)")
+        }
+        for d in [store.inbox, store.library, store.topics, store.archiveDir,
+                  store.trash, store.indexDir] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: d.path),
+                          "新建后 \(d.lastPathComponent) 必须存在")
+        }
+    }
+
+    /// 记录过的空目录（可能是卸载后的挂载点）在启动时仍按缺失处理——
+    /// 在挂载点上建空库会盖住卷里的真库。
+    func testRememberedEmptyFolderIsStillMissingAtStartup() throws {
+        let empty = dir.appendingPathComponent("mountpoint")
+        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        LibraryRegistry.remember(empty.path)
+        let store = LibraryStore(root: empty)
+        let result = try store.ensureDirs()
+        guard case .missing(let gone) = result else {
+            return XCTFail("记录过的空目录仍应判缺失，实际：\(result)")
+        }
+        XCTAssertEqual(gone.count, 6)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.inbox.path),
+                       "缺失分支不得创建任何子目录")
+    }
+
+    /// 用户明确点「新建知识库」→ 选定的文件夹里建出完整结构并组装成功。
+    /// 文件夹里先放一个用户自己的文件——「新建」不看已有内容，照样建库；
+    /// 这一条同时钉住 ensureDirs(forceCreate:)（空目录会被「空且没记录过」
+    /// 分支盖住，非空才只有 forceCreate 能建）。
+    func testPointLibraryExplicitNewCreatesACompleteLibrary() throws {
+        let newRoot = dir.appendingPathComponent("newlib")
+        try FileManager.default.createDirectory(at: newRoot, withIntermediateDirectories: true)
+        try "mine".write(to: newRoot.appendingPathComponent("notes.txt"),
+                         atomically: true, encoding: .utf8)
+        let outcome = LibraryRecovery.pointLibrary(to: newRoot, explicitNew: true)
+        XCTAssertNil(outcome.error)
+        XCTAssertNotNil(outcome.services)
+        let store = LibraryStore(root: newRoot)
+        for d in [store.inbox, store.library, store.topics, store.archiveDir,
+                  store.trash, store.indexDir] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: d.path),
+                          "新建后 \(d.lastPathComponent) 必须存在")
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newRoot.appendingPathComponent("notes.txt").path),
+                      "用户已有的文件不得被动")
+        XCTAssertEqual(SettingsStore.load().library_dir, newRoot.path)
+    }
+
+    /// 「选择知识库位置」选到非空且不是知识库的目录 → 拒绝并说明，不落盘。
+    func testPointLibrarySelectRejectsNonEmptyNonLibraryDirectory() throws {
+        let other = dir.appendingPathComponent("random")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        try "notes".write(to: other.appendingPathComponent("notes.txt"),
+                          atomically: true, encoding: .utf8)
+        let outcome = LibraryRecovery.pointLibrary(to: other)
+        XCTAssertNil(outcome.services, "非空且不是知识库的目录必须被拒绝")
+        XCTAssertNotNil(outcome.error)
+        // 文案中英文随系统语言（测试进程可能是 en）——两边都认。
+        XCTAssertTrue(outcome.error?.contains("知识库") == true
+                      || outcome.error?.lowercased().contains("library") == true,
+                      "报错必须可读并说明原因：\(outcome.error ?? "")")
+        XCTAssertEqual(SettingsStore.load().library_dir, "", "被拒绝的选择不得落盘")
+    }
 }
