@@ -279,4 +279,37 @@ final class S4Round1Tests: XCTestCase {
         XCTAssertTrue(docPath?.hasPrefix(services.lib.library.path) == true,
                       "文档必须已移入 library/，实际：\(docPath ?? "?")")
     }
+
+    // MARK: 必改 4 —— 设置窗口每次显示都从磁盘重读，不得用启动时的旧值覆盖
+
+    /// 设置窗口在启动时创建一次并复用（A4）；字段只在 init 填充。
+    /// 失败页选了新位置后打开设置点保存，旧写法把 library_dir 写回旧路径，
+    /// 下次启动又失败。现在：外部改设置 → show → save，外部改动保留。
+    func testShowRereadsSettingsFromDisk() throws {
+        var s = AppSettings()
+        s.library_dir = dir.appendingPathComponent("oldlib").path
+        s.embedding.model = "m1"
+        s.daily_call_limit = 7
+        s.trash_retention_days = 12
+        try SettingsStore.save(s)
+        let c = SettingsWindowController()
+        XCTAssertEqual(c.field(named: "library-dir")?.stringValue,
+                       dir.appendingPathComponent("oldlib").path)
+
+        // 外部改动（失败页原地恢复就是把新位置落盘）。
+        s.library_dir = dir.appendingPathComponent("newlib").path
+        s.embedding.model = "m2"
+        s.trash_retention_days = 30
+        try SettingsStore.save(s)
+
+        c.reembedGate = { _ in true }   // 无 NSAlert；外部已把模型改成 m2
+        c.show()
+        c.saveAll()
+        let after = SettingsStore.load()
+        XCTAssertEqual(after.library_dir, dir.appendingPathComponent("newlib").path,
+                       "外部改动不得被启动时的旧值覆盖")
+        XCTAssertEqual(after.embedding.model, "m2")
+        XCTAssertEqual(after.trash_retention_days, 30)
+        XCTAssertEqual(after.daily_call_limit, 7, "未动的字段保持外部值")
+    }
 }

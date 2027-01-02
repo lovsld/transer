@@ -37,23 +37,25 @@ final class SettingsWindowController {
 
     init() {
         window.title = "NotchDrop 设置"
-        let s = SettingsStore.load()
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.spacing = 10
         stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
 
-        for (display, account, cfg) in [("视觉", "vision", s.vision), ("转写", "transcribe", s.transcribe),
-                                        ("总结", "summary", s.summary), ("对话", "chat", s.chat),
-                                        ("嵌入", "embedding", s.embedding)] {
+        // S4 review 第 1 轮 必改 4: fields start EMPTY and are filled by
+        // refreshFromDisk() — the values no longer live only in init, so
+        // show() can reload them from disk (see refreshFromDisk).
+        for (display, account) in [("视觉", "vision"), ("转写", "transcribe"),
+                                   ("总结", "summary"), ("对话", "chat"),
+                                   ("嵌入", "embedding")] {
             let row = NSStackView()
             row.orientation = .horizontal
             row.spacing = 6
             let title = NSTextField(labelWithString: display)
             title.font = .boldSystemFont(ofSize: 12)
-            let base = NSTextField(string: cfg.base_url)
-            let modelField = NSTextField(string: cfg.model)
-            let key = NSSecureTextField(string: Keychain.get("\(account)-key") ?? "")
+            let base = NSTextField(string: "")
+            let modelField = NSTextField(string: "")
+            let key = NSSecureTextField(string: "")
             for f in [base, modelField] { f.placeholderString = "base url / model" }
             key.placeholderString = "api key(钥匙串)"
             row.addArrangedSubview(title)
@@ -61,7 +63,6 @@ final class SettingsWindowController {
             if account == "transcribe" {
                 let mode = NSPopUpButton()
                 mode.addItems(withTitles: ["local", "cloud"])
-                mode.selectItem(withTitle: cfg.mode)
                 transcribeMode = mode
                 row.addArrangedSubview(mode)
             }
@@ -79,9 +80,9 @@ final class SettingsWindowController {
         budgetRow.spacing = 6
         let budgetTitle = NSTextField(labelWithString: "每日预算")
         budgetTitle.font = .boldSystemFont(ofSize: 12)
-        dailyCallField = NSTextField(string: s.daily_call_limit > 0 ? String(s.daily_call_limit) : "")
+        dailyCallField = NSTextField(string: "")
         dailyCallField.placeholderString = "调用次数(0=不限)"
-        dailyTokenField = NSTextField(string: s.daily_token_limit > 0 ? String(s.daily_token_limit) : "")
+        dailyTokenField = NSTextField(string: "")
         dailyTokenField.placeholderString = "token 数(0=不限)"
         budgetRow.addArrangedSubview(budgetTitle)
         budgetRow.addArrangedSubview(dailyCallField)
@@ -93,7 +94,7 @@ final class SettingsWindowController {
         trashRow.spacing = 6
         let trashTitle = NSTextField(labelWithString: "回收站保留")
         trashTitle.font = .boldSystemFont(ofSize: 12)
-        trashDaysField = NSTextField(string: String(s.trash_retention_days))
+        trashDaysField = NSTextField(string: "")
         trashDaysField.placeholderString = "天数"
         trashRow.addArrangedSubview(trashTitle)
         trashRow.addArrangedSubview(trashDaysField)
@@ -106,7 +107,7 @@ final class SettingsWindowController {
         libRow.spacing = 6
         let libTitle = NSTextField(labelWithString: "知识库位置")
         libTitle.font = .boldSystemFont(ofSize: 12)
-        libraryDirField = NSTextField(string: s.library_dir)
+        libraryDirField = NSTextField(string: "")
         libraryDirField.placeholderString = "~/NotchDropLibrary(留空=默认)"
         let libPick = NSButton(title: "选择…", target: self, action: #selector(pickLibraryDir))
         libRow.addArrangedSubview(libTitle)
@@ -120,7 +121,6 @@ final class SettingsWindowController {
         stack.addArrangedSubview(libHint)
 
         summarizeCheck = NSButton(checkboxWithTitle: "输出追加总结", target: nil, action: nil)
-        summarizeCheck.state = s.summarize ? .on : .off
         stack.addArrangedSubview(summarizeCheck)
 
         let test = NSButton(title: "连通性测试", target: self, action: #selector(testAll))
@@ -142,10 +142,36 @@ final class SettingsWindowController {
         calRow.addArrangedSubview(calLabel)
         calRow.addArrangedSubview(cal)
         stack.addArrangedSubview(calRow)
-        refreshCalLabel()
 
+        refreshFromDisk()
         window.contentView = stack
         stack.frame = window.contentView!.bounds
+    }
+
+    /// S4 review 第 1 轮 必改 4: re-read EVERY field from disk. The controller
+    /// is created ONCE at startup and reused (S4 A4); when the fields were
+    /// only filled in init, an in-place library recovery (or any external
+    /// settings change — the CLI `settings` path, another NotchDrop run) was
+    /// silently overwritten by the stale startup values on the next save:
+    /// `library_dir` went back to the old path and the next launch failed
+    /// again. init and show() both go through this one method.
+    func refreshFromDisk() {
+        let s = SettingsStore.load()
+        for row in rows {
+            let cfg = ModelGateway.settings(for: row.account, in: s)
+            row.base.stringValue = cfg.base_url
+            row.model.stringValue = cfg.model
+            if row.account == "transcribe" {
+                transcribeMode?.selectItem(withTitle: cfg.mode)
+            }
+            row.key.stringValue = Keychain.get("\(row.account)-key") ?? ""
+        }
+        dailyCallField.stringValue = s.daily_call_limit > 0 ? String(s.daily_call_limit) : ""
+        dailyTokenField.stringValue = s.daily_token_limit > 0 ? String(s.daily_token_limit) : ""
+        trashDaysField.stringValue = String(s.trash_retention_days)
+        libraryDirField.stringValue = s.library_dir
+        summarizeCheck.state = s.summarize ? .on : .off
+        refreshCalLabel()
     }
 
     /// "未标定" / "已标定(时间)" for the CURRENT embedding model.
@@ -209,6 +235,10 @@ final class SettingsWindowController {
     }
 
     func show() {
+        // S4 review 第 1 轮 必改 4: the window is created once at startup —
+        // reload from disk on EVERY show so external changes are visible
+        // and a save cannot write the stale startup values back.
+        refreshFromDisk()
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
