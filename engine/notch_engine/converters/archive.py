@@ -64,15 +64,21 @@ def _recurse(path: str, opts: dict, budget: Budget) -> str:
         # on with the next one.
         raise Cancelled()
     kind = ext_kind(path)
+    # S5 item 3: every skip/fail line names the member by its path INSIDE
+    # the archive (opts["_rel"], set by the dispatcher), never by the temp
+    # directory's full path — the user cannot tell which file inside the
+    # archive a "/tmp/notchdrop_arch_XXXX/…" line refers to. A converter's
+    # own error text may still carry the absolute path; it is scrubbed here.
+    rel = opts.get("_rel") or path
     if kind == "unknown":
-        return f"[skip: unknown type {path}]"
+        return f"[skip: unknown type {rel}]"
     depth = opts.get("_depth", 0)
     # S5 item 2: byte charging moved to the PRODUCERS — streaming extraction
     # and mail-attachment writes charge the bytes they actually put on disk
     # (the archive's declared sizes are never consulted). _recurse guards
     # the file-count quota and the depth cap here.
     if not budget.charge_file():
-        return f"[skip: {path} file count budget]"
+        return f"[skip: {rel} file count budget]"
     # S5 item 1: the depth cap stops NESTING — a container member (archive or
     # mail, the two kinds that recurse into other members) at or beyond the
     # cap is not opened. Plain members (text, office, images…) at that depth
@@ -81,7 +87,7 @@ def _recurse(path: str, opts: dict, budget: Budget) -> str:
     # content. (The first cut gated every kind, which made the deepest
     # opened level convert nothing.)
     if depth >= budget.max_depth and kind in ("archive", "mail"):
-        return f"[skip: {path} at max depth]"
+        return f"[skip: {rel} at max depth]"
     sub = dict(opts)
     sub["_budget"] = budget
     # The dispatched converter's OWN depth is the member's depth (a member at
@@ -91,11 +97,14 @@ def _recurse(path: str, opts: dict, budget: Budget) -> str:
     sub["_depth"] = depth
     fn = REGISTRY.get(kind)
     if fn is None:
-        return f"[skip: no converter for {kind}]"
+        return f"[skip: {rel} — no converter for {kind}]"
     try:
         return fn(path, sub, lambda f: None)
     except ConverterError as e:
-        return f"[fail: {path}: {e}]"
+        msg = str(e)
+        if rel != path:
+            msg = msg.replace(path, rel)
+        return f"[fail: {rel}: {msg}]"
 
 
 # S5 item 2: extraction reads and writes in bounded blocks, charging every
@@ -232,6 +241,7 @@ def archive(target: str, options: dict, progress) -> str:
             sub = dict(options)
             sub["_budget"] = budget
             sub["_depth"] = depth + 1
+            sub["_rel"] = rel          # S5 item 3: name it as it sits in here
             parts.append(f"--- {rel} ---\n" + _recurse(m, sub, budget))
         return "\n\n".join(parts)
     finally:
@@ -268,6 +278,7 @@ def mail(target: str, options: dict, progress) -> str:
                 sub = dict(options)
                 sub["_budget"] = budget
                 sub["_depth"] = depth + 1
+                sub["_rel"] = name     # S5 item 3
                 parts.append(f"--- {name} ---\n" + _recurse(p, sub, budget))
         finally:
             shutil.rmtree(tmpd, ignore_errors=True)
@@ -304,6 +315,7 @@ def mail(target: str, options: dict, progress) -> str:
             sub = dict(options)
             sub["_budget"] = budget
             sub["_depth"] = depth + 1
+            sub["_rel"] = fn           # S5 item 3
             parts.append(f"--- {fn} ---\n" + _recurse(p, sub, budget))
     finally:
         shutil.rmtree(tmpd, ignore_errors=True)
