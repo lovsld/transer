@@ -42,4 +42,15 @@ final class S4PackageTests: XCTestCase {
         let noVendor = EngineClient.engineEnvironment(existing: [:], vendor: nil)
         XCTAssertNil(noVendor["PYTHONPATH"], "开发 venv 路径：没有 vendor 时不设 PYTHONPATH")
     }
+
+    /// S4 B5：Python 不得往包里写 __pycache__——实测上一版缓存的
+    /// Python 里积累了 9M 的 .pyc（151 处），包内写缓存还会弄脏
+    /// 临时签名。对开发与打包两条路径都要生效。
+    func testEngineEnvironmentSetsNoBytecode() {
+        let env = EngineClient.engineEnvironment(existing: [:], vendor: "/x/_vendor")
+        XCTAssertEqual(env["PYTHONDONTWRITEBYTECODE"], "1", "B5：包内运行不写 __pycache__")
+        let noVendor = EngineClient.engineEnvironment(existing: [:], vendor: nil)
+        XCTAssertEqual(noVendor["PYTHONDONTWRITEBYTECODE"], "1",
+                       "B5 对开发与打包两条路径都要生效")
+    }
 }

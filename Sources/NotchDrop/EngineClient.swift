@@ -204,6 +204,7 @@ final class EngineClient {
             parts.append(dir)
         }
         env["PATH"] = parts.joined(separator: ":")
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         if let vendor { env["PYTHONPATH"] = vendor }
         return env
     }
