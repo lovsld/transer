@@ -54,12 +54,28 @@ rm -rf "$APP/Contents/Resources/engine/tests"
 # build/pythons; vendored pip packages under build/vendor (installed once).
 PYVER=3.13.0
 PYTAG=20241016
+# S4 B3: official SHA-256 of cpython-3.13.0+20241016-aarch64-apple-darwin-
+# install_only.tar.gz — taken from the .sha256 asset of the SAME GitHub
+# release (astral-sh/python-build-standalone tag 20241016, fetched
+# 2027-01-02). Pinned here, not fetched at build time: a changed or broken
+# remote must not silently change what we install.
+PBS_SHA=31397953849d275aa2506580f3fa1cb5a85b6a3d392e495f8030e8b6412f5556
 PBS="$ROOT/build/pythons"
 mkdir -p "$PBS"
 if [ ! -x "$PBS/python/bin/python3" ]; then
   echo "fetching python-build-standalone ${PYVER}…"
-  curl -sL -o "$PBS/cpython.tar.gz" \
-    "https://github.com/astral-sh/python-build-standalone/releases/download/$PYTAG/cpython-$PYVER+$PYTAG-aarch64-apple-darwin-install_only.tar.gz"
+  URL="https://github.com/astral-sh/python-build-standalone/releases/download/$PYTAG/cpython-$PYVER+$PYTAG-aarch64-apple-darwin-install_only.tar.gz"
+  # S4 B3: -f turns an HTTP error into a non-zero exit (the old `curl -sL`
+  # happily saved a 404 page as the "tarball"); verify the SHA-256 BEFORE
+  # extracting; on any failure remove the half product so the next run
+  # starts clean instead of reusing a corrupt cache.
+  curl -fL --retry 3 --retry-delay 2 -o "$PBS/cpython.tar.gz" "$URL"
+  ACTUAL_SHA=$(shasum -a 256 "$PBS/cpython.tar.gz" | cut -d' ' -f1)
+  if [ "$ACTUAL_SHA" != "$PBS_SHA" ]; then
+    rm -f "$PBS/cpython.tar.gz"
+    echo "error: sha256 mismatch — expected $PBS_SHA, got $ACTUAL_SHA (half-download removed)" >&2
+    exit 1
+  fi
   tar xzf "$PBS/cpython.tar.gz" -C "$PBS"   # extracts to python/
   rm "$PBS/cpython.tar.gz"
 fi
