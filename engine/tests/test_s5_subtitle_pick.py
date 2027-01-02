@@ -35,6 +35,12 @@ class SubtitlePickTests(unittest.TestCase):
         self.argv_file = os.path.join(self.d, "ytdlp-argv.txt")
         # 假 yt-dlp：从 -o 参数推导输出目录（online() 传的是它自己的
         # tmpd），字幕调用按剧本写 vtt 并打印视频语言，音频调用写 wav。
+        # S5 评审第 1 轮必改 1：真 yt-dlp 里 --print 隐含 --simulate，
+        # 没有 --no-simulate 时 --write-subs 被跳过（本机 2026.12.12
+        # 离线实测：0 个 vtt；加 --no-simulate 写出 zh 和 en）。假脚本
+        # 模拟这个行为：带 --print 而没有 --no-simulate → 只打印语言、
+        # 不写字幕——产品代码漏掉 --no-simulate 时，字幕测试会退到
+        # 音频转写路径而变红。
         with open(os.path.join(self.bin, "yt-dlp"), "w") as f:
             f.write("#!/bin/bash\n"
                     'echo "$@" >> "$S5_TEST_ARGV_FILE"\n'
@@ -42,6 +48,10 @@ class SubtitlePickTests(unittest.TestCase):
                     'for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done\n'
                     'outdir="$(dirname "$out")"\n'
                     'if [[ "$*" == *"--skip-download"* ]]; then\n'
+                    '  if [[ "$*" == *"--print"* && "$*" != *"--no-simulate"* ]]; then\n'
+                    '    printf \'%s\\n\' "$S5_TEST_FAKE_LANG"\n'
+                    '    exit 0\n'
+                    '  fi\n'
                     '  IFS="," read -ra langs <<< "$S5_TEST_FAKE_SUBS"\n'
                     '  for l in "${langs[@]}"; do\n'
                     '    [ -z "$l" ] && continue\n'
@@ -102,6 +112,10 @@ class SubtitlePickTests(unittest.TestCase):
         argv = open(self.argv_file).read()
         self.assertIn("--print", argv, "必须用 --print 取视频语言")
         self.assertIn("%(language)s", argv)
+        # S5 评审第 1 轮必改 1：--print 隐含 --simulate——字幕调用必须
+        # 带 --no-simulate，否则真 yt-dlp 不写字幕、全部退到音频转写。
+        self.assertIn("--no-simulate", argv,
+                      "字幕调用必须带 --no-simulate（--print 隐含 --simulate）")
 
     def test_video_language_en_overrides_chinese_priority(self):
         # 英文视频 + 中/英字幕：原语言优先于「中→日→英」的通用顺序。

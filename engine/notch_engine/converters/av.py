@@ -192,6 +192,12 @@ def online(target: str, options: dict, progress) -> str:
                       # S5 item 7: the video's own language, from the SAME
                       # call — no extra network round trip.
                       "--print", "%(language)s",
+                      # S5 review 第 1 轮 必改 1：--print 隐含 --simulate，
+                      # --write-subs 被跳过——所有在线视频都退到下载音频
+                      # 转写。本机 yt-dlp 2026.12.12 离线实测（--load-info-json
+                      # 加内联字幕）：不带 --no-simulate 写出 0 个 vtt，
+                      # 带上写出 zh 与 en，且 --print 照常输出语言。
+                      "--no-simulate",
                       "-o", os.path.join(tmpd, "sub"), target],
                      cancel=cancel, timeout=600)
         vtts = [f for f in os.listdir(tmpd) if f.endswith(".vtt")]
