@@ -73,12 +73,9 @@ def _recurse(path: str, opts: dict, budget: Budget) -> str:
     if kind == "unknown":
         return f"[skip: unknown type {rel}]"
     depth = opts.get("_depth", 0)
-    # S5 item 2: byte charging moved to the PRODUCERS — streaming extraction
-    # and mail-attachment writes charge the bytes they actually put on disk
-    # (the archive's declared sizes are never consulted). _recurse guards
-    # the file-count quota and the depth cap here.
-    if not budget.charge_file():
-        return f"[skip: {rel} file count budget]"
+    # S5 item 2 + review 第 1 轮 必改 2：字节与文件数都在生产者处计费
+    # ——流式解压（archive）与附件写入（mail）在落盘前 charge；到这里的
+    # 成员已经计过费。_recurse 只守深度闸。
     # S5 item 1: the depth cap stops NESTING — a container member (archive or
     # mail, the two kinds that recurse into other members) at or beyond the
     # cap is not opened. Plain members (text, office, images…) at that depth
@@ -156,7 +153,12 @@ def archive(target: str, options: dict, progress) -> str:
         root = os.path.realpath(tmpd)
         extracted = []   # (name inside the archive, absolute path)
         notes = []       # skip reasons, in encounter order
-        exhausted = False   # the byte budget hit during extraction
+        # S5 review 第 1 轮 必改 2：文件数上限在解压时计数（旧写法只在
+        # 解压完后的 _recurse 里计——零字节条目先全部落盘、不耗字节额度，
+        # 每个超额条目还各输出一行跳过说明）。额度用尽即停；停止之后的
+        # 成员合并成一行，不再每个成员一行。
+        stop_reason = None    # 为什么停止解压（"file count budget" / "size budget exhausted"）
+        pending_skips = 0     # 停止之后被合并的成员数
 
         def _inside(name):
             # Path-traversal guard: `../` entries and absolute paths must not
@@ -169,9 +171,15 @@ def archive(target: str, options: dict, progress) -> str:
         def _take(name, dest, opener):
             """Extract one member through the shared budget; returns True
             when it is content (appended to `extracted`)."""
-            nonlocal exhausted
-            if exhausted:
-                notes.append(f"[skip: {name} — size budget exhausted]")
+            nonlocal stop_reason
+            if stop_reason:
+                pending_skips += 1
+                return False
+            # The file-count quota is charged HERE, before the member hits
+            # the disk — not after extraction in _recurse.
+            if not budget.charge_file():
+                stop_reason = "file count budget"
+                notes.append(f"[skip: {name} — file count budget]")
                 return False
             parent = os.path.dirname(dest)
             if parent:
@@ -179,7 +187,7 @@ def archive(target: str, options: dict, progress) -> str:
             with opener() as src:
                 _written, stopped = _extract_stream(src, dest, budget, cancel)
             if stopped:
-                exhausted = True
+                stop_reason = "size budget exhausted"
                 notes.append(f"[skip: {name} — size budget exhausted]")
                 return False
             extracted.append((name, dest))
@@ -190,6 +198,9 @@ def archive(target: str, options: dict, progress) -> str:
                 for info in z.infolist():
                     name = info.filename
                     if name.endswith("/"):
+                        continue
+                    if stop_reason:
+                        pending_skips += 1
                         continue
                     dest = _inside(name)
                     if dest is None:
@@ -208,6 +219,9 @@ def archive(target: str, options: dict, progress) -> str:
                 for m in t.getmembers():
                     name = m.name
                     if m.isdir():
+                        continue
+                    if stop_reason:
+                        pending_skips += 1
                         continue
                     # S5 item 2: links and special files are skipped with a
                     # reason. (The old extractall(filter="data") RAISED on a
@@ -235,6 +249,9 @@ def archive(target: str, options: dict, progress) -> str:
             _take(rel, out_path, lambda: gzip.open(target, "rb"))
         else:
             raise ConverterError(f"unsupported archive: {target}")
+
+        if pending_skips:
+            notes.append(f"[skip: {pending_skips} more members — {stop_reason}]")
 
         parts = list(notes)
         for rel, m in sorted(extracted):
@@ -264,11 +281,22 @@ def mail(target: str, options: dict, progress) -> str:
         budget = options.get("_budget") or Budget()
         depth = options.get("_depth", 0)
         tmpd = tempfile.mkdtemp(prefix="notchdrop_mail_")
+        # S5 review 第 1 轮 必改 2：文件数在附件落盘前计费，超限即停，
+        # 其余附件合并成一行。
+        mail_stop = None
+        mail_pending = 0
         try:
             for i, a in enumerate(m.attachments):
+                name = os.path.basename(a.longFilename or "att")
+                if mail_stop:
+                    mail_pending += 1
+                    continue
+                if not budget.charge_file():
+                    mail_stop = "file count budget"
+                    parts.append(f"[skip: {name} — file count budget]")
+                    continue
                 # S5 item 2: the attachment's bytes are charged BEFORE they
                 # hit the disk (producers charge; _recurse no longer does).
-                name = os.path.basename(a.longFilename or "att")
                 if not budget.charge(len(a.data or b"")):
                     parts.append(f"[skip: {name} — size budget exhausted]")
                     continue
@@ -280,6 +308,8 @@ def mail(target: str, options: dict, progress) -> str:
                 sub["_depth"] = depth + 1
                 sub["_rel"] = name     # S5 item 3
                 parts.append(f"--- {name} ---\n" + _recurse(p, sub, budget))
+            if mail_pending:
+                parts.append(f"[skip: {mail_pending} more attachments — {mail_stop}]")
         finally:
             shutil.rmtree(tmpd, ignore_errors=True)
         return "\n\n".join(parts)
@@ -303,8 +333,19 @@ def mail(target: str, options: dict, progress) -> str:
     budget = options.get("_budget") or Budget()
     depth = options.get("_depth", 0)
     tmpd = tempfile.mkdtemp(prefix="notchdrop_mail_")
+    # S5 review 第 1 轮 必改 2：文件数在附件落盘前计费，超限即停，
+    # 其余附件合并成一行（与 .msg 路径、archive 解压同一约定）。
+    mail_stop = None
+    mail_pending = 0
     try:
         for fn, data in attachments:
+            if mail_stop:
+                mail_pending += 1
+                continue
+            if not budget.charge_file():
+                mail_stop = "file count budget"
+                parts.append(f"[skip: {fn} — file count budget]")
+                continue
             # S5 item 2: charge before writing (producers charge).
             if not budget.charge(len(data)):
                 parts.append(f"[skip: {fn} — size budget exhausted]")
@@ -317,6 +358,8 @@ def mail(target: str, options: dict, progress) -> str:
             sub["_depth"] = depth + 1
             sub["_rel"] = fn           # S5 item 3
             parts.append(f"--- {fn} ---\n" + _recurse(p, sub, budget))
+        if mail_pending:
+            parts.append(f"[skip: {mail_pending} more attachments — {mail_stop}]")
     finally:
         shutil.rmtree(tmpd, ignore_errors=True)
     return "\n\n".join(parts)

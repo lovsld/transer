@@ -42,8 +42,11 @@ class RelativePathTests(unittest.TestCase):
                     z.writestr(f"sub/f{i}.txt", f"FILE{i}".encode())
             budget = Budget(max_files=3)
             out = archive(zp, {"_budget": budget}, _noop)
-            self.assertIn("sub/f3.txt file count budget", out,
+            # 评审第 1 轮必改 2 之后，文件数跳过行由解压处产出、用统一的
+            # 「— 」格式——相对路径点名的要求不变。
+            self.assertIn("[skip: sub/f3.txt — file count budget]", out,
                           "文件数超限的跳过行必须用包内相对路径")
+            self.assertIn("2 more members", out)
             self.assertNotIn("notchdrop_arch_", out)
 
     def test_max_depth_line_is_relative(self):

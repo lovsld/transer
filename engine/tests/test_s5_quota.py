@@ -109,8 +109,10 @@ class SharedBudgetTests(unittest.TestCase):
             for i in range(3):
                 self.assertIn(f"FILE{i}", out, f"前 3 个文件必须转出：f{i}")
             self.assertIn("file count", out, "文件数超限必须写明原因")
-            self.assertEqual(out.count("[skip:"), 3,
-                             "超额的 3 个成员各有一条跳过说明")
+            # 评审第 1 轮必改 2 之后：1 行点名 + 1 行合并，不再每成员一行。
+            self.assertEqual(out.count("[skip:"), 2,
+                             "1 行点名 + 1 行合并")
+            self.assertIn("2 more members", out)
 
     def test_mail_attachments_share_the_budget(self):
         # 一封 .eml 带两个 500 字节的附件；额度 900——第一个装得下，
