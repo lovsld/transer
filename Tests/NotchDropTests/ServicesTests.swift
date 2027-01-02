@@ -927,6 +927,24 @@ final class ServicesTests: XCTestCase {
         XCTAssertEqual(passes, passesBefore, "a superseded wake fires no extra pass")
     }
 
+    /// S5 review 第 1 轮 应改 3：云端转写用量记为 "transcribe"，但
+    /// budgetExceeded 的能力列表没有它——每日上限不计转写，用户可以
+    /// 无限转写。转写必须计入每日调用上限。
+    func testBudgetCountsTranscribeUsage() throws {
+        var s = AppSettings()
+        s.library_dir = root.path
+        s.daily_call_limit = 5
+        let services = try AppServices(settings: s)
+        let gw = services.gateway
+        // 4 次 chat：低于上限。
+        gw.recordUsage(capability: "chat", calls: 4, tokens: 0)
+        XCTAssertFalse(gw.budgetExceeded(), "4 < 5：未达每日上限")
+        // 1 次云端转写：4 + 1 = 5 → 达上限。旧列表不计 transcribe。
+        gw.recordUsage(capability: "transcribe", calls: 1, tokens: 0)
+        XCTAssertTrue(gw.budgetExceeded(),
+                      "云端转写必须计入每日上限（4 chat + 1 transcribe = 5）")
+    }
+
     /// Review #3: a jobs-table write failure stops the pass loop — one
     /// delayed wake, the reason surfaced, and the model called at most once
     /// per trigger (no spin, no storm).

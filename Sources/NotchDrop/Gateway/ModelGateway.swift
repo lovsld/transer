@@ -331,7 +331,9 @@ final class ModelGateway {
         guard settings.dailyCallLimit > 0 || settings.dailyTokenLimit > 0 else { return false }
         var calls = 0, tokens = 0
         // sum across capabilities via a tiny query
-        for cap in ["chat", "embedding", "vision", "summary", "search"] {
+        // S5 review 第 1 轮 应改 3：云端转写记在 "transcribe" 名下——
+        // 每日上限必须计它，否则转写可以无限跑。
+        for cap in ["chat", "embedding", "vision", "summary", "search", "transcribe"] {
             let u = usageStore?.usageToday(capability: cap) ?? (calls: 0, tokens: 0)
             calls += u.calls; tokens += u.tokens
         }
