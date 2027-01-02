@@ -4,8 +4,8 @@ import os
 import re
 import tempfile
 import shutil
-import subprocess
 
+from .. import proc
 from ..registry import Cancelled, ConverterError, register
 from ..providers import vision_provider
 
@@ -48,10 +48,14 @@ def _which(*names):
 def pdf(target: str, options: dict, progress) -> str:
     if not os.path.exists(target):
         raise ConverterError(f"file not found: {target}")
+    # S5 item 6: every external command goes through the shared runner —
+    # cancel reaches it, a timeout caps it, and the process group dies
+    # together. (pdftotext/pdftoppm had no timeout before.)
+    cancel = options.get("_cancel")
     pdftotext = _which("pdftotext")
     if not pdftotext:
         raise ConverterError("poppler missing — install: brew install poppler")
-    r = subprocess.run([pdftotext, target, "-"], capture_output=True, text=True)
+    r = proc.run([pdftotext, target, "-"], cancel=cancel, timeout=120)
     text = (r.stdout or "").strip()
     if text:
         return text
@@ -62,9 +66,9 @@ def pdf(target: str, options: dict, progress) -> str:
         raise ConverterError("poppler missing (pdftoppm) — install: brew install poppler")
     tmpd = tempfile.mkdtemp(prefix="notchdrop_pdf_")
     try:
-        out = subprocess.run([pdftoppm, "-png", "-r", "150", target,
-                              os.path.join(tmpd, "page")],
-                             capture_output=True, text=True)
+        out = proc.run([pdftoppm, "-png", "-r", "150", target,
+                        os.path.join(tmpd, "page")],
+                       cancel=cancel, timeout=300)
         pages = sorted(p for p in os.listdir(tmpd) if p.endswith(".png"))
         if not pages:
             raise ConverterError(f"no text layer and no pages rasterized: {r.stderr.strip()[:200]}")
@@ -104,8 +108,11 @@ def url(target: str, options: dict, progress) -> str:
     # fallback: headless browser DOM dump
     chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
     if os.path.exists(chrome):
-        r = subprocess.run([chrome, "--headless", "--disable-gpu", "--dump-dom", target],
-                           capture_output=True, text=True, timeout=60)
+        # S5 item 6: shared runner — cancel now reaches the browser, and a
+        # timeout raises a readable ConverterError instead of leaking the
+        # raw TimeoutExpired.
+        r = proc.run([chrome, "--headless", "--disable-gpu", "--dump-dom", target],
+                     cancel=options.get("_cancel"), timeout=60)
         dom = r.stdout or ""
         text = re.sub(r"<script.*?</script>|<style.*?</style>", "", dom, flags=re.S)
         text = re.sub(r"<[^>]+>", " ", text)

@@ -2,12 +2,12 @@
 import email
 import os
 import shutil
-import subprocess
 import tarfile
 import tempfile
 import zipfile
 from email import policy
 
+from .. import proc
 from ..registry import Cancelled, ConverterError, REGISTRY, ext_kind, register
 
 MAX_DEPTH = 3
@@ -328,8 +328,10 @@ def epub(target: str, options: dict, progress) -> str:
         raise ConverterError(f"file not found: {target}")
     pandoc = shutil.which("pandoc")
     if pandoc:
-        r = subprocess.run([pandoc, "-f", "epub", "-t", "markdown", target],
-                           capture_output=True, text=True)
+        # S5 item 6: shared runner — pandoc had no timeout and a cancel
+        # could not reach it.
+        r = proc.run([pandoc, "-f", "epub", "-t", "markdown", target],
+                     cancel=options.get("_cancel"), timeout=120)
         if r.returncode == 0 and r.stdout.strip():
             return r.stdout
     raise ConverterError(f"pandoc epub failed: {r.stderr.strip()[-200:] if pandoc else 'pandoc missing'}")
