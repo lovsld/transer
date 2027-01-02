@@ -163,6 +163,14 @@ final class Queue {
         engine.stopAndWait()
     }
 
+    /// S4 B6 回归修复：设置页保存（写入或清除密钥）后，把当前完整的
+    /// 密钥集合重新发给运行中的引擎——否则引擎继续用旧密钥，要重启
+    /// 应用才生效（S4 要求保存立即生效）。引擎未运行时静默跳过：下一次
+    /// start() 照常发。
+    func refreshEngineKeys() {
+        engine.sendKeysMessage()
+    }
+
     func enqueue(targets: [String], options: [String: Any] = [:]) {
         for t in targets { tasks.append(Task(id: nextId, target: t, options: options)); nextId += 1 }
         onDirty?()

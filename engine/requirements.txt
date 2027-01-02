@@ -1,0 +1,74 @@
+# NotchDrop engine dependencies — FULLY PINNED (S4 B 第 1 项).
+#
+# 直接依赖（PLAN_S2_S6 第 5 节 B 表第 1 项）：
+#   markitdown[docx,xlsx,pptx] — Office/HTML 转换（打包版此前装不上）
+#   trafilatura / extract_msg / beautifulsoup4 — 原有三项
+# 其余全部为间接依赖，一并固定版本——build/vendor 的过期判断（B 表第 2
+# 项）按本文件的哈希走，任何一行变动都会触发重装。
+#
+# 版本来源（2027-01-02，bundled CPython 3.13.0 / python-build-standalone
+# 20241016 实测解析）：原有三项取自当时 build/vendor 的 dist-info；
+# markitdown 一套取自同解释器对 markitdown[docx,xlsx,pptx] 的探测安装，
+# 重叠包（lxml、beautifulsoup4、certifi、urllib3、charset-normalizer、
+# python-dateutil、soupsieve、tzdata、typing-extensions）两边版本一致。
+#
+# ⚠ 体积待用户拍板（见 docs/handoff/s4.md 打包部分）：
+# 基线 .app 126M；本文件整套装入后探测净增约 +240M
+# （onnxruntime 85M + numpy 38M 经 magika——markitdown 的硬依赖，
+#  pandas 79M 经 xlsx extra，pillow 14M 经 python-pptx），
+# 预计 .app ≈ 365M。用户未决定前，build_app.sh 尚未切换到本文件。
+markitdown[docx,xlsx,pptx]==0.1.10
+trafilatura==2.4.0
+extract_msg==0.60.3
+beautifulsoup4==4.15.0
+# --- 间接依赖（全部固定）---
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+click==8.5.1
+cobble==0.1.4
+colorclass==2.2.2
+compressed-rtf==1.0.7
+courlan==1.5.0
+cryptography==51.0.1
+dateparser==1.5.1
+defusedxml==0.7.1
+easygui==0.98.3
+ebcdic==2.0.1
+et-xmlfile==2.0.0
+flatbuffers==26.12.11
+htmldate==1.11.0
+idna==3.22
+lark==1.3.1
+lxml==6.2.1
+magika==1.0.3
+mammoth==1.13.1
+markdownify==1.2.4
+msoffcrypto-tool==6.1.2
+numpy==2.6.0
+olefile==0.47
+oletools==0.60.2
+onnxruntime==1.32.0
+openpyxl==3.1.5
+packaging==26.4
+pandas==3.1.2
+pcodedmp==1.2.6
+pillow==13.1.0
+protobuf==7.37.1
+pycparser==3.13
+pyparsing==3.3.4
+python-dateutil==4.0.0
+python-pptx==1.0.2
+pytz==2026.6
+red-black-tree-mod==1.22
+regex==2027.1.1
+requests==2.34.2
+rtfde==0.1.2.2
+soupsieve==4.1.6
+tinycss2==1.5.1
+tzdata==2026.6
+typing_extensions==4.16.0
+tzlocal==5.4.5
+urllib3==2.8.1
+webencodings==0.6.1
+xlsxwriter==3.3.8

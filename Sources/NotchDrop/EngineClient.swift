@@ -185,6 +185,51 @@ final class EngineClient {
         return nil
     }
 
+    /// S4 B4/B5: the engine's environment, in one testable place — the dev
+    /// path and the packaged path both go through start(), so both get it.
+    /// - B4: launched from Finder, PATH is launchd's default and holds no
+    ///   Homebrew directories, so `shutil.which` misses external tools
+    ///   (whisper-cli & co). Append the two conventional directories,
+    ///   keeping every existing entry and its order; never duplicate.
+    /// - B5: PYTHONDONTWRITEBYTECODE=1 — Python must not write __pycache__
+    ///   into the bundle (measured: the previous cached interpreter had
+    ///   accumulated 9M of .pyc files; bundle writes also dirty the
+    ///   ad-hoc signature).
+    /// - vendor != nil (packaged): PYTHONPATH points at the vendored
+    ///   site-packages; nil (dev venv): leave PYTHONPATH alone, as before.
+    /// S4 B6: the API keys the engine should use, handed to it over STDIN
+    /// at startup. The engine's old path shelled out to `security
+    /// find-generic-password` per lookup — the ad-hoc signature changes
+    /// with every build, so that child process can raise an authorization
+    /// dialog or time out after 5 s and be treated as "no key". The app
+    /// reads its OWN keychain entries (SecItemCopyMatching from the
+    /// creator app — no dialog) and sends the values on the stdin pipe:
+    /// never in argv, never in the environment, never in logs. Empty
+    /// accounts are omitted; nil when there is nothing to deliver (the
+    /// engine then falls back to the `security` CLI, dev path unchanged).
+    static let keychainKeyAccounts = ["vision-key", "transcribe-key", "summary-key",
+                                      "chat-key", "embedding-key"]
+
+    static func engineKeys() -> [String: String]? {
+        var keys: [String: String] = [:]
+        for account in keychainKeyAccounts {
+            if let v = Keychain.get(account), !v.isEmpty { keys[account] = v }
+        }
+        return keys.isEmpty ? nil : keys
+    }
+
+    static func engineEnvironment(existing: [String: String], vendor: String?) -> [String: String] {
+        var env = existing
+        var parts = (env["PATH"] ?? "").split(separator: ":").map(String.init)
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin"] where !parts.contains(dir) {
+            parts.append(dir)
+        }
+        env["PATH"] = parts.joined(separator: ":")
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if let vendor { env["PYTHONPATH"] = vendor }
+        return env
+    }
+
     func start() throws {
         let py = Self.pythonBinary()
         guard FileManager.default.isExecutableFile(atPath: py.path) else {
@@ -216,11 +261,11 @@ final class EngineClient {
         p.executableURL = py
         p.arguments = ["-m", "notch_engine.server"]
         p.currentDirectoryURL = Self.engineDir()
-        if let vendor = Self.vendorPath() {
-            var env = ProcessInfo.processInfo.environment
-            env["PYTHONPATH"] = vendor
-            p.environment = env
-        }
+        // S4 B4/B5: PATH gains the conventional tool directories and
+        // PYTHONDONTWRITEBYTECODE is set — on BOTH paths (the old code only
+        // touched the environment when a vendor directory existed).
+        p.environment = Self.engineEnvironment(existing: ProcessInfo.processInfo.environment,
+                                               vendor: Self.vendorPath())
         let s = Session(generation: generation, process: p)
         p.standardInput = s.stdin
         p.standardOutput = s.stdout
@@ -286,6 +331,23 @@ final class EngineClient {
             throw error
         }
         appendLog("[engine] started pid=\(p.processIdentifier)\n")
+        // S4 B6: hand the engine its keys over stdin BEFORE any convert
+        // that might need one. Failure to write is not fatal — the engine
+        // falls back to the `security` CLI (dev path), at worst the old
+        // behavior; the send itself uses the same pipe mechanism as every
+        // request, so nothing lands in argv, env or logs.
+        sendKeysMessage()
+    }
+
+    /// S4 B6 回归修复：把当前完整的密钥集合发给引擎。启动时发一次，
+    /// 之后设置页每次成功保存（写入或清除密钥）再发一次——引擎对 keys
+    /// 消息整表替换，所以清除后的空集合也会让旧值失效，运行中的引擎
+    /// 不必等应用重启。一个密钥都没有时发空集合同样是有意的：旧写法
+    /// 发 nil（什么都不发），引擎会一直用着上一个会话的旧密钥。
+    /// 密钥仍只走 stdin：不进参数、不进环境、不进日志。
+    func sendKeysMessage() {
+        let keys = Self.engineKeys() ?? [:]
+        try? send(["kind": "keys", "keys": keys])
     }
 
     func send(_ msg: [String: Any]) throws {
