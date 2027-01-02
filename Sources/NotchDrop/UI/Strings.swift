@@ -144,6 +144,14 @@ enum Strings {
     static var newLibrary: String {
         pick("新建知识库…", "New library…")
     }
+    /// S4 review 第 2 轮 必改 1：「新建知识库」只接受空目录或不存在的
+    /// 目录——非空目录里的东西会被建成库的子目录结构包围，用户会以为
+    /// 那就是库，自动清理随后可能永久删除其中的文件。
+    static func libraryNewNeedsEmpty(_ path: String) -> String {
+        lang == .en
+            ? "New library needs an empty folder: \(path) already holds files. Choose an empty folder, or use 「Choose library location」 to point at an existing library."
+            : "「新建知识库」需要一个空文件夹:\(path) 里已有内容。请选一个空文件夹,或用「选择知识库位置」指向已有的知识库。"
+    }
     /// S4 review 第 1 轮 必改 2：「选择知识库位置」选到非空且不是知识库的
     /// 目录时的拒绝理由。
     static func libraryNotAKnowledgeBase(_ path: String) -> String {

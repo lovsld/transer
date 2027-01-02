@@ -332,6 +332,11 @@ final class TrashService {
         }
         var n = 0
         for (url, fm) in candidates {
+            // S4 review 第 2 轮 必改 1: 自动清理只处理带 NotchDrop `id`
+            // 的文档。用户自己的 .md 恰好躺在 trash/ 里（把已有文件夹
+            // 当库选进来的场景）没有 id——一律不碰，永久删除前必须有
+            // 证据这是 NotchDrop 管理的文档。
+            guard let id = fm.string("id"), !id.isEmpty else { continue }
             // No valid trashed_at → not due. backStampMissingTimestamps()
             // gives these a clock on the next pass; until then they stay.
             guard let at = Self.iso.date(from: fm.string("trashed_at") ?? "") else { continue }
@@ -355,6 +360,9 @@ final class TrashService {
         let clock = now()
         var n = 0
         for (url, fm) in trashFiles() {
+            // S4 review 第 2 轮 必改 1: 补时间戳同样只处理带 NotchDrop
+            // `id` 的文档——用户的文件不补戳，也就永远不会到期被删。
+            guard let id = fm.string("id"), !id.isEmpty else { continue }
             guard Self.iso.date(from: fm.string("trashed_at") ?? "") == nil else { continue }
             guard (try? store.updateFrontmatter(at: url,
                                                 fields: [("trashed_at",

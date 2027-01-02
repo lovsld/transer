@@ -189,15 +189,12 @@ final class S4Round1Tests: XCTestCase {
                        "缺失分支不得创建任何子目录")
     }
 
-    /// 用户明确点「新建知识库」→ 选定的文件夹里建出完整结构并组装成功。
-    /// 文件夹里先放一个用户自己的文件——「新建」不看已有内容，照样建库；
-    /// 这一条同时钉住 ensureDirs(forceCreate:)（空目录会被「空且没记录过」
-    /// 分支盖住，非空才只有 forceCreate 能建）。
+    /// 用户明确点「新建知识库」+ 空目录 → 建出完整结构并组装成功。
+    /// 第 2 轮 review 必改 1 收紧了「新建」的准入：只接受空目录或不存在的
+    /// 目录（非空目录的拒绝见 S4Round2Tests.testNewRejectsNonEmptyDirectory）。
     func testPointLibraryExplicitNewCreatesACompleteLibrary() throws {
         let newRoot = dir.appendingPathComponent("newlib")
         try FileManager.default.createDirectory(at: newRoot, withIntermediateDirectories: true)
-        try "mine".write(to: newRoot.appendingPathComponent("notes.txt"),
-                         atomically: true, encoding: .utf8)
         let outcome = LibraryRecovery.pointLibrary(to: newRoot, explicitNew: true)
         XCTAssertNil(outcome.error)
         XCTAssertNotNil(outcome.services)
@@ -207,8 +204,6 @@ final class S4Round1Tests: XCTestCase {
             XCTAssertTrue(FileManager.default.fileExists(atPath: d.path),
                           "新建后 \(d.lastPathComponent) 必须存在")
         }
-        XCTAssertTrue(FileManager.default.fileExists(atPath: newRoot.appendingPathComponent("notes.txt").path),
-                      "用户已有的文件不得被动")
         XCTAssertEqual(SettingsStore.load().library_dir, newRoot.path)
     }
 
